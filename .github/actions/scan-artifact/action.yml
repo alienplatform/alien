@@ -8,10 +8,16 @@ inputs:
     description: The `path` value of the upload step that follows (one entry per line).
     required: true
 
+outputs:
+  report-file:
+    description: Path of the redacted findings report (detector, file, line, verification status; never the matched value).
+    value: ${{ steps.scan.outputs.report-file }}
+
 runs:
   using: composite
   steps:
     - name: Scan paths with TruffleHog
+      id: scan
       shell: bash
       env:
         SCAN_PATHS: ${{ inputs.path }}
@@ -29,6 +35,8 @@ runs:
           *) echo "::error::No pinned TruffleHog build for $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
         esac
 
+        # Hash from stdin: with a file argument, Git Bash on Windows prefixes the hash with a
+        # backslash when the path contains one.
         # Each run downloads into a fresh directory; the archive must match the pinned sha256.
         dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/trufflehog.XXXXXX")"
         archive="$dir/trufflehog.tar.gz"
@@ -36,9 +44,9 @@ runs:
           --output "$archive" \
           "https://github.com/trufflesecurity/trufflehog/releases/download/v${TRUFFLEHOG_VERSION}/trufflehog_${TRUFFLEHOG_VERSION}_${asset}.tar.gz"
         if command -v sha256sum >/dev/null; then
-          actual="$(sha256sum "$archive" | cut -d' ' -f1)"
+          actual="$(sha256sum < "$archive" | cut -d' ' -f1)"
         else
-          actual="$(shasum -a 256 "$archive" | cut -d' ' -f1)"
+          actual="$(shasum -a 256 < "$archive" | cut -d' ' -f1)"
         fi
         if [ "$actual" != "$sha256" ]; then
           echo "::error::TruffleHog archive sha256 mismatch: expected $sha256, got $actual"
@@ -86,7 +94,30 @@ runs:
           exclude_args="--exclude-paths=$dir/exclude.txt"
         fi
 
+        # TruffleHog's default output prints the matched secret, which in a public job log would
+        # publish it. Take JSON and print only detector, file, line and verification status.
+        command -v jq >/dev/null || { echo "::error::jq is required to report findings"; exit 1; }
+        findings="$dir/findings.json"
+        report="$dir/report.txt"
         start=$SECONDS
+        rc=0
         "$bin" filesystem "${targets[@]}" \
-          --results=verified,unknown,unverified --fail --no-update --no-color ${exclude_args:+"$exclude_args"}
-        echo "Secret scan took $((SECONDS - start))s"
+          --results=verified,unknown,unverified --json --fail --no-update --no-color \
+          ${exclude_args:+"$exclude_args"} > "$findings" 2> "$dir/stderr.txt" || rc=$?
+        echo "report-file=$report" >> "$GITHUB_OUTPUT"
+        # Fail closed: output that does not parse is an error, not "no findings".
+        if ! jq -r 'select(.DetectorName != null) | "\(.DetectorName) \(.SourceMetadata.Data.Filesystem.file // "?"):\(.SourceMetadata.Data.Filesystem.line // 0) verified=\(.Verified)"' "$findings" > "$report"; then
+          echo "::error::Could not parse TruffleHog output (exit code $rc)"
+          exit 1
+        fi
+        if [ -s "$report" ]; then
+          echo "::error::Secret scan found possible secrets (values are not printed):"
+          cat "$report"
+          exit 1
+        fi
+        if [ "$rc" -ne 0 ]; then
+          echo "::error::TruffleHog failed with exit code $rc"
+          cat "$dir/stderr.txt"
+          exit 1
+        fi
+        echo "Secret scan took $((SECONDS - start))s: no findings"

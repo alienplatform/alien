@@ -36,10 +36,12 @@ jobs:
         run: |
           mkdir -p selftest/clean selftest/fake
           echo "hello" > selftest/clean/readme.txt
-          # Fake AWS-style pair; never valid: reported as unverified, which must still fail.
-          id="AKIA""QYLPMN5HHHFPZAM2"
-          secret="1tUm636uS1yOEcfP5pvf""qJ/ml36mF7AkyHsEU0IU"
+          # Fake AWS-style pair, stored rot13-encoded so the key never appears in this log
+          # (script text is echoed). Never valid: reported as unverified, which must still fail.
+          id="$(echo NXVNDLYCZA5UUUSCMNZ2 | tr 'A-Za-z' 'N-ZA-Mn-za-m')"
+          secret="$(echo 1gHz636hF1lBRpsC5cis | tr 'A-Za-z' 'N-ZA-Mn-za-m')$(echo dW/zy36zS7NxlUfRH0VH | tr 'A-Za-z' 'N-ZA-Mn-za-m')"
           printf 'aws_access_key_id = %s\naws_secret_access_key = %s\n' "$id" "$secret" > selftest/fake/creds.txt
+          printf '%s\n%s\n' "$id" "$secret" > "$RUNNER_TEMP/selftest-values.txt"
 
       - name: Clean path passes
         uses: ./.github/actions/scan-artifact
@@ -58,3 +60,10 @@ jobs:
         shell: bash
         run: |
           [ "${{ steps.fake.outcome }}" = failure ] || { echo "::error::fake key was not caught"; exit 1; }
+          report="${{ steps.fake.outputs.report-file }}"
+          # The report names the finding but must never contain the matched value.
+          grep -q 'AWS' "$report" || { echo "::error::report lacks the detector name"; exit 1; }
+          while IFS= read -r value; do
+            if grep -qF -- "$value" "$report"; then echo "::error::report contains the secret value"; exit 1; fi
+          done < "$RUNNER_TEMP/selftest-values.txt"
+          echo "Report is redacted"
