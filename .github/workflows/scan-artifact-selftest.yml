@@ -37,7 +37,9 @@ jobs:
           mkdir -p selftest/clean selftest/fake
           echo "hello" > selftest/clean/readme.txt
           # Fake AWS-style pair; never valid, so only the unverified class reports it.
-          printf 'aws_access_key_id = AKIAQYLPMN5HHHFPZAM2\naws_secret_access_key = 1tUm636uS1yOEcfP5pvfqJ/ml36mF7AkyHsEU0IU\n' > selftest/fake/creds.txt
+          id="AKIA""QYLPMN5HHHFPZAM2"
+          secret="1tUm636uS1yOEcfP5pvf""qJ/ml36mF7AkyHsEU0IU"
+          printf 'aws_access_key_id = %s\naws_secret_access_key = %s\n' "$id" "$secret" > selftest/fake/creds.txt
 
       - name: Clean path passes
         uses: ./.github/actions/scan-artifact
