@@ -1,16 +1,12 @@
 name: Scan artifact paths for secrets
 description: >
   Runs TruffleHog on the exact paths an `actions/upload-artifact` step is about to upload and
-  fails on verified or unknown results. Put it directly before the upload with the same `path`.
+  fails on any finding (verified, unknown or unverified; a dead-looking key in a public artifact is still a leak). Put it directly before the upload with the same `path`.
 
 inputs:
   path:
     description: The `path` value of the upload step that follows (one entry per line).
     required: true
-  results:
-    description: TruffleHog result classes that fail the step (the self-test widens this).
-    required: false
-    default: verified,unknown
 
 runs:
   using: composite
@@ -19,7 +15,6 @@ runs:
       shell: bash
       env:
         SCAN_PATHS: ${{ inputs.path }}
-        SCAN_RESULTS: ${{ inputs.results }}
         EXCLUDE_FILE: ${{ github.action_path }}/exclude-paths.txt
         TRUFFLEHOG_VERSION: "3.100.1"
       run: |
@@ -93,5 +88,5 @@ runs:
 
         start=$SECONDS
         "$bin" filesystem "${targets[@]}" \
-          --results="$SCAN_RESULTS" --fail --no-update --no-color ${exclude_args:+"$exclude_args"}
+          --results=verified,unknown,unverified --fail --no-update --no-color ${exclude_args:+"$exclude_args"}
         echo "Secret scan took $((SECONDS - start))s"
