@@ -1,0 +1,59 @@
+name: Scan action self-test
+
+# Proves the scan-artifact action runs on every runner OS it is used on (including the bash 3.2
+# of macOS runners) and fails on a planted fake key.
+on:
+  pull_request:
+    paths:
+      - .github/actions/scan-artifact/**
+      - .github/workflows/scan-artifact-selftest.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    name: scan-artifact on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: .github/actions
+          sparse-checkout-cone-mode: false
+
+      - name: Show bash versions
+        shell: bash
+        run: bash --version | head -1; /bin/bash --version | head -1
+
+      - name: Plant a clean file and a fake key
+        shell: bash
+        run: |
+          mkdir -p selftest/clean selftest/fake
+          echo "hello" > selftest/clean/readme.txt
+          # Fake AWS-style pair; never valid, so only the unverified class reports it.
+          printf 'aws_access_key_id = AKIAQYLPMN5HHHFPZAM2\naws_secret_access_key = 1tUm636uS1yOEcfP5pvfqJ/ml36mF7AkyHsEU0IU\n' > selftest/fake/creds.txt
+
+      - name: Clean path passes
+        uses: ./.github/actions/scan-artifact
+        with:
+          path: |
+            selftest/clean/*.txt
+
+      - name: Fake key is reported
+        id: fake
+        continue-on-error: true
+        uses: ./.github/actions/scan-artifact
+        with:
+          path: selftest/fake
+          results: verified,unknown,unverified
+
+      - name: Scan must have failed on the fake key
+        shell: bash
+        run: |
+          [ "${{ steps.fake.outcome }}" = failure ] || { echo "::error::fake key was not caught"; exit 1; }

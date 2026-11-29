@@ -7,6 +7,10 @@ inputs:
   path:
     description: The `path` value of the upload step that follows (one entry per line).
     required: true
+  results:
+    description: TruffleHog result classes that fail the step (the self-test widens this).
+    required: false
+    default: verified,unknown
 
 runs:
   using: composite
@@ -15,6 +19,7 @@ runs:
       shell: bash
       env:
         SCAN_PATHS: ${{ inputs.path }}
+        SCAN_RESULTS: ${{ inputs.results }}
         EXCLUDE_FILE: ${{ github.action_path }}/exclude-paths.txt
         TRUFFLEHOG_VERSION: "3.100.1"
       run: |
@@ -49,20 +54,27 @@ runs:
         bin="$dir/bin/trufflehog"
         [ -x "$bin" ] || bin="$bin.exe"
 
-        # Expand the upload step's path entries the way a shell would. Exclusion entries (`!...`)
-        # are ignored, so the scan covers a superset of what is uploaded.
-        shopt -s globstar nullglob dotglob
+        # Scan the directory part of each path entry that comes before any glob character, which
+        # covers a superset of what the upload step matches. No shell globbing is needed, so this
+        # also runs on bash 3.2 (macOS runners: no globstar, no empty arrays under `set -u`).
+        # Exclusion entries (`!...`) are ignored.
         targets=()
         while IFS= read -r entry; do
           entry="${entry#"${entry%%[![:space:]]*}"}"
           entry="${entry%"${entry##*[![:space:]]}"}"
           [ -z "$entry" ] && continue
           case "$entry" in "!"*) continue ;; esac
-          matches=( $entry )
-          if [ "${#matches[@]}" -eq 0 ]; then
-            echo "No match for path entry: $entry"
+          case "$entry" in
+            *[*?[]*)
+              prefix="${entry%%[*?[]*}"
+              case "$prefix" in */*) prefix="${prefix%/*}" ;; *) prefix="." ;; esac
+              ;;
+            *) prefix="$entry" ;;
+          esac
+          if [ -e "$prefix" ]; then
+            targets+=( "$prefix" )
           else
-            targets+=( "${matches[@]}" )
+            echo "No match for path entry: $entry"
           fi
         done <<< "$SCAN_PATHS"
 
@@ -71,14 +83,15 @@ runs:
           exit 0
         fi
 
-        exclude=()
+        # Words of the exclude flag, kept out of an empty-array expansion (bash 3.2 + `set -u`).
+        exclude_args=""
         if grep -qvE '^\s*(#|$)' "$EXCLUDE_FILE"; then
           # The exclude file is `regex | reason`; TruffleHog takes the regex only.
           grep -vE '^\s*(#|$)' "$EXCLUDE_FILE" | cut -d'|' -f1 | sed 's/[[:space:]]*$//' > "$dir/exclude.txt"
-          exclude=( --exclude-paths "$dir/exclude.txt" )
+          exclude_args="--exclude-paths=$dir/exclude.txt"
         fi
 
         start=$SECONDS
         "$bin" filesystem "${targets[@]}" \
-          --results=verified,unknown --fail --no-update --no-color "${exclude[@]}"
+          --results="$SCAN_RESULTS" --fail --no-update --no-color ${exclude_args:+"$exclude_args"}
         echo "Secret scan took $((SECONDS - start))s"
