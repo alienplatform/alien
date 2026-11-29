@@ -53,6 +53,12 @@ fn code<T: std::fmt::Debug>(result: alien_signing::Result<T>) -> String {
     result.expect_err("must be refused").code
 }
 
+fn code_message<T: std::fmt::Debug>(result: alien_signing::Result<T>) -> String {
+    let error = result.expect_err("must be refused");
+    assert_eq!(error.code, "SIGNING_BODY_REFUSED");
+    error.message
+}
+
 #[test]
 fn a_signed_release_verifies_and_builds_exactly_what_was_signed() {
     let keys = keys();
@@ -544,7 +550,7 @@ fn a_removed_device_can_no_longer_sign() {
     let mut trust = trust(&keys, &[genesis(&keys), version_2(&keys)]);
     let session = |sequence| {
         statement(
-            "session/v1",
+            "session/v2",
             PROJECT,
             Some(INSTALL),
             sequence,
@@ -948,6 +954,8 @@ fn session_body() -> SessionBody {
         verifier_nonce: "bm9uY2U=".to_string(),
         verifier_key: "dmVyaWZpZXI=".to_string(),
         client_key: "Y2xpZW50".to_string(),
+        verifier_kem_digest: format!("sha256:{}", "b".repeat(64)),
+        client_kem: "Y2lwaGVydGV4dA==".to_string(),
     }
 }
 
@@ -956,7 +964,7 @@ fn sessions_need_the_release_role_and_the_enforcers_own_nonce() {
     let keys = keys();
     let trust = trust(&keys, &[genesis(&keys)]);
     // The recovery key holds only the admin role, so it signs no session.
-    let by_recovery = statement("session/v1", PROJECT, Some(INSTALL), 1, 1, session_body())
+    let by_recovery = statement("session/v2", PROJECT, Some(INSTALL), 1, 1, session_body())
         .sign_with("recovery", &keys.recovery)
         .unwrap();
     assert_eq!(
@@ -964,14 +972,14 @@ fn sessions_need_the_release_role_and_the_enforcers_own_nonce() {
         "SIGNING_SIGNATURE_REFUSED"
     );
     // A release-role key does, CI's included.
-    let by_ci = statement("session/v1", PROJECT, Some(INSTALL), 1, 1, session_body())
+    let by_ci = statement("session/v2", PROJECT, Some(INSTALL), 1, 1, session_body())
         .sign_with("ci", &keys.ci)
         .unwrap();
     trust
         .verify::<SessionBody>(&by_ci, Kind::Session, now())
         .expect("a release-role key signs a session");
 
-    let by_alice = statement("session/v1", PROJECT, Some(INSTALL), 1, 1, session_body())
+    let by_alice = statement("session/v2", PROJECT, Some(INSTALL), 1, 1, session_body())
         .sign_with("alice-laptop", &keys.admin)
         .unwrap();
     let verified = trust
@@ -980,6 +988,7 @@ fn sessions_need_the_release_role_and_the_enforcers_own_nonce() {
     let challenge = SessionChallenge {
         nonce: "bm9uY2U=".to_string(),
         verifier_key: "dmVyaWZpZXI=".to_string(),
+        verifier_kem_digest: format!("sha256:{}", "b".repeat(64)),
         issued_at: now(),
         nonce_lifetime_seconds: 120,
     };
@@ -1011,6 +1020,14 @@ fn sessions_need_the_release_role_and_the_enforcers_own_nonce() {
         code(verified.body.check(&other_key, now())),
         "SIGNING_BODY_REFUSED"
     );
+    let other_kem = SessionChallenge {
+        verifier_kem_digest: format!("sha256:{}", "c".repeat(64)),
+        ..challenge.clone()
+    };
+    assert!(code_message(verified.body.check(&other_kem, now())).contains("ML-KEM key"));
+    let mut no_ciphertext = session_body();
+    no_ciphertext.client_kem = String::new();
+    assert!(code_message(no_ciphertext.check(&challenge, now())).contains("ML-KEM ciphertext"));
     let mut too_long = session_body();
     too_long.max_duration_seconds = 1801;
     assert_eq!(

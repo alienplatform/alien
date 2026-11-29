@@ -1631,6 +1631,7 @@ name = "alien-signing"
 version = "3.3.79"
 dependencies = [
  "alien-error",
+ "aws-lc-rs",
  "base64 0.22.1",
  "chrono",
  "ed25519-compact",

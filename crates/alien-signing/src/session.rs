@@ -1,14 +1,18 @@
 //! The channel of a signed exec session, without any network code.
 //!
-//! 1. The enforcer sends a [`Challenge`]: a fresh nonce and an ephemeral
-//!    X25519 key for this session.
-//! 2. The engineer's device signs a `session/v1` statement naming that nonce,
-//!    that key and the client's own ephemeral key.
-//! 3. Both sides run `Noise_KK_25519_ChaChaPoly_SHA256` with the two keys,
-//!    bound to the statement's digest, so the session is the one that was
-//!    signed. Every later frame is encrypted and numbered: whoever relays
-//!    the frames reads nothing, and a frame it injects, drops, reorders or
-//!    replays fails to decrypt.
+//! 1. The enforcer sends a [`Challenge`]: a fresh nonce, an ephemeral X25519
+//!    key and an ephemeral ML-KEM-768 encapsulation key for this session.
+//! 2. The client encapsulates a secret to the ML-KEM key ([`encapsulate`]),
+//!    and the engineer's device signs a `session/v2` statement naming the
+//!    nonce, both enforcer keys (the ML-KEM one by digest), the client's own
+//!    ephemeral X25519 key and the ML-KEM ciphertext.
+//! 3. Both sides run `Noise_KKpsk0_25519_ChaChaPoly_SHA256` with the two
+//!    X25519 keys and a pre-shared key derived from the ML-KEM secret and the
+//!    statement's digest, also bound to the digest in the prologue. So the
+//!    session is the one that was signed, and its traffic stays secret unless
+//!    both X25519 and ML-KEM-768 are broken. Every later frame is encrypted
+//!    and numbered: whoever relays the frames reads nothing, and a frame it
+//!    injects, drops, reorders or replays fails to decrypt.
 //! 4. The enforcer appends every frame to a hash-chained [`Transcript`].
 
 use alien_error::AlienError;
@@ -20,6 +24,8 @@ use sha2::{Digest, Sha256};
 
 use crate::envelope::Kind;
 use crate::error::{ErrorData, Result};
+use crate::recovery::hkdf_sha256;
+use aws_lc_rs::kem::{Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_768};
 
 /// Longest exec session a statement may allow.
 pub const MAX_SESSION_SECONDS: u32 = 30 * 60;
@@ -36,7 +42,7 @@ pub struct SessionTarget {
     pub workload: Option<String>,
 }
 
-/// `session/v1`: one exec session.
+/// `session/v2`: one exec session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionBody {
@@ -61,6 +67,10 @@ pub struct SessionBody {
     pub verifier_key: String,
     /// The client's ephemeral public key, base64.
     pub client_key: String,
+    /// [`kem_digest`] of the enforcer's ML-KEM-768 encapsulation key.
+    pub verifier_kem_digest: String,
+    /// The ML-KEM-768 ciphertext the client encapsulated to that key, base64.
+    pub client_kem: String,
 }
 
 /// What the enforcer handed out for one session request.
@@ -70,6 +80,8 @@ pub struct SessionChallenge {
     pub nonce: String,
     /// Enforcer's ephemeral public key, base64.
     pub verifier_key: String,
+    /// [`kem_digest`] of the enforcer's ML-KEM-768 encapsulation key.
+    pub verifier_kem_digest: String,
     /// When the nonce was issued.
     pub issued_at: DateTime<Utc>,
     /// How long a nonce stays usable.
@@ -92,6 +104,12 @@ impl SessionBody {
                 "the session is bound to another enforcer key",
             ));
         }
+        if self.verifier_kem_digest != challenge.verifier_kem_digest {
+            return Err(refused(
+                Kind::Session,
+                "the session is bound to another enforcer ML-KEM key",
+            ));
+        }
         let age = now.signed_duration_since(challenge.issued_at).num_seconds();
         if age < 0 || age > i64::from(challenge.nonce_lifetime_seconds) {
             return Err(refused(Kind::Session, "the nonce has expired"));
@@ -102,17 +120,21 @@ impl SessionBody {
                 format!("a session may last 1 to {MAX_SESSION_SECONDS} seconds"),
             ));
         }
-        if self.session_id.is_empty() || self.client_key.is_empty() {
+        if self.session_id.is_empty() || self.client_key.is_empty() || self.client_kem.is_empty() {
             return Err(refused(
                 Kind::Session,
-                "the session id and client key are required",
+                "the session id, client key and ML-KEM ciphertext are required",
             ));
         }
         Ok(())
     }
 }
 
-const NOISE_PATTERN: &str = "Noise_KK_25519_ChaChaPoly_SHA256";
+const NOISE_PATTERN: &str = "Noise_KKpsk0_25519_ChaChaPoly_SHA256";
+/// HKDF info prefix of the pre-shared key; the statement digest follows.
+const PSK_INFO: &[u8] = b"session/v2 psk";
+/// Length of an ML-KEM-768 ciphertext.
+const KEM_CIPHERTEXT_BYTES: usize = 1088;
 /// Largest Noise message.
 const MAX_MESSAGE: usize = 65535;
 /// Plaintext room in one Noise message, after the tag and the frame kind.
@@ -120,14 +142,16 @@ pub const MAX_FRAME_PAYLOAD: usize = MAX_MESSAGE - 16 - 1;
 /// How long a challenge's nonce stays usable.
 pub const NONCE_LIFETIME_SECONDS: u32 = 120;
 
-/// An X25519 key pair for one session.
+/// The keys of one session: an X25519 key pair, and on the enforcer's side
+/// an ML-KEM-768 decapsulation key.
 pub struct SessionKeys {
     private: Vec<u8>,
     public: Vec<u8>,
+    kem: Option<DecapsulationKey>,
 }
 
 impl SessionKeys {
-    /// A new key pair.
+    /// A new X25519 key pair, for the client.
     pub fn generate() -> Result<Self> {
         let keypair = builder()?
             .generate_keypair()
@@ -135,13 +159,114 @@ impl SessionKeys {
         Ok(Self {
             private: keypair.private,
             public: keypair.public,
+            kem: None,
         })
     }
 
-    /// The public key, base64.
+    /// A new X25519 key pair and ML-KEM-768 decapsulation key, for the
+    /// enforcer.
+    pub fn generate_with_kem() -> Result<Self> {
+        let mut keys = Self::generate()?;
+        keys.kem = Some(
+            DecapsulationKey::generate(&ML_KEM_768)
+                .map_err(|_| channel_error("could not generate a session ML-KEM key"))?,
+        );
+        Ok(keys)
+    }
+
+    /// The X25519 public key, base64.
     pub fn public_key(&self) -> String {
         STANDARD.encode(&self.public)
     }
+
+    /// The ML-KEM-768 encapsulation key, base64.
+    pub fn kem_public_key(&self) -> Result<String> {
+        let bytes = self
+            .kem()?
+            .encapsulation_key()
+            .and_then(|key| key.key_bytes())
+            .map_err(|_| channel_error("could not encode the session ML-KEM key"))?;
+        Ok(STANDARD.encode(bytes.as_ref()))
+    }
+
+    /// The secret the client encapsulated in `client_kem` (base64). A
+    /// ciphertext that was changed gives an unrelated secret, so the
+    /// handshake then fails.
+    pub fn decapsulate(&self, client_kem: &str) -> Result<KemSecret> {
+        let ciphertext = STANDARD
+            .decode(client_kem)
+            .map_err(|_| channel_error("the ML-KEM ciphertext is not base64"))?;
+        if ciphertext.len() != KEM_CIPHERTEXT_BYTES {
+            return Err(channel_error(format!(
+                "the ML-KEM ciphertext is not {KEM_CIPHERTEXT_BYTES} bytes"
+            )));
+        }
+        let secret = self
+            .kem()?
+            .decapsulate(Ciphertext::from(ciphertext.as_slice()))
+            .map_err(|_| channel_error("could not decapsulate the ML-KEM ciphertext"))?;
+        KemSecret::from_slice(secret.as_ref())
+    }
+
+    fn kem(&self) -> Result<&DecapsulationKey> {
+        self.kem
+            .as_ref()
+            .ok_or_else(|| channel_error("these session keys have no ML-KEM key"))
+    }
+}
+
+/// An ML-KEM-768 shared secret.
+pub struct KemSecret([u8; 32]);
+
+impl std::fmt::Debug for KemSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KemSecret(..)")
+    }
+}
+
+impl KemSecret {
+    fn from_slice(bytes: &[u8]) -> Result<Self> {
+        let bytes: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| channel_error("the ML-KEM secret is not 32 bytes"))?;
+        Ok(Self(bytes))
+    }
+
+    /// The Noise pre-shared key for the statement with `statement_digest`.
+    fn psk(&self, statement_digest: &str) -> Result<[u8; 32]> {
+        let mut info = PSK_INFO.to_vec();
+        info.extend_from_slice(statement_digest.as_bytes());
+        let okm = hkdf_sha256(&self.0, &info)?;
+        let mut psk = [0u8; 32];
+        psk.copy_from_slice(&okm[..32]);
+        Ok(psk)
+    }
+}
+
+/// `sha256:<hex>` of an ML-KEM-768 encapsulation key given in base64, as the
+/// statement names it.
+pub fn kem_digest(verifier_kem: &str) -> Result<String> {
+    let bytes = STANDARD
+        .decode(verifier_kem)
+        .map_err(|_| channel_error("the enforcer ML-KEM key is not base64"))?;
+    Ok(format!("sha256:{}", hex::encode(Sha256::digest(bytes))))
+}
+
+/// Encapsulate a fresh secret to the enforcer's ML-KEM-768 key (base64): the
+/// ciphertext for the statement, base64, and the secret.
+pub fn encapsulate(verifier_kem: &str) -> Result<(String, KemSecret)> {
+    let bytes = STANDARD
+        .decode(verifier_kem)
+        .map_err(|_| channel_error("the enforcer ML-KEM key is not base64"))?;
+    let key = EncapsulationKey::new(&ML_KEM_768, &bytes)
+        .map_err(|_| channel_error("the enforcer ML-KEM key is not an ML-KEM-768 key"))?;
+    let (ciphertext, secret) = key
+        .encapsulate()
+        .map_err(|_| channel_error("could not encapsulate to the enforcer ML-KEM key"))?;
+    Ok((
+        STANDARD.encode(ciphertext.as_ref()),
+        KemSecret::from_slice(secret.as_ref())?,
+    ))
 }
 
 /// What the enforcer sends first.
@@ -154,12 +279,15 @@ pub struct Challenge {
     pub nonce: String,
     /// The enforcer's ephemeral public key for this session, base64.
     pub verifier_key: String,
+    /// The enforcer's ephemeral ML-KEM-768 encapsulation key, base64.
+    pub verifier_kem: String,
     /// When the enforcer issued it.
     pub issued_at: DateTime<Utc>,
 }
 
 impl Challenge {
-    /// A new challenge for `session_id` with `keys`.
+    /// A new challenge for `session_id` with `keys`, which must hold an
+    /// ML-KEM key ([`SessionKeys::generate_with_kem`]).
     pub fn new(session_id: &str, keys: &SessionKeys) -> Result<Self> {
         let mut nonce = [0u8; 32];
         getrandom::fill(&mut nonce)
@@ -168,18 +296,20 @@ impl Challenge {
             session_id: session_id.to_string(),
             nonce: STANDARD.encode(nonce),
             verifier_key: keys.public_key(),
+            verifier_kem: keys.kem_public_key()?,
             issued_at: Utc::now(),
         })
     }
 
     /// What [`SessionBody::check`] compares the statement to.
-    pub fn expectation(&self) -> SessionChallenge {
-        SessionChallenge {
+    pub fn expectation(&self) -> Result<SessionChallenge> {
+        Ok(SessionChallenge {
             nonce: self.nonce.clone(),
             verifier_key: self.verifier_key.clone(),
+            verifier_kem_digest: kem_digest(&self.verifier_kem)?,
             issued_at: self.issued_at,
             nonce_lifetime_seconds: NONCE_LIFETIME_SECONDS,
-        }
+        })
     }
 }
 
@@ -199,13 +329,16 @@ pub enum Side {
 
 impl Handshake {
     /// Start a handshake. `own` are this side's session keys, `remote_key` the
-    /// other side's public key (base64) and `statement_digest` the signed
-    /// session statement's digest, which both sides mix in.
+    /// other side's X25519 public key (base64), `statement_digest` the signed
+    /// session statement's digest, which both sides mix in, and `secret` the
+    /// ML-KEM secret: from [`encapsulate`] on the client, from
+    /// [`SessionKeys::decapsulate`] on the enforcer.
     pub fn new(
         side: Side,
         own: &SessionKeys,
         remote_key: &str,
         statement_digest: &str,
+        secret: &KemSecret,
     ) -> Result<Self> {
         let remote = STANDARD
             .decode(remote_key)
@@ -214,13 +347,16 @@ impl Handshake {
             return Err(channel_error("the remote session key is not 32 bytes"));
         }
         let prologue = prologue(statement_digest);
+        let psk = secret.psk(statement_digest)?;
         let builder = builder()?
             .local_private_key(&own.private)
             .map_err(|error| channel_error(format!("bad local key: {error}")))?
             .remote_public_key(&remote)
             .map_err(|error| channel_error(format!("bad remote key: {error}")))?
             .prologue(&prologue)
-            .map_err(|error| channel_error(format!("bad prologue: {error}")))?;
+            .map_err(|error| channel_error(format!("bad prologue: {error}")))?
+            .psk(0, &psk)
+            .map_err(|error| channel_error(format!("bad pre-shared key: {error}")))?;
         let state = match side {
             Side::Client => builder.build_initiator(),
             Side::Enforcer => builder.build_responder(),
@@ -418,7 +554,7 @@ pub fn verify_transcript(statement_digest: &str, entries: &[TranscriptEntry]) ->
     Ok(())
 }
 
-fn builder() -> Result<snow::Builder<'static>> {
+fn builder<'a>() -> Result<snow::Builder<'a>> {
     let params: snow::params::NoiseParams = NOISE_PATTERN
         .parse()
         .map_err(|error| channel_error(format!("bad noise pattern: {error:?}")))?;
@@ -426,12 +562,12 @@ fn builder() -> Result<snow::Builder<'static>> {
 }
 
 fn prologue(statement_digest: &str) -> Vec<u8> {
-    format!("session/v1 {statement_digest}").into_bytes()
+    format!("session/v2 {statement_digest}").into_bytes()
 }
 
 fn channel_error(reason: impl Into<String>) -> AlienError<ErrorData> {
     AlienError::new(ErrorData::BodyRefused {
-        kind: "session/v1".to_string(),
+        kind: Kind::Session.as_str().to_string(),
         reason: reason.into(),
     })
 }
@@ -448,19 +584,33 @@ mod tests {
     use super::*;
 
     fn pair(digest_client: &str, digest_enforcer: &str) -> Result<(Channel, Channel)> {
+        pair_with(digest_client, digest_enforcer, |ciphertext| ciphertext)
+    }
+
+    /// A handshake in which whatever carries the ML-KEM ciphertext to the
+    /// enforcer may change it.
+    fn pair_with(
+        digest_client: &str,
+        digest_enforcer: &str,
+        carry: impl FnOnce(String) -> String,
+    ) -> Result<(Channel, Channel)> {
         let client_keys = SessionKeys::generate()?;
-        let enforcer_keys = SessionKeys::generate()?;
+        let enforcer_keys = SessionKeys::generate_with_kem()?;
+        let (ciphertext, client_secret) = encapsulate(&enforcer_keys.kem_public_key()?)?;
+        let enforcer_secret = enforcer_keys.decapsulate(&carry(ciphertext))?;
         let mut client = Handshake::new(
             Side::Client,
             &client_keys,
             &enforcer_keys.public_key(),
             digest_client,
+            &client_secret,
         )?;
         let mut enforcer = Handshake::new(
             Side::Enforcer,
             &enforcer_keys,
             &client_keys.public_key(),
             digest_enforcer,
+            &enforcer_secret,
         )?;
         enforcer.read(&client.write()?)?;
         client.read(&enforcer.write()?)?;
@@ -516,14 +666,16 @@ mod tests {
     #[test]
     fn the_handshake_needs_the_keys_the_statement_names() {
         let client_keys = SessionKeys::generate().unwrap();
-        let enforcer_keys = SessionKeys::generate().unwrap();
+        let enforcer_keys = SessionKeys::generate_with_kem().unwrap();
         let relay_keys = SessionKeys::generate().unwrap();
+        let (ciphertext, secret) = encapsulate(&enforcer_keys.kem_public_key().unwrap()).unwrap();
         // The relay substitutes its own key for the enforcer's.
         let mut client = Handshake::new(
             Side::Client,
             &client_keys,
             &relay_keys.public_key(),
             "sha256:s",
+            &secret,
         )
         .unwrap();
         let mut enforcer = Handshake::new(
@@ -531,9 +683,58 @@ mod tests {
             &enforcer_keys,
             &client_keys.public_key(),
             "sha256:s",
+            &enforcer_keys.decapsulate(&ciphertext).unwrap(),
         )
         .unwrap();
         assert!(enforcer.read(&client.write().unwrap()).is_err());
+    }
+
+    #[test]
+    fn the_handshake_needs_the_ml_kem_secret() {
+        // A changed ciphertext decapsulates to an unrelated secret (implicit
+        // rejection), so the handshake fails even with the right X25519 keys.
+        let changed = pair_with("sha256:s", "sha256:s", |ciphertext| {
+            let mut bytes = STANDARD.decode(ciphertext).unwrap();
+            bytes[0] ^= 1;
+            STANDARD.encode(bytes)
+        });
+        assert!(
+            changed.is_err(),
+            "a changed ciphertext can't complete the handshake"
+        );
+
+        // A ciphertext for another enforcer key, too.
+        let other = SessionKeys::generate_with_kem().unwrap();
+        let (foreign, _) = encapsulate(&other.kem_public_key().unwrap()).unwrap();
+        assert!(pair_with("sha256:s", "sha256:s", |_| foreign).is_err());
+
+        let short = pair_with("sha256:s", "sha256:s", |_| STANDARD.encode([0u8; 32]));
+        assert!(short.is_err());
+    }
+
+    #[test]
+    fn a_client_has_no_ml_kem_key_and_a_challenge_needs_one() {
+        let client_keys = SessionKeys::generate().unwrap();
+        client_keys.kem_public_key().expect_err("no ML-KEM key");
+        Challenge::new("ses_1", &client_keys).expect_err("an enforcer challenge needs ML-KEM");
+
+        let enforcer_keys = SessionKeys::generate_with_kem().unwrap();
+        let challenge = Challenge::new("ses_1", &enforcer_keys).unwrap();
+        assert_eq!(
+            STANDARD.decode(&challenge.verifier_kem).unwrap().len(),
+            1184
+        );
+        let expectation = challenge.expectation().unwrap();
+        assert_eq!(
+            expectation.verifier_kem_digest,
+            kem_digest(&enforcer_keys.kem_public_key().unwrap()).unwrap()
+        );
+        let (ciphertext, _) = encapsulate(&challenge.verifier_kem).unwrap();
+        assert_eq!(
+            STANDARD.decode(ciphertext).unwrap().len(),
+            KEM_CIPHERTEXT_BYTES
+        );
+        encapsulate(&STANDARD.encode([0u8; 1183])).expect_err("not an ML-KEM-768 key");
     }
 
     #[test]

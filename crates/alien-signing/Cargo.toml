@@ -27,9 +27,10 @@ getrandom = { workspace = true }
 url = { workspace = true }
 utoipa = { workspace = true, optional = true }
 
-# snow's `std` feature builds ring, whose C code needs a clang with a wasm32 backend. Extension
-# hooks build for wasm32 through alien-core and never open a session.
+# snow's `std` feature builds ring, and aws-lc-rs builds AWS-LC; their C code needs a clang with a
+# wasm32 backend. Extension hooks build for wasm32 through alien-core and never open a session.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+aws-lc-rs = { workspace = true }
 snow = { workspace = true }
 
 [dev-dependencies]

@@ -1,7 +1,7 @@
 //! The engineer's side of a signed exec session.
 //!
 //! A protected machine opens a session only after the engineer's device signs
-//! a `session/v1` statement naming the machine's fresh challenge. The CLI
+//! a `session/v2` statement naming the machine's fresh challenge. The CLI
 //! verifies the project's signer list from the pinned fingerprint, prints
 //! what it is about to sign, signs it, and runs the Noise handshake. From then
 //! on every frame is encrypted, so the control plane relaying the session can
@@ -9,8 +9,8 @@
 
 use alien_error::{AlienError, Context, IntoAlienError};
 use alien_signing::session::{
-    Challenge, Channel, Handshake, SessionBody, SessionKeys, SessionTarget, Side,
-    MAX_SESSION_SECONDS,
+    encapsulate, kem_digest, Challenge, Channel, Handshake, SessionBody, SessionKeys,
+    SessionTarget, Side, MAX_SESSION_SECONDS,
 };
 use alien_signing::{InstallId, Kind, Role};
 use futures::StreamExt;
@@ -106,6 +106,14 @@ where
     let keys = SessionKeys::generate().context(ErrorData::SigningFailed {
         message: "Could not create the session key".to_string(),
     })?;
+    let (client_kem, secret) =
+        encapsulate(&challenge.verifier_kem).context(ErrorData::SigningFailed {
+            message: "The machine's session key is not usable".to_string(),
+        })?;
+    let verifier_kem_digest =
+        kem_digest(&challenge.verifier_kem).context(ErrorData::SigningFailed {
+            message: "The machine's session key is not usable".to_string(),
+        })?;
     let body = SessionBody {
         session_id: challenge.session_id.clone(),
         target: target.clone(),
@@ -117,6 +125,8 @@ where
         verifier_nonce: challenge.nonce.clone(),
         verifier_key: challenge.verifier_key.clone(),
         client_key: keys.public_key(),
+        verifier_kem_digest,
+        client_kem,
     };
     let reaches = match (&target.machine, &target.workload) {
         (Some(machine), _) => format!("machine {machine}"),
@@ -146,10 +156,16 @@ where
         .digest;
 
     let hello = serde_json::json!({ "type": "session", "statement": statement });
-    let mut handshake = Handshake::new(Side::Client, &keys, &challenge.verifier_key, &digest)
-        .context(ErrorData::SigningFailed {
-            message: "Could not start the session handshake".to_string(),
-        })?;
+    let mut handshake = Handshake::new(
+        Side::Client,
+        &keys,
+        &challenge.verifier_key,
+        &digest,
+        &secret,
+    )
+    .context(ErrorData::SigningFailed {
+        message: "Could not start the session handshake".to_string(),
+    })?;
     let first = handshake.write().context(ErrorData::SigningFailed {
         message: "Could not start the session handshake".to_string(),
     })?;

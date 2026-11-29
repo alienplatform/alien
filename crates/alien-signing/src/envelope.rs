@@ -67,7 +67,7 @@ impl Kind {
         match self {
             Self::Release => "release/v2",
             Self::Config => "config/v1",
-            Self::Session => "session/v1",
+            Self::Session => "session/v2",
             Self::SignerList => "signer-list/v1",
         }
     }

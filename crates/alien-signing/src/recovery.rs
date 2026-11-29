@@ -196,7 +196,9 @@ fn info(label: &str, project: &str) -> Vec<u8> {
     format!("{label}\u{0}{project}").into_bytes()
 }
 
-fn hkdf_sha256(ikm: &[u8], info: &[u8]) -> Result<[u8; 48]> {
+/// HKDF-SHA256 (RFC 5869) with a zero salt, 48 bytes out. The first 32 are
+/// its output for a length of 32.
+pub(crate) fn hkdf_sha256(ikm: &[u8], info: &[u8]) -> Result<[u8; 48]> {
     let mut extract =
         Hmac::<Sha256>::new_from_slice(&[0u8; 32]).map_err(|_| invalid("HKDF could not start"))?;
     extract.update(ikm);

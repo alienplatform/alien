@@ -307,3 +307,52 @@ fn wycheproof_ecdsa_p256_through_public_key() {
     }
     assert!(count > 300, "{count} cases");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn acvp_ml_kem_768_decapsulation_and_key_check() {
+    // The session channel's KEM (aws-lc-rs). ACVP has no deterministic
+    // encapsulation entry point in aws-lc-rs, so encapsulation is covered by
+    // decapsulating what it produces in the session tests.
+    use aws_lc_rs::kem::{Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_768};
+    let file = vectors("acvp-ml-kem-768-encapdecap.json");
+    let (mut decapsulated, mut checked) = (0, 0);
+    for (group, case) in cases(&file) {
+        assert_eq!(group["parameterSet"], "ML-KEM-768");
+        match group["function"].as_str().unwrap() {
+            "decapsulation" => {
+                let key = DecapsulationKey::new(&ML_KEM_768, &unhex(&case["dk"])).unwrap();
+                let secret = key
+                    .decapsulate(Ciphertext::from(unhex(&case["c"]).as_slice()))
+                    .unwrap();
+                // Includes changed ciphertexts, which give the implicit
+                // rejection secret rather than an error.
+                assert_eq!(secret.as_ref(), unhex(&case["k"]), "tcId {}", case["tcId"]);
+                decapsulated += 1;
+            }
+            "encapsulationKeyCheck" => {
+                // aws-lc-rs runs FIPS 203's modulus check when it
+                // encapsulates, not when it reads the key: a key that fails
+                // it parses, but nothing can be encapsulated to it.
+                let accepted = EncapsulationKey::new(&ML_KEM_768, &unhex(&case["ek"]))
+                    .is_ok_and(|key| key.encapsulate().is_ok());
+                // And the session channel refuses such a key.
+                assert_eq!(
+                    alien_signing::session::encapsulate(&STANDARD.encode(unhex(&case["ek"])))
+                        .is_ok(),
+                    accepted
+                );
+                assert_eq!(
+                    accepted,
+                    case["testPassed"].as_bool().unwrap(),
+                    "tcId {} ({})",
+                    case["tcId"],
+                    case["reason"]
+                );
+                checked += 1;
+            }
+            other => panic!("unexpected function {other}"),
+        }
+    }
+    assert_eq!((decapsulated, checked), (10, 10));
+}
