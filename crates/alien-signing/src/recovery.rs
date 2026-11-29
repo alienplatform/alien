@@ -2,9 +2,16 @@
 //!
 //! The code is 128 random bits, shown once to the first admin as 32
 //! characters: the bits and a 32-bit check, in Crockford base32. The key is
-//! derived from it with HKDF-SHA256 to 48 bytes and reduced into the P-256
-//! scalar range (FIPS 186-5 A.2.1), so the same code always gives the same
-//! key and the code is never stored anywhere.
+//! derived from it with HKDF-SHA256, so the same code always gives the same
+//! key and the code is never stored anywhere:
+//!
+//! - `ecdsa-p256`: 48 bytes with info `recovery\0<project>`, reduced into
+//!   the P-256 scalar range (FIPS 186-5 A.2.1).
+//! - `ecdsa-p256+mldsa65`: the P-256 half the same way but with info
+//!   `recovery-ecdsa-p256+mldsa65\0<project>`, and the 32-byte ML-DSA-65
+//!   seed with info `recovery-mldsa65\0<project>`. Its P-256 half is not
+//!   the `ecdsa-p256` key of the same code: a composite's halves are not
+//!   also used as keys of their own (RFC 10073 section 9.3).
 
 use std::fmt;
 
@@ -13,7 +20,7 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
 use crate::error::{ErrorData, Result};
-use crate::key::SecretKey;
+use crate::key::{Algorithm, SecretKey};
 
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const SECRET_BYTES: usize = 16;
@@ -117,16 +124,39 @@ impl RecoveryCode {
             .all(|(character, expected)| decode_char(*character) == decode_char(*expected as char))
     }
 
-    /// The recovery key of `project`.
+    /// The `ecdsa-p256` recovery key of `project`.
     pub fn key(&self, project: &str) -> Result<SecretKey> {
-        let okm = hkdf_sha256(&self.0, format!("recovery\u{0}{project}").as_bytes())?;
+        self.key_with(Algorithm::EcdsaP256, project)
+    }
+
+    /// The recovery key of `project` for `algorithm`. Each algorithm's key
+    /// comes from its own HKDF labels, so they share no key material.
+    pub fn key_with(&self, algorithm: Algorithm, project: &str) -> Result<SecretKey> {
+        match algorithm {
+            Algorithm::EcdsaP256 => {
+                SecretKey::from_secret_bytes(&self.p256_scalar("recovery", project)?)
+            }
+            Algorithm::EcdsaP256MlDsa65 => {
+                let scalar = self.p256_scalar("recovery-ecdsa-p256+mldsa65", project)?;
+                let okm = hkdf_sha256(&self.0, &info("recovery-mldsa65", project))?;
+                // HKDF's first 32 bytes are its output for a length of 32.
+                let mut seed = [0u8; 32];
+                seed.copy_from_slice(&okm[..32]);
+                SecretKey::hybrid_from_secret_bytes(&seed, &scalar)
+            }
+        }
+    }
+
+    /// A P-256 scalar in `[1, n - 1]` from 48 HKDF bytes for `label`.
+    fn p256_scalar(&self, label: &str, project: &str) -> Result<[u8; 32]> {
+        let okm = hkdf_sha256(&self.0, &info(label, project))?;
         let mut scalar = reduce_mod_order_minus_one(&okm);
         add_one(&mut scalar);
         let mut bytes = [0u8; 32];
         for (index, limb) in scalar.iter().enumerate() {
             bytes[index * 8..index * 8 + 8].copy_from_slice(&limb.to_be_bytes());
         }
-        SecretKey::from_secret_bytes(&bytes)
+        Ok(bytes)
     }
 
     fn check(&self) -> [u8; CHECK_BYTES] {
@@ -159,6 +189,11 @@ fn decode_char(character: char) -> Option<u8> {
         .iter()
         .position(|&letter| letter as char == character)
         .map(|position| position as u8)
+}
+
+/// HKDF info: the label, a zero byte, then the project.
+fn info(label: &str, project: &str) -> Vec<u8> {
+    format!("{label}\u{0}{project}").into_bytes()
 }
 
 fn hkdf_sha256(ikm: &[u8], info: &[u8]) -> Result<[u8; 48]> {
@@ -249,6 +284,101 @@ mod tests {
         assert_ne!(
             code.key("prj_a").unwrap().public_key(),
             code.key("prj_b").unwrap().public_key()
+        );
+    }
+
+    #[test]
+    fn a_code_derives_the_same_hybrid_key_and_one_per_project() {
+        let code = RecoveryCode::generate().unwrap();
+        let read = RecoveryCode::parse(&code.display()).unwrap();
+        let key = code.key_with(Algorithm::EcdsaP256MlDsa65, "prj_a").unwrap();
+        assert_eq!(key.algorithm(), Algorithm::EcdsaP256MlDsa65);
+        assert_eq!(
+            read.key_with(Algorithm::EcdsaP256MlDsa65, "prj_a")
+                .unwrap()
+                .public_key(),
+            key.public_key()
+        );
+        assert_ne!(
+            code.key_with(Algorithm::EcdsaP256MlDsa65, "prj_b")
+                .unwrap()
+                .public_key(),
+            key.public_key()
+        );
+        let signature = key.sign(b"statement");
+        key.public_key().verify(b"statement", &signature).unwrap();
+    }
+
+    #[test]
+    fn the_hybrid_key_does_not_reuse_the_p256_recovery_key() {
+        let code = RecoveryCode([7u8; SECRET_BYTES]);
+        let p256 = code.key("prj_a").unwrap().public_key();
+        let hybrid = code
+            .key_with(Algorithm::EcdsaP256MlDsa65, "prj_a")
+            .unwrap()
+            .public_key();
+        let (_, p256_bytes) = crate::key::parse_text(p256.as_str(), false).unwrap();
+        let (_, hybrid_bytes) = crate::key::parse_text(hybrid.as_str(), false).unwrap();
+        let classical_half = &hybrid_bytes[crate::hybrid::MLDSA_PUBLIC_KEY_BYTES..];
+        let p256_point =
+            <p256::PublicKey as p256::pkcs8::DecodePublicKey>::from_public_key_der(&p256_bytes)
+                .unwrap();
+        let half_point = p256::PublicKey::from_sec1_bytes(classical_half).unwrap();
+        assert_ne!(p256_point, half_point);
+    }
+
+    #[test]
+    fn derivations_stay_as_released() {
+        // Pinned: a change here makes existing recovery codes derive another
+        // key, and the admin can no longer recover. The P-256 value was
+        // computed by the derivation before the hybrid type existed, and
+        // matches an independent HKDF in Python (`cryptography`); so do the
+        // hybrid's P-256 point and ML-DSA seed below.
+        let code = RecoveryCode([7u8; SECRET_BYTES]);
+        assert_eq!(
+            code.key("prj_a").unwrap().public_key().fingerprint(),
+            "SHA256:e915a72c6a2544c2567241e186920c9219f24fb119b7c920d436ca1c2844cb1d"
+        );
+        assert_eq!(
+            code.key_with(Algorithm::EcdsaP256, "prj_a")
+                .unwrap()
+                .public_key(),
+            code.key("prj_a").unwrap().public_key()
+        );
+        assert_eq!(
+            code.key_with(Algorithm::EcdsaP256MlDsa65, "prj_a")
+                .unwrap()
+                .public_key()
+                .fingerprint(),
+            "SHA256:60658ce0aedb8c0e06dc31bb956f78afd46cb945343180f13aef0547f029ef35"
+        );
+    }
+
+    #[test]
+    fn the_hybrid_halves_are_the_documented_derivations() {
+        let code = RecoveryCode([7u8; SECRET_BYTES]);
+        let hybrid = code
+            .key_with(Algorithm::EcdsaP256MlDsa65, "prj_a")
+            .unwrap()
+            .public_key();
+        let (_, bytes) = crate::key::parse_text(hybrid.as_str(), false).unwrap();
+        let (mldsa, point) = bytes.split_at(crate::hybrid::MLDSA_PUBLIC_KEY_BYTES);
+        // HKDF-SHA256, zero salt, info `recovery-mldsa65\0prj_a`, 32 bytes.
+        let seed: [u8; 32] =
+            hex::decode("01e504f6137fcf9aca0cd0ed54f51aee944e6f3dbbfb774c34909eafc606c3b6")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        assert_eq!(
+            mldsa,
+            crate::hybrid::MlDsaKey::from_seed(&seed).public_key_bytes()
+        );
+        // HKDF-SHA256 to 48 bytes, info `recovery-ecdsa-p256+mldsa65\0prj_a`,
+        // mod (n - 1), plus one, times the generator.
+        assert_eq!(
+            hex::encode(point),
+            "04b7ca26f0c9a2b7a6ed716230af1039261b87998c439016593669eb0ff60aaa\
+             bcad2cf6859a203dc9bcaafbd43a62c632f4e7b412e0e7aa17bc6f619d017a36a9"
         );
     }
 
