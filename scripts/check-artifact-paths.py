@@ -6,8 +6,13 @@ Reads every workflow in .github/workflows/ and every composite action in
 a `path` entry matches a sensitive file pattern, or when an upload sets
 `include-hidden-files` to anything but false without an allow-list entry. Every
 `actions/upload-artifact` step must also be directly preceded by a
-`./.github/actions/scan-artifact` step with the same `path` and `if`, which runs a
-secret scan on exactly those paths. The scan step may not set `continue-on-error`.
+`./.github/actions/scan-artifact` step in the same job with the same `path` and `if`,
+which runs a secret scan on exactly those paths. The scan step may not set
+`continue-on-error`, and the upload may not use `always()`, `failure()` or `cancelled()`
+in its `if`, so a failed scan always stops the upload.
+
+Needs PyYAML (`python3 -m venv .venv && .venv/bin/pip install pyyaml==6.0.2`, then use
+`.venv/bin/python`).
 
 Allow list: .github/artifact-allowlist.txt, one `workflow:step-name | reason`
 per line. Keep this file identical in every repo that carries it.
@@ -17,10 +22,14 @@ Usage: python3 -I scripts/check-artifact-paths.py [--root DIR] [--allowlist FILE
 
 import argparse
 import fnmatch
+import re
 import sys
 from pathlib import Path
 
-import yaml
+try:
+    import yaml
+except ImportError:
+    sys.exit("PyYAML is required: python3 -m venv .venv && .venv/bin/pip install pyyaml==6.0.2, then run this script with .venv/bin/python")
 
 # Matched case-insensitively against every component of a path entry.
 PATH_PATTERNS = [
@@ -87,39 +96,46 @@ def load_allowlist(path):
     return allowed
 
 
-def steps_of(document):
+def step_lists(document):
+    """One list of steps per job (or per composite action): a scan only covers its own job."""
     if not isinstance(document, dict):
         return
     for job in (document.get("jobs") or {}).values():
         if isinstance(job, dict):
-            yield from job.get("steps") or []
+            yield job.get("steps") or []
     runs = document.get("runs")
     if isinstance(runs, dict):
-        yield from runs.get("steps") or []
+        yield runs.get("steps") or []
 
 
+# The action may live under a checkout `path:` (for example `./.ci-tool-versions/.github/...`), but
+# must be a plain relative directory of the workspace: no `..`, no absolute path, no `@ref`.
 SCAN_ACTION = "./.github/actions/scan-artifact"
+SCAN_ACTION_RE = re.compile(r"^\./(?:(?!\.\.?/)[A-Za-z0-9_.-]+/)*\.github/actions/scan-artifact$")
+# A status function makes a step run after an earlier step failed.
+ALWAYS_RUN_RE = re.compile(r"\b(always|failure|cancelled)\s*\(", re.IGNORECASE)
 
 
 def scan_problem(previous, step):
     """Why the step before an upload is not a valid secret scan of it, or None."""
-    if not isinstance(previous, dict) or str(previous.get("uses") or "").strip() != SCAN_ACTION:
+    if not isinstance(previous, dict) or not SCAN_ACTION_RE.match(str(previous.get("uses") or "").strip()):
         return f"has no `{SCAN_ACTION}` step directly before it"
     scan_path = str((previous.get("with") or {}).get("path", "")).strip()
     if scan_path != str((step.get("with") or {}).get("path", "")).strip():
         return "is preceded by a scan step with a different `path`"
     if str(previous.get("if", "")).strip() != str(step.get("if", "")).strip():
         return "is preceded by a scan step with a different `if`"
+    if ALWAYS_RUN_RE.search(str(step.get("if", ""))):
+        return "uses `always()`, `failure()` or `cancelled()` in `if`, so it could run after a failed scan"
     if previous.get("continue-on-error") not in (None, False, "false"):
         return "is preceded by a scan step that sets `continue-on-error`"
     return None
 
 
-def check_file(path, label, allowed):
+def check_steps(steps, label, allowed):
     problems = []
-    document = yaml.safe_load(path.read_text())
     previous = None
-    for index, step in enumerate(steps_of(document), 1):
+    for index, step in enumerate(steps, 1):
         before, previous = previous, step
         if not isinstance(step, dict):
             continue
@@ -140,6 +156,14 @@ def check_file(path, label, allowed):
                 problems.append(f"{key}: {reason}")
         if found and key not in allowed:
             problems.extend(f"{key}: {item}" for item in found)
+    return problems
+
+
+def check_file(path, label, allowed):
+    problems = []
+    document = yaml.safe_load(path.read_text())
+    for steps in step_lists(document):
+        problems += check_steps(steps, label, allowed)
     return problems
 
 

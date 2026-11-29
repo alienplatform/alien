@@ -222,7 +222,7 @@ jobs:
         if: matrix.os == 'linux'
         run: .npm-dev-tools/packages/bindings/scripts/verify-addon-portability.sh "crates/alien-bindings-node/alien-bindings-node.${{ matrix.triple }}.node"
 
-      - uses: ./.github/actions/scan-artifact
+      - uses: ./.npm-dev-tools/.github/actions/scan-artifact
         with:
           path: packages/bindings/npm/${{ matrix.triple }}/alien-bindings-node.${{ matrix.triple }}.node
 
@@ -248,7 +248,7 @@ jobs:
       - name: Assert ai-gateway binary architecture
         run: file "target/${{ matrix.gateway_target }}/release/alien-ai-gateway" | grep -q "${{ matrix.expect_arch }}"
 
-      - uses: ./.github/actions/scan-artifact
+      - uses: ./.npm-dev-tools/.github/actions/scan-artifact
         with:
           path: target/${{ matrix.gateway_target }}/release/alien-ai-gateway
 
@@ -506,7 +506,7 @@ jobs:
             exit 1
           fi
 
-      - uses: ./.github/actions/scan-artifact
+      - uses: ./.npm-dev-tools/.github/actions/scan-artifact
         with:
           path: |
             npm-dev-versions.json

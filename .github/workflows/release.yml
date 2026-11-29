@@ -345,7 +345,7 @@ jobs:
           MISE_DATA_DIR="$RUNNER_TEMP/mise-rust" mise --cd .ci-tool-versions -E release-prepare exec -- cargo install --locked --version "$VERSION" wasm-bindgen-cli
           node packages/permissions/scripts/generate.mjs
 
-      - uses: ./.github/actions/scan-artifact
+      - uses: ./.ci-tool-versions/.github/actions/scan-artifact
         if: ${{ inputs.dry_run }}
         with:
           path: |
@@ -739,7 +739,7 @@ jobs:
             wait_for_crates_io_index "$crate" "$checksum"
           done
 
-      - uses: ./.github/actions/scan-artifact
+      - uses: ./.ci-tool-versions/.github/actions/scan-artifact
         if: ${{ inputs.stable_action == 'qualification' }}
         with:
           path: qualified/crates/
@@ -873,7 +873,7 @@ jobs:
           publish_tarball qualified/npm/alienplatform-sdk-${{ needs.prepare.outputs.version }}.tgz @alienplatform/sdk
           publish_tarball qualified/npm/alienplatform-testing-${{ needs.prepare.outputs.version }}.tgz @alienplatform/testing
 
-      - uses: ./.github/actions/scan-artifact
+      - uses: ./.ci-tool-versions/.github/actions/scan-artifact
         if: ${{ inputs.stable_action == 'qualification' }}
         with:
           path: qualified/npm/
@@ -951,7 +951,7 @@ jobs:
           (cd client-sdks/platform/typescript && npm pack --pack-destination "$destination")
           (cd client-sdks/manager/typescript && npm pack --pack-destination "$destination")
 
-      - uses: ./.github/actions/scan-artifact
+      - uses: ./.ci-tool-versions/.github/actions/scan-artifact
         if: ${{ inputs.stable_action == 'qualification' }}
         with:
           path: qualified/client-sdks/
@@ -1105,7 +1105,7 @@ jobs:
           python -m pip install --force-reinstall dist/*.whl
           python -c 'import alienplatform; import alienplatform._native'
 
-      - uses: ./.github/actions/scan-artifact
+      - uses: ./.ci-tool-versions/.github/actions/scan-artifact
         with:
           path: dist/*.whl
 
@@ -1285,7 +1285,7 @@ jobs:
       - name: Assert staged binary architecture
         run: file "packages/bindings/npm/${{ matrix.triple }}/alien-bindings-node.${{ matrix.triple }}.node" | grep -q "${{ matrix.expect_arch }}"
 
-      - uses: ./.github/actions/scan-artifact
+      - uses: ./.ci-tool-versions/.github/actions/scan-artifact
         with:
           path: packages/bindings/npm/${{ matrix.triple }}/alien-bindings-node.${{ matrix.triple }}.node
 
@@ -1312,7 +1312,7 @@ jobs:
       - name: Assert ai-gateway binary architecture
         run: file "target/${{ matrix.gateway_target }}/release/alien-ai-gateway" | grep -q "${{ matrix.expect_arch }}"
 
-      - uses: ./.github/actions/scan-artifact
+      - uses: ./.ci-tool-versions/.github/actions/scan-artifact
         with:
           path: target/${{ matrix.gateway_target }}/release/alien-ai-gateway
 
@@ -1524,7 +1524,7 @@ jobs:
       - name: Pack bindings wrapper
         run: pnpm --filter @alienplatform/bindings pack --pack-destination "$PWD/qualified/bindings"
 
-      - uses: ./.github/actions/scan-artifact
+      - uses: ./.ci-tool-versions/.github/actions/scan-artifact
         with:
           path: qualified/bindings/
 
@@ -1709,7 +1709,7 @@ jobs:
       - name: Pack ai-gateway wrapper
         run: pnpm --filter @alienplatform/ai-gateway pack --pack-destination "$PWD/qualified/ai-gateway"
 
-      - uses: ./.github/actions/scan-artifact
+      - uses: ./.ci-tool-versions/.github/actions/scan-artifact
         with:
           path: qualified/ai-gateway/
 
@@ -1868,7 +1868,7 @@ jobs:
             cp "target/x86_64-unknown-linux-musl/release/${binary}" "staged/x86_64-unknown-linux-musl/${binary}"
           done
 
-      - uses: ./.github/actions/scan-artifact
+      - uses: ./.ci-tool-versions/.github/actions/scan-artifact
         with:
           path: staged/x86_64-unknown-linux-musl/
 
@@ -1935,7 +1935,7 @@ jobs:
             cp "target/aarch64-unknown-linux-musl/release/${binary}" "staged/aarch64-unknown-linux-musl/${binary}"
           done
 
-      - uses: ./.github/actions/scan-artifact
+      - uses: ./.ci-tool-versions/.github/actions/scan-artifact
         with:
           path: staged/aarch64-unknown-linux-musl/
 
@@ -2016,7 +2016,7 @@ jobs:
             cp "target/aarch64-apple-darwin/release/${binary}" "staged/aarch64-apple-darwin/${binary}"
           done
 
-      - uses: ./.github/actions/scan-artifact
+      - uses: ./.ci-tool-versions/.github/actions/scan-artifact
         with:
           path: staged/aarch64-apple-darwin/
 
@@ -2103,7 +2103,7 @@ jobs:
           cp target/x86_64-pc-windows-msvc/release/alien-deploy.exe staged/x86_64-pc-windows-msvc/
           cp target/x86_64-pc-windows-msvc/release/alien-operator.exe staged/x86_64-pc-windows-msvc/
 
-      - uses: ./.github/actions/scan-artifact
+      - uses: ./.ci-tool-versions/.github/actions/scan-artifact
         with:
           path: staged/x86_64-pc-windows-msvc/
 
