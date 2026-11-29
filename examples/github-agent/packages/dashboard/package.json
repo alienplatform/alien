@@ -34,7 +34,7 @@
     "github-agent-remote-agent": "file:../remote-agent",
     "input-otp": "1.4.1",
     "lucide-react": "^0.468.0",
-    "next": "15.5.28",
+    "next": "15.5.29",
     "next-themes": "^0.4.6",
     "pg": "^8.13.1",
     "radix-ui": "^1.6.7",
