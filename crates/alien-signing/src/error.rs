@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, AlienErrorData, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ErrorData {
-    /// A key is not a valid ECDSA P-256 key in the expected encoding.
+    /// A key is not a valid key of a known algorithm in the expected encoding.
     #[error(
         code = "SIGNING_KEY_INVALID",
         message = "Invalid signing key: {reason}",

@@ -14,7 +14,8 @@
 //! - [`config`]: the `config/v1` body;
 //! - [`binding`]: binding values computed from the install, not the control plane;
 //! - [`session`]: `session/v1` and the encrypted session channel;
-//! - [`recovery`]: the recovery code and the key it derives.
+//! - [`recovery`]: the recovery code and the key it derives;
+//! - [`key`] and [`hybrid`]: key algorithms and their text forms.
 
 #![expect(
     clippy::result_large_err,
@@ -25,6 +26,7 @@ pub mod binding;
 pub mod config;
 pub mod envelope;
 pub mod error;
+pub mod hybrid;
 pub mod key;
 pub mod ledger;
 pub mod recovery;
@@ -42,7 +44,7 @@ pub use binding::{
 pub use config::ConfigBody;
 pub use envelope::{Envelope, Kind, Opened, Role, Signature, SignedStatement};
 pub use error::{ErrorData, Result};
-pub use key::{PublicKey, SecretKey, PUBLIC_KEY_PREFIX};
+pub use key::{Algorithm, PublicKey, SecretKey, PUBLIC_KEY_PREFIX};
 pub use ledger::{Entry, Ledger};
 pub use recovery::RecoveryCode;
 pub use release::{

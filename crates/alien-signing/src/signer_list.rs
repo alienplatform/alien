@@ -66,7 +66,8 @@ impl KeyBackend {
 pub struct Signer {
     /// Unique id, such as `ci` or `alice-macbook`.
     pub id: String,
-    /// `ecdsa-p256:<base64 SPKI>`.
+    /// The key in text form, which names its algorithm: `ecdsa-p256:<base64
+    /// SPKI>` or `ecdsa-p256+mldsa65:<base64>` (see [`crate::key`]).
     pub key: String,
     /// Where the key lives.
     pub kind: SignerKind,

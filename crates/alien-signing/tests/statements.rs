@@ -1129,3 +1129,51 @@ fn the_workloads_own_binding_and_the_telemetry_switch_pass_when_they_say_only_th
         );
     }
 }
+
+#[test]
+fn a_hybrid_key_on_the_list_signs_releases_and_its_p256_half_alone_does_not() {
+    let keys = keys();
+    let scalar = [11u8; 32];
+    let hybrid = alien_signing::SecretKey::hybrid_from_secret_bytes(&[12u8; 32], &scalar).unwrap();
+    let classical_half = alien_signing::SecretKey::from_secret_bytes(&scalar).unwrap();
+    let mut body = genesis_body(&keys);
+    body.previous = Some(genesis(&keys).open().unwrap().digest);
+    body.signers.push(signer(
+        "ci-hybrid",
+        &hybrid,
+        alien_signing::SignerKind::Ci,
+        &[alien_signing::Role::Release],
+    ));
+    let version_2 = list(PROJECT, 2, 1, body)
+        .sign_with("alice-laptop", &keys.admin)
+        .unwrap();
+    let trust = trust(&keys, &[genesis(&keys), version_2]);
+
+    let unsigned = || statement("release/v2", PROJECT, None, 7, 2, release_body());
+    let verified = trust
+        .verify_release(&unsigned().sign_with("ci-hybrid", &hybrid).unwrap(), now())
+        .expect("a hybrid signature by a listed hybrid key verifies");
+    assert!(verified.signers.contains("ci-hybrid"));
+
+    // The same P-256 scalar signing alone, under the hybrid signer's id.
+    let refused = trust
+        .verify_release(
+            &unsigned().sign_with("ci-hybrid", &classical_half).unwrap(),
+            now(),
+        )
+        .expect_err("a P-256 signature for a hybrid key");
+    assert_eq!(refused.code, "SIGNING_SIGNATURE_REFUSED");
+    assert!(refused.message.contains("ci-hybrid"), "{}", refused.message);
+
+    // A hybrid signature beside a broken one still refuses the statement.
+    let mut both = unsigned()
+        .sign_with("ci-hybrid", &hybrid)
+        .unwrap()
+        .sign_with("ci", &keys.ci)
+        .unwrap();
+    both.signatures[1].sig = both.signatures[0].sig.clone();
+    assert_eq!(
+        code(trust.verify_release(&both, now())),
+        "SIGNING_SIGNATURE_REFUSED"
+    );
+}
