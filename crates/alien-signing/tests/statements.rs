@@ -1194,3 +1194,95 @@ fn a_hybrid_key_on_the_list_signs_releases_and_its_p256_half_alone_does_not() {
         "SIGNING_SIGNATURE_REFUSED"
     );
 }
+
+/// The whole `session/v2` exchange as an enforcer and a client run it: the
+/// challenge crosses as JSON, the client signs a statement naming the
+/// enforcer's ML-KEM key and its ciphertext, and the enforcer verifies it,
+/// decapsulates and completes the handshake. A relay that swaps the ML-KEM
+/// key in the challenge gets the session refused before any handshake.
+#[test]
+fn a_session_v2_exchange_runs_end_to_end_and_a_swapped_kem_key_is_refused() {
+    use alien_signing::session::{
+        encapsulate, kem_digest, Challenge, FrameKind, Handshake, SessionKeys, Side,
+    };
+
+    let keys = keys();
+    let trust = trust(&keys, &[genesis(&keys)]);
+    let enforcer_keys = SessionKeys::generate_with_kem().unwrap();
+    let challenge = Challenge::new("ses_1", &enforcer_keys).unwrap();
+    let wire = serde_json::to_string(&challenge).unwrap();
+
+    let client_side = |wire: &str| {
+        let challenge: Challenge = serde_json::from_str(wire).unwrap();
+        let client_keys = SessionKeys::generate().unwrap();
+        let (client_kem, secret) = encapsulate(&challenge.verifier_kem).unwrap();
+        let mut body = session_body();
+        body.verifier_nonce = challenge.nonce.clone();
+        body.verifier_key = challenge.verifier_key.clone();
+        body.client_key = client_keys.public_key();
+        body.verifier_kem_digest = kem_digest(&challenge.verifier_kem).unwrap();
+        body.client_kem = client_kem;
+        let statement = statement("session/v2", PROJECT, Some(INSTALL), 1, 1, body)
+            .sign_with("alice-laptop", &keys.admin)
+            .unwrap();
+        (statement, client_keys, secret, challenge.verifier_key)
+    };
+
+    let (signed, client_keys, client_secret, verifier_key) = client_side(&wire);
+    let verified = trust
+        .verify::<SessionBody>(&signed, Kind::Session, now())
+        .unwrap();
+    verified
+        .body
+        .check(&challenge.expectation().unwrap(), chrono::Utc::now())
+        .unwrap();
+    let enforcer_secret = enforcer_keys
+        .decapsulate(&verified.body.client_kem)
+        .unwrap();
+    let mut client = Handshake::new(
+        Side::Client,
+        &client_keys,
+        &verifier_key,
+        &verified.digest,
+        &client_secret,
+    )
+    .unwrap();
+    let mut enforcer = Handshake::new(
+        Side::Enforcer,
+        &enforcer_keys,
+        &verified.body.client_key,
+        &verified.digest,
+        &enforcer_secret,
+    )
+    .unwrap();
+    enforcer.read(&client.write().unwrap()).unwrap();
+    client.read(&enforcer.write().unwrap()).unwrap();
+    let (mut client, mut enforcer) = (client.finish().unwrap(), enforcer.finish().unwrap());
+    let frame = client.seal(FrameKind::Data, b"uptime\n").unwrap();
+    assert_eq!(
+        enforcer.open(&frame).unwrap(),
+        (FrameKind::Data, b"uptime\n".to_vec())
+    );
+
+    // The relay puts its own ML-KEM key in the challenge to learn the secret.
+    let relay = SessionKeys::generate_with_kem().unwrap();
+    let mut swapped: serde_json::Value = serde_json::from_str(&wire).unwrap();
+    swapped["verifierKem"] = relay.kem_public_key().unwrap().into();
+    let (signed, ..) = client_side(&swapped.to_string());
+    let verified = trust
+        .verify::<SessionBody>(&signed, Kind::Session, now())
+        .unwrap();
+    let refused = verified
+        .body
+        .check(&challenge.expectation().unwrap(), chrono::Utc::now())
+        .expect_err("a statement naming another ML-KEM key");
+    assert!(
+        refused.message.contains("another enforcer ML-KEM key"),
+        "{}",
+        refused.message
+    );
+
+    // A v1 statement is no longer a statement of any kind.
+    let v1 = statement("session/v1", PROJECT, Some(INSTALL), 2, 1, session_body());
+    assert_eq!(code(v1.open()), "SIGNING_STATEMENT_MALFORMED");
+}
