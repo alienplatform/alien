@@ -33,3 +33,4 @@ snow = { workspace = true }
 
 [dev-dependencies]
 flate2 = { workspace = true }
+fips204 = { workspace = true }
