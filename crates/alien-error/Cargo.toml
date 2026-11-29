@@ -4,6 +4,8 @@ version.workspace = true
 edition = "2021"
 description = "Error types for the Alien platform"
 license-file.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 [lib]
 name = "alien_error"
