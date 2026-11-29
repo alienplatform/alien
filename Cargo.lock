@@ -1633,6 +1633,7 @@ dependencies = [
  "alien-error",
  "base64 0.22.1",
  "chrono",
+ "ed25519-compact",
  "fips204",
  "flate2",
  "getrandom 0.3.4",

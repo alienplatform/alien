@@ -266,6 +266,35 @@ pub enum ErrorData {
         /// Why it was refused.
         reason: String,
     },
+
+    /// A version of a manager's bundle signing keys does not extend the
+    /// trusted chain.
+    #[error(
+        code = "SIGNING_BUNDLE_KEYS_REFUSED",
+        message = "Bundle key version {version} refused: {reason}",
+        retryable = "false",
+        internal = "false",
+        http_status_code = 403
+    )]
+    BundleKeysRefused {
+        /// Version the refused statement claims, or 0 when it can't be read.
+        version: u64,
+        /// Why it was refused.
+        reason: String,
+    },
+
+    /// A bundle manifest is not signed by the newest bundle keys.
+    #[error(
+        code = "SIGNING_BUNDLE_MANIFEST_REFUSED",
+        message = "Bundle manifest refused: {reason}",
+        retryable = "false",
+        internal = "false",
+        http_status_code = 403
+    )]
+    BundleManifestRefused {
+        /// Why it was refused.
+        reason: String,
+    },
 }
 
 /// Result type of this crate.

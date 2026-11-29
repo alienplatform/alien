@@ -15,6 +15,7 @@
 //! - [`binding`]: binding values computed from the install, not the control plane;
 //! - [`session`]: `session/v1` and the encrypted session channel;
 //! - [`recovery`]: the recovery code and the key it derives;
+//! - [`bundle_keys`]: the chain of keys a manager signs air-gapped bundles with;
 //! - [`key`] and [`hybrid`]: key algorithms and their text forms.
 
 #![expect(
@@ -23,6 +24,7 @@
 )]
 
 pub mod binding;
+pub mod bundle_keys;
 pub mod config;
 pub mod envelope;
 pub mod error;
@@ -41,6 +43,7 @@ pub use binding::{
     binding_env, binding_env_name, binding_env_with, check_own_binding, resolve_bindings,
     BindingContext, Bindings, OwnBindingFacts,
 };
+pub use bundle_keys::{BundleKey, BundleKeyChain, BundleKeysBody};
 pub use config::ConfigBody;
 pub use envelope::{Envelope, Kind, Opened, Role, Signature, SignedStatement};
 pub use error::{ErrorData, Result};
