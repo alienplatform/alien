@@ -1182,7 +1182,7 @@ fn a_hybrid_key_on_the_list_signs_releases_and_its_p256_half_alone_does_not() {
     assert_eq!(refused.code, "SIGNING_SIGNATURE_REFUSED");
     assert!(refused.message.contains("ci-hybrid"), "{}", refused.message);
 
-    // A hybrid signature beside a broken one still refuses the statement.
+    // A hybrid signature beside an invalid one still refuses the statement.
     let mut both = unsigned()
         .sign_with("ci-hybrid", &hybrid)
         .unwrap()

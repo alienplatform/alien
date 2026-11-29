@@ -9,10 +9,10 @@
 //! 3. Both sides run `Noise_KKpsk0_25519_ChaChaPoly_SHA256` with the two
 //!    X25519 keys and a pre-shared key derived from the ML-KEM secret and the
 //!    statement's digest, also bound to the digest in the prologue. So the
-//!    session is the one that was signed, and its traffic stays secret unless
-//!    both X25519 and ML-KEM-768 are broken. Every later frame is encrypted
-//!    and numbered: whoever relays the frames reads nothing, and a frame it
-//!    injects, drops, reorders or replays fails to decrypt.
+//!    session is the one that was signed, and its keys come from both the
+//!    X25519 exchange and the ML-KEM-768 secret. Every later frame is
+//!    encrypted and numbered: whoever relays the frames reads nothing, and a
+//!    frame it injects, drops, reorders or replays fails to decrypt.
 //! 4. The enforcer appends every frame to a hash-chained [`Transcript`].
 
 use alien_error::AlienError;
