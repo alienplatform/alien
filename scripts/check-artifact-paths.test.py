@@ -27,12 +27,18 @@ jobs:
 """
 
 
-def step(uses, path, extra=""):
+def step(uses, path, extra="", scan=True):
+    scan_step = ""
+    if scan and uses.startswith("actions/upload-artifact"):
+        scan_step = f"""      - uses: ./.github/actions/scan-artifact
+        with:
+          path: {path}
+"""
     return f"""
 jobs:
   j:
     steps:
-      - name: S
+{scan_step}      - name: S
         uses: {uses}
         with:
           path: {path}
@@ -75,6 +81,32 @@ class ArtifactPathsTest(unittest.TestCase):
         self.write(".github/workflows/a.yml", step("actions/upload-artifact@v4", "build/", "          include-hidden-files: false\n"))
         self.assertEqual(self.run_check().returncode, 0)
 
+    def test_upload_without_scan_fails(self):
+        self.write(".github/workflows/a.yml", step("actions/upload-artifact@v4", "build/", scan=False))
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("a.yml:S: has no `./.github/actions/scan-artifact` step directly before it", result.stdout)
+
+    def test_scan_of_other_path_or_condition_fails(self):
+        other_path = step("actions/upload-artifact@v4", "build/").replace("path: build/", "path: dist/", 1)
+        self.write(".github/workflows/a.yml", other_path)
+        self.assertIn("different `path`", self.run_check().stdout)
+        other_if = step("actions/upload-artifact@v4", "build/", "        if: always()\n")
+        self.write(".github/workflows/a.yml", other_if.replace("        if: always()\n", "", 0).replace("      - name: S\n        uses", "      - name: S\n        if: always()\n        uses"))
+        self.assertIn("different `if`", self.run_check().stdout)
+
+    def test_scan_that_continues_on_error_fails(self):
+        text = step("actions/upload-artifact@v4", "build/").replace(
+            "      - uses: ./.github/actions/scan-artifact\n", "      - uses: ./.github/actions/scan-artifact\n        continue-on-error: true\n")
+        self.write(".github/workflows/a.yml", text)
+        self.assertIn("continue-on-error", self.run_check().stdout)
+
+    def test_scan_not_directly_before_fails(self):
+        text = step("actions/upload-artifact@v4", "build/").replace(
+            "      - name: S\n", "      - run: echo hi\n      - name: S\n")
+        self.write(".github/workflows/a.yml", text)
+        self.assertIn("has no `./.github/actions/scan-artifact` step", self.run_check().stdout)
+
     def test_good_upload_passes(self):
         self.write(".github/workflows/a.yml", step("actions/upload-artifact@v4", "target/release/tool"))
         result = self.run_check()
@@ -111,7 +143,8 @@ class ArtifactPathsTest(unittest.TestCase):
         self.assertEqual(self.run_check().returncode, 0)
 
     def test_allow_list(self):
-        self.write(".github/workflows/e2e.yml", OLD_E2E_UPLOAD)
+        scan = "      - uses: ./.github/actions/scan-artifact\n        with:\n          path: |\n            .env.test\n            .alien-kubeconfigs/\n"
+        self.write(".github/workflows/e2e.yml", OLD_E2E_UPLOAD.replace("      - name: Upload", scan + "      - name: Upload"))
         self.write(".github/artifact-allowlist.txt", "# c\ne2e.yml:Upload .env.test artifact | test fixture\n")
         self.assertEqual(self.run_check().returncode, 0)
 

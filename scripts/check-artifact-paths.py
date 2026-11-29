@@ -4,7 +4,10 @@
 Reads every workflow in .github/workflows/ and every composite action in
 .github/actions/. An `actions/upload-artifact` or `actions/cache` step fails when
 a `path` entry matches a sensitive file pattern, or when an upload sets
-`include-hidden-files` to anything but false without an allow-list entry.
+`include-hidden-files` to anything but false without an allow-list entry. Every
+`actions/upload-artifact` step must also be directly preceded by a
+`./.github/actions/scan-artifact` step with the same `path` and `if`, which runs a
+secret scan on exactly those paths. The scan step may not set `continue-on-error`.
 
 Allow list: .github/artifact-allowlist.txt, one `workflow:step-name | reason`
 per line. Keep this file identical in every repo that carries it.
@@ -95,10 +98,29 @@ def steps_of(document):
         yield from runs.get("steps") or []
 
 
+SCAN_ACTION = "./.github/actions/scan-artifact"
+
+
+def scan_problem(previous, step):
+    """Why the step before an upload is not a valid secret scan of it, or None."""
+    if not isinstance(previous, dict) or str(previous.get("uses") or "").strip() != SCAN_ACTION:
+        return f"has no `{SCAN_ACTION}` step directly before it"
+    scan_path = str((previous.get("with") or {}).get("path", "")).strip()
+    if scan_path != str((step.get("with") or {}).get("path", "")).strip():
+        return "is preceded by a scan step with a different `path`"
+    if str(previous.get("if", "")).strip() != str(step.get("if", "")).strip():
+        return "is preceded by a scan step with a different `if`"
+    if previous.get("continue-on-error") not in (None, False, "false"):
+        return "is preceded by a scan step that sets `continue-on-error`"
+    return None
+
+
 def check_file(path, label, allowed):
     problems = []
     document = yaml.safe_load(path.read_text())
+    previous = None
     for index, step in enumerate(steps_of(document), 1):
+        before, previous = previous, step
         if not isinstance(step, dict):
             continue
         uses = str(step.get("uses") or "")
@@ -112,6 +134,10 @@ def check_file(path, label, allowed):
         hidden = str(with_.get("include-hidden-files", "false")).strip().lower()
         if is_upload and hidden != "false":
             found.append("sets `include-hidden-files`")
+        if is_upload:
+            reason = scan_problem(before, step)
+            if reason:
+                problems.append(f"{key}: {reason}")
         if found and key not in allowed:
             problems.extend(f"{key}: {item}" for item in found)
     return problems

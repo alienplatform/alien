@@ -124,6 +124,10 @@ jobs:
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
           args: --manifest-path crates/alien-bindings-python/Cargo.toml --release --out dist --no-default-features --features all-platforms,platform-sdk
+      - uses: ./.github/actions/scan-artifact
+        with:
+          path: dist/*.whl
+
       - uses: actions/upload-artifact@v4
         with:
           name: alienplatform-${{ matrix.os }}-${{ matrix.target }}

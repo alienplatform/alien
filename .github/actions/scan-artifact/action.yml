@@ -1,0 +1,84 @@
+name: Scan artifact paths for secrets
+description: >
+  Runs TruffleHog on the exact paths an `actions/upload-artifact` step is about to upload and
+  fails on verified or unknown results. Put it directly before the upload with the same `path`.
+
+inputs:
+  path:
+    description: The `path` value of the upload step that follows (one entry per line).
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Scan paths with TruffleHog
+      shell: bash
+      env:
+        SCAN_PATHS: ${{ inputs.path }}
+        EXCLUDE_FILE: ${{ github.action_path }}/exclude-paths.txt
+        TRUFFLEHOG_VERSION: "3.100.1"
+      run: |
+        set -euo pipefail
+
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64)   asset=linux_amd64;   sha256=b2460688116f29ce33f1afe16d14fef3fa3db928e74ba55a6c9fed392c60ad69 ;;
+          Linux-ARM64) asset=linux_arm64;   sha256=017b4f2124199c164579caff85c07839be1c79f6e5908b0f1dd3bccc775c6452 ;;
+          macOS-ARM64) asset=darwin_arm64;  sha256=baf7600403c029adcaabbc7efd262c5e26b7c654fb88d7334eb56682aaa2f000 ;;
+          macOS-X64)   asset=darwin_amd64;  sha256=928cb350c72861077e1e05cca1570513418c54ad22a4fd61141f9fc97634c62f ;;
+          Windows-X64) asset=windows_amd64; sha256=c09bf4660d3d38adb270932bb5cd58ee572867b315cf70dccfe3d217654016ea ;;
+          *) echo "::error::No pinned TruffleHog build for $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
+        esac
+
+        # Each run downloads into a fresh directory; the archive must match the pinned sha256.
+        dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/trufflehog.XXXXXX")"
+        archive="$dir/trufflehog.tar.gz"
+        curl --fail --silent --show-error --location --retry 3 \
+          --output "$archive" \
+          "https://github.com/trufflesecurity/trufflehog/releases/download/v${TRUFFLEHOG_VERSION}/trufflehog_${TRUFFLEHOG_VERSION}_${asset}.tar.gz"
+        if command -v sha256sum >/dev/null; then
+          actual="$(sha256sum "$archive" | cut -d' ' -f1)"
+        else
+          actual="$(shasum -a 256 "$archive" | cut -d' ' -f1)"
+        fi
+        if [ "$actual" != "$sha256" ]; then
+          echo "::error::TruffleHog archive sha256 mismatch: expected $sha256, got $actual"
+          exit 1
+        fi
+        mkdir "$dir/bin"
+        tar -xzf "$archive" -C "$dir/bin"
+        bin="$dir/bin/trufflehog"
+        [ -x "$bin" ] || bin="$bin.exe"
+
+        # Expand the upload step's path entries the way a shell would. Exclusion entries (`!...`)
+        # are ignored, so the scan covers a superset of what is uploaded.
+        shopt -s globstar nullglob dotglob
+        targets=()
+        while IFS= read -r entry; do
+          entry="${entry#"${entry%%[![:space:]]*}"}"
+          entry="${entry%"${entry##*[![:space:]]}"}"
+          [ -z "$entry" ] && continue
+          case "$entry" in "!"*) continue ;; esac
+          matches=( $entry )
+          if [ "${#matches[@]}" -eq 0 ]; then
+            echo "No match for path entry: $entry"
+          else
+            targets+=( "${matches[@]}" )
+          fi
+        done <<< "$SCAN_PATHS"
+
+        if [ "${#targets[@]}" -eq 0 ]; then
+          echo "Nothing to scan: no path entry matched a file."
+          exit 0
+        fi
+
+        exclude=()
+        if grep -qvE '^\s*(#|$)' "$EXCLUDE_FILE"; then
+          # The exclude file is `regex | reason`; TruffleHog takes the regex only.
+          grep -vE '^\s*(#|$)' "$EXCLUDE_FILE" | cut -d'|' -f1 | sed 's/[[:space:]]*$//' > "$dir/exclude.txt"
+          exclude=( --exclude-paths "$dir/exclude.txt" )
+        fi
+
+        start=$SECONDS
+        "$bin" filesystem "${targets[@]}" \
+          --results=verified,unknown --fail --no-update --no-color "${exclude[@]}"
+        echo "Secret scan took $((SECONDS - start))s"

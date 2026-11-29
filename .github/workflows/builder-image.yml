@@ -80,6 +80,10 @@ jobs:
           mkdir -p digests
           printf '%s\n' "$DIGEST" > "digests/${{ matrix.arch }}"
 
+      - uses: ./.github/actions/scan-artifact
+        with:
+          path: digests/${{ matrix.arch }}
+
       - uses: actions/upload-artifact@v7
         with:
           name: builder-image-digest-${{ matrix.arch }}

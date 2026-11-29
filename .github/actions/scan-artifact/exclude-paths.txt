@@ -1,0 +1,2 @@
+# Known test fixtures that look like secrets. Format: `path-regex | reason`, one per line.
+# Reviewed: every line needs a reason. TruffleHog matches the regex against the scanned file path.

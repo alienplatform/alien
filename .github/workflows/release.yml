@@ -345,6 +345,39 @@ jobs:
           MISE_DATA_DIR="$RUNNER_TEMP/mise-rust" mise --cd .ci-tool-versions -E release-prepare exec -- cargo install --locked --version "$VERSION" wasm-bindgen-cli
           node packages/permissions/scripts/generate.mjs
 
+      - uses: ./.github/actions/scan-artifact
+        if: ${{ inputs.dry_run }}
+        with:
+          path: |
+            Cargo.toml
+            Cargo.lock
+            packages/core/package.json
+            packages/permissions/package.json
+            packages/permissions/generated
+            packages/commands/package.json
+            packages/sdk/package.json
+            packages/testing/package.json
+            client-sdks/platform/typescript/package.json
+            client-sdks/platform/typescript/jsr.json
+            client-sdks/platform/typescript/package-lock.json
+            client-sdks/platform/typescript/.speakeasy/gen.yaml
+            client-sdks/platform/typescript/.speakeasy/gen.lock
+            client-sdks/platform/typescript/src/lib/config.ts
+            client-sdks/manager/typescript/package.json
+            client-sdks/manager/typescript/jsr.json
+            client-sdks/manager/typescript/package-lock.json
+            client-sdks/manager/typescript/examples/package-lock.json
+            client-sdks/manager/typescript/.speakeasy/gen.yaml
+            client-sdks/manager/typescript/.speakeasy/gen.lock
+            client-sdks/manager/typescript/src/lib/config.ts
+            packages/bindings/package.json
+            crates/alien-bindings-node/package.json
+            packages/bindings/npm/darwin-arm64/package.json
+            packages/bindings/npm/darwin-x64/package.json
+            packages/bindings/npm/linux-x64-gnu/package.json
+            packages/bindings/npm/linux-arm64-gnu/package.json
+            packages/ai-gateway/package.json
+
       # Dry-run build jobs start from the untagged commit, so carry the exact
       # versioned manifests that a real release would commit into those fresh
       # checkouts. This keeps the addon binary, wrapper, and platform packages
@@ -706,6 +739,11 @@ jobs:
             wait_for_crates_io_index "$crate" "$checksum"
           done
 
+      - uses: ./.github/actions/scan-artifact
+        if: ${{ inputs.stable_action == 'qualification' }}
+        with:
+          path: qualified/crates/
+
       - name: Upload qualified crates
         if: ${{ inputs.stable_action == 'qualification' }}
         uses: actions/upload-artifact@v7
@@ -835,6 +873,11 @@ jobs:
           publish_tarball qualified/npm/alienplatform-sdk-${{ needs.prepare.outputs.version }}.tgz @alienplatform/sdk
           publish_tarball qualified/npm/alienplatform-testing-${{ needs.prepare.outputs.version }}.tgz @alienplatform/testing
 
+      - uses: ./.github/actions/scan-artifact
+        if: ${{ inputs.stable_action == 'qualification' }}
+        with:
+          path: qualified/npm/
+
       - name: Upload qualified npm packages
         if: ${{ inputs.stable_action == 'qualification' }}
         uses: actions/upload-artifact@v7
@@ -907,6 +950,11 @@ jobs:
           destination="$PWD/qualified/client-sdks"
           (cd client-sdks/platform/typescript && npm pack --pack-destination "$destination")
           (cd client-sdks/manager/typescript && npm pack --pack-destination "$destination")
+
+      - uses: ./.github/actions/scan-artifact
+        if: ${{ inputs.stable_action == 'qualification' }}
+        with:
+          path: qualified/client-sdks/
 
       - name: Upload qualified client SDKs
         if: ${{ inputs.stable_action == 'qualification' }}
@@ -1056,6 +1104,10 @@ jobs:
         run: |
           python -m pip install --force-reinstall dist/*.whl
           python -c 'import alienplatform; import alienplatform._native'
+
+      - uses: ./.github/actions/scan-artifact
+        with:
+          path: dist/*.whl
 
       - name: Upload qualified Python wheel
         uses: actions/upload-artifact@v7
@@ -1233,6 +1285,10 @@ jobs:
       - name: Assert staged binary architecture
         run: file "packages/bindings/npm/${{ matrix.triple }}/alien-bindings-node.${{ matrix.triple }}.node" | grep -q "${{ matrix.expect_arch }}"
 
+      - uses: ./.github/actions/scan-artifact
+        with:
+          path: packages/bindings/npm/${{ matrix.triple }}/alien-bindings-node.${{ matrix.triple }}.node
+
       - name: Upload addon artifact
         uses: actions/upload-artifact@v7
         with:
@@ -1255,6 +1311,10 @@ jobs:
 
       - name: Assert ai-gateway binary architecture
         run: file "target/${{ matrix.gateway_target }}/release/alien-ai-gateway" | grep -q "${{ matrix.expect_arch }}"
+
+      - uses: ./.github/actions/scan-artifact
+        with:
+          path: target/${{ matrix.gateway_target }}/release/alien-ai-gateway
 
       - name: Upload ai-gateway binary artifact
         uses: actions/upload-artifact@v7
@@ -1464,6 +1524,10 @@ jobs:
       - name: Pack bindings wrapper
         run: pnpm --filter @alienplatform/bindings pack --pack-destination "$PWD/qualified/bindings"
 
+      - uses: ./.github/actions/scan-artifact
+        with:
+          path: qualified/bindings/
+
       - name: Upload qualified bindings packages
         uses: actions/upload-artifact@v7
         with:
@@ -1645,6 +1709,10 @@ jobs:
       - name: Pack ai-gateway wrapper
         run: pnpm --filter @alienplatform/ai-gateway pack --pack-destination "$PWD/qualified/ai-gateway"
 
+      - uses: ./.github/actions/scan-artifact
+        with:
+          path: qualified/ai-gateway/
+
       - name: Upload qualified ai-gateway packages
         uses: actions/upload-artifact@v7
         with:
@@ -1800,6 +1868,10 @@ jobs:
             cp "target/x86_64-unknown-linux-musl/release/${binary}" "staged/x86_64-unknown-linux-musl/${binary}"
           done
 
+      - uses: ./.github/actions/scan-artifact
+        with:
+          path: staged/x86_64-unknown-linux-musl/
+
       - name: Upload x86_64 linux binaries
         uses: actions/upload-artifact@v7
         with:
@@ -1862,6 +1934,10 @@ jobs:
           for binary in alien-deploy alien-operator alien-worker-runtime alien-manager alien-sandbox-agent alien-egress-gateway; do
             cp "target/aarch64-unknown-linux-musl/release/${binary}" "staged/aarch64-unknown-linux-musl/${binary}"
           done
+
+      - uses: ./.github/actions/scan-artifact
+        with:
+          path: staged/aarch64-unknown-linux-musl/
 
       - name: Upload aarch64 linux binaries
         uses: actions/upload-artifact@v7
@@ -1939,6 +2015,10 @@ jobs:
           for binary in alien-deploy alien-operator; do
             cp "target/aarch64-apple-darwin/release/${binary}" "staged/aarch64-apple-darwin/${binary}"
           done
+
+      - uses: ./.github/actions/scan-artifact
+        with:
+          path: staged/aarch64-apple-darwin/
 
       - name: Upload aarch64 darwin binaries
         uses: actions/upload-artifact@v7
@@ -2022,6 +2102,10 @@ jobs:
           mkdir -p staged/x86_64-pc-windows-msvc
           cp target/x86_64-pc-windows-msvc/release/alien-deploy.exe staged/x86_64-pc-windows-msvc/
           cp target/x86_64-pc-windows-msvc/release/alien-operator.exe staged/x86_64-pc-windows-msvc/
+
+      - uses: ./.github/actions/scan-artifact
+        with:
+          path: staged/x86_64-pc-windows-msvc/
 
       - name: Upload windows binaries
         uses: actions/upload-artifact@v7
@@ -2429,6 +2513,10 @@ jobs:
             '{releaseCommit: $releaseCommit, images: $images}' \
             > qualified-image-digests.json
 
+      - uses: ./.github/actions/scan-artifact
+        with:
+          path: qualified-image-digests.json
+
       - name: Upload qualified image digests
         uses: actions/upload-artifact@v7
         with:
@@ -2444,6 +2532,11 @@ jobs:
     # Includes waiting up to 10 minutes for ECR to replicate the verifier image.
     timeout-minutes: 25
     steps:
+      # Only the local scan action is needed from the repository.
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/actions/scan-artifact
+
       - name: Login to GHCR
         uses: docker/login-action@v3
         with:
@@ -2519,6 +2612,10 @@ jobs:
           }
           cat enforcer-digests.json
 
+      - uses: ./.github/actions/scan-artifact
+        with:
+          path: enforcer-digests.json
+
       - name: Upload enforcer digests
         uses: actions/upload-artifact@v7
         with:
@@ -2536,6 +2633,10 @@ jobs:
             echo "::error::The verifier digest is not a sha256 digest"; cat verifier-digest.json; exit 1
           }
           cat verifier-digest.json
+
+      - uses: ./.github/actions/scan-artifact
+        with:
+          path: verifier-digest.json
 
       - name: Upload the verifier digest
         uses: actions/upload-artifact@v7
