@@ -91,7 +91,7 @@ aws-sigv4 = { workspace = true }
 # (aws-lc-rs and ring) are pulled in transitively. Install one at startup so
 # any rustls-backed client (reqwest, tokio-tungstenite, aws-sdk hyper) works
 # without panicking.
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
 [target.'cfg(unix)'.dependencies]

@@ -448,7 +448,7 @@ pub fn cli_main_with_all_loops(
     // process-level CryptoProvider"). Install one explicitly before any
     // rustls-backed client (reqwest, tokio-tungstenite, aws-sdk) is touched.
     // Ignoring `Err` makes this idempotent across re-invocations in tests.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // `setup-credential` runs next to a live Operator (kubectl exec), so it
     // skips the instance lock and tracing and has its own flags.

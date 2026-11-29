@@ -1239,7 +1239,7 @@ mod tests {
     use serde_json::json;
 
     async fn fetch_from_http(status: u16, body: &str, query: &str) -> Result<LogsOutput> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .install_default()
             .unwrap_or_else(|_| {
                 assert!(rustls::crypto::CryptoProvider::get_default().is_some());

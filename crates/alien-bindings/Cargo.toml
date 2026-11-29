@@ -74,7 +74,7 @@ workspace-hack = { version = "0.1", path = "../workspace-hack" }
 alien-sandbox-agent = { workspace = true }
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 rcgen = "0.13"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 alien-permissions = { workspace = true }
 # `test-utils` on each cloud client crate enables its mockall `Mock*Api` doubles, which
 # the cloud Postgres providers' unit tests use to fake the secret store.

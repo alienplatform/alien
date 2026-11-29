@@ -25,7 +25,7 @@ use base64::{
 };
 use ed25519_compact::{KeyPair, Seed};
 use rustls::{
-    crypto::ring,
+    crypto::aws_lc_rs,
     pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName},
     ClientConfig, RootCertStore, ServerConfig,
 };
@@ -865,7 +865,7 @@ fn guest_client(pem: &str) -> TlsConnector {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(der)).unwrap();
     TlsConnector::from(Arc::new(
-        ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(roots)
@@ -885,7 +885,7 @@ async fn interception_injects_the_current_rules_of_the_sandbox_and_nothing_else(
         .self_signed(&origin_key)
         .unwrap();
     let server_tls = Arc::new(
-        ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
