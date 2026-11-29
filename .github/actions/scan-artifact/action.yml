@@ -52,8 +52,9 @@ runs:
           echo "::error::TruffleHog archive sha256 mismatch: expected $sha256, got $actual"
           exit 1
         fi
+        # Relative paths: GNU tar on Windows reads "D:\..." as a remote host (host:file).
         mkdir "$dir/bin"
-        tar -xzf "$archive" -C "$dir/bin"
+        (cd "$dir" && tar -xzf trufflehog.tar.gz -C bin)
         bin="$dir/bin/trufflehog"
         [ -x "$bin" ] || bin="$bin.exe"
 
