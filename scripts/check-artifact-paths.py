@@ -9,8 +9,8 @@ a `path` entry matches a sensitive file pattern, or when an upload sets
 `./.github/actions/scan-artifact` step in the same job with the same `path` and `if`,
 which runs a secret scan on exactly those paths. The scan step may not set
 `continue-on-error`. An upload that uses `always()`, `failure()` or `cancelled()` in its
-`if` must be exactly `<scan if> && steps.<scan id>.outcome == 'success'`, so a failed scan
-always stops the upload.
+`if` must be exactly `(<scan if>) && steps.<scan id>.outcome == 'success'` (the scan condition
+in parentheses, so an `||` in it cannot bypass the gate), so a failed scan always stops the upload.
 
 Needs PyYAML (`python3 -m venv .venv && .venv/bin/pip install pyyaml==6.0.2`, then use
 `.venv/bin/python`).
@@ -136,13 +136,14 @@ def scan_problem(previous, step):
     upload_if = bare_condition(step.get("if"))
     if ALWAYS_RUN_RE.search(upload_if):
         # The upload runs after failures (to keep evidence), so it must also require the scan to
-        # have succeeded: `<scan if> && steps.<scan id>.outcome == 'success'`.
+        # have succeeded: `(<scan if>) && steps.<scan id>.outcome == 'success'`. The parentheses are
+        # required: `a || b && gate` would still run on `a` after a failed scan.
         scan_id = str(previous.get("id") or "")
         gate = f"steps.{scan_id}.outcome == 'success'"
-        if not scan_id or not upload_if.endswith(f"&& {gate}") or upload_if[: -len(f"&& {gate}")].strip() != scan_if:
+        if not scan_id or upload_if != f"({scan_if}) && {gate}":
             return (
                 "uses `always()`, `failure()` or `cancelled()` in `if` without "
-                "`<scan if> && steps.<scan id>.outcome == 'success'`, so it could run after a failed scan"
+                "`(<scan if>) && steps.<scan id>.outcome == 'success'`, so it could run after a failed scan"
             )
     elif scan_if != upload_if:
         return "is preceded by a scan step with a different `if`"

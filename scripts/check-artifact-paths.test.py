@@ -150,13 +150,35 @@ jobs:
         with:
           path: build/
 """
-        self.write(".github/workflows/a.yml", workflow("always() && steps.scan.outcome == 'success'"))
+        self.write(".github/workflows/a.yml", workflow("(always()) && steps.scan.outcome == 'success'"))
         self.assertEqual(self.run_check().returncode, 0)
-        self.write(".github/workflows/a.yml", workflow("${{ always() && steps.scan.outcome == 'success' }}"))
+        self.write(".github/workflows/a.yml", workflow("${{ (always()) && steps.scan.outcome == 'success' }}"))
         self.assertEqual(self.run_check().returncode, 0)
-        for bad in ("always()", "always() && steps.other.outcome == 'success'", "steps.scan.outcome == 'success' || always()"):
+        for bad in ("always()", "always() && steps.scan.outcome == 'success'", "(always()) && steps.other.outcome == 'success'", "steps.scan.outcome == 'success' || always()"):
             self.write(".github/workflows/a.yml", workflow(bad))
             self.assertEqual(self.run_check().returncode, 1, bad)
+
+    def test_or_condition_must_be_parenthesized(self):
+        def workflow(scan_if, upload_if):
+            return f"""
+jobs:
+  j:
+    steps:
+      - id: scan
+        if: {scan_if}
+        uses: ./.github/actions/scan-artifact
+        with:
+          path: build/
+      - if: {upload_if}
+        uses: actions/upload-artifact@v7
+        with:
+          path: build/
+"""
+        either = "failure() || cancelled()"
+        self.write(".github/workflows/a.yml", workflow(either, f"{either} && steps.scan.outcome == 'success'"))
+        self.assertEqual(self.run_check().returncode, 1)
+        self.write(".github/workflows/a.yml", workflow(either, f"({either}) && steps.scan.outcome == 'success'"))
+        self.assertEqual(self.run_check().returncode, 0)
 
     def test_plain_condition_passes(self):
         self.write(".github/workflows/a.yml", step("actions/upload-artifact@v7", "build/", "        if: matrix.os == 'linux'\n").replace(
