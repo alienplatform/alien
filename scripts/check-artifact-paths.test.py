@@ -91,8 +91,9 @@ class ArtifactPathsTest(unittest.TestCase):
         other_path = step("actions/upload-artifact@v4", "build/").replace("path: build/", "path: dist/", 1)
         self.write(".github/workflows/a.yml", other_path)
         self.assertIn("different `path`", self.run_check().stdout)
-        other_if = step("actions/upload-artifact@v4", "build/", "        if: always()\n")
-        self.write(".github/workflows/a.yml", other_if.replace("        if: always()\n", "", 0).replace("      - name: S\n        uses", "      - name: S\n        if: always()\n        uses"))
+        other_if = step("actions/upload-artifact@v4", "build/").replace(
+            "      - name: S\n        uses", "      - name: S\n        if: matrix.os == 'linux'\n        uses")
+        self.write(".github/workflows/a.yml", other_if)
         self.assertIn("different `if`", self.run_check().stdout)
 
     def test_scan_that_continues_on_error_fails(self):
@@ -132,6 +133,30 @@ jobs:
             result = self.run_check()
             self.assertEqual(result.returncode, 1, condition)
             self.assertIn("after a failed scan", result.stdout)
+
+    def test_always_upload_gated_on_scan_outcome(self):
+        def workflow(upload_if, scan_id="scan"):
+            return f"""
+jobs:
+  j:
+    steps:
+      - id: {scan_id}
+        if: always()
+        uses: ./.github/actions/scan-artifact
+        with:
+          path: build/
+      - if: {upload_if}
+        uses: actions/upload-artifact@v7
+        with:
+          path: build/
+"""
+        self.write(".github/workflows/a.yml", workflow("always() && steps.scan.outcome == 'success'"))
+        self.assertEqual(self.run_check().returncode, 0)
+        self.write(".github/workflows/a.yml", workflow("${{ always() && steps.scan.outcome == 'success' }}"))
+        self.assertEqual(self.run_check().returncode, 0)
+        for bad in ("always()", "always() && steps.other.outcome == 'success'", "steps.scan.outcome == 'success' || always()"):
+            self.write(".github/workflows/a.yml", workflow(bad))
+            self.assertEqual(self.run_check().returncode, 1, bad)
 
     def test_plain_condition_passes(self):
         self.write(".github/workflows/a.yml", step("actions/upload-artifact@v7", "build/", "        if: matrix.os == 'linux'\n").replace(

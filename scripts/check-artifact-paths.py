@@ -8,8 +8,9 @@ a `path` entry matches a sensitive file pattern, or when an upload sets
 `actions/upload-artifact` step must also be directly preceded by a
 `./.github/actions/scan-artifact` step in the same job with the same `path` and `if`,
 which runs a secret scan on exactly those paths. The scan step may not set
-`continue-on-error`, and the upload may not use `always()`, `failure()` or `cancelled()`
-in its `if`, so a failed scan always stops the upload.
+`continue-on-error`. An upload that uses `always()`, `failure()` or `cancelled()` in its
+`if` must be exactly `<scan if> && steps.<scan id>.outcome == 'success'`, so a failed scan
+always stops the upload.
 
 Needs PyYAML (`python3 -m venv .venv && .venv/bin/pip install pyyaml==6.0.2`, then use
 `.venv/bin/python`).
@@ -116,6 +117,14 @@ SCAN_ACTION_RE = re.compile(r"^\./(?:(?!\.\.?/)[A-Za-z0-9_.-]+/)*\.github/action
 ALWAYS_RUN_RE = re.compile(r"\b(always|failure|cancelled)\s*\(", re.IGNORECASE)
 
 
+def bare_condition(value):
+    """An `if` value without the optional `${{ }}` wrapper and extra whitespace."""
+    text = " ".join(str(value if value is not None else "").split())
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2].strip()
+    return text
+
+
 def scan_problem(previous, step):
     """Why the step before an upload is not a valid secret scan of it, or None."""
     if not isinstance(previous, dict) or not SCAN_ACTION_RE.match(str(previous.get("uses") or "").strip()):
@@ -123,10 +132,20 @@ def scan_problem(previous, step):
     scan_path = str((previous.get("with") or {}).get("path", "")).strip()
     if scan_path != str((step.get("with") or {}).get("path", "")).strip():
         return "is preceded by a scan step with a different `path`"
-    if str(previous.get("if", "")).strip() != str(step.get("if", "")).strip():
+    scan_if = bare_condition(previous.get("if"))
+    upload_if = bare_condition(step.get("if"))
+    if ALWAYS_RUN_RE.search(upload_if):
+        # The upload runs after failures (to keep evidence), so it must also require the scan to
+        # have succeeded: `<scan if> && steps.<scan id>.outcome == 'success'`.
+        scan_id = str(previous.get("id") or "")
+        gate = f"steps.{scan_id}.outcome == 'success'"
+        if not scan_id or not upload_if.endswith(f"&& {gate}") or upload_if[: -len(f"&& {gate}")].strip() != scan_if:
+            return (
+                "uses `always()`, `failure()` or `cancelled()` in `if` without "
+                "`<scan if> && steps.<scan id>.outcome == 'success'`, so it could run after a failed scan"
+            )
+    elif scan_if != upload_if:
         return "is preceded by a scan step with a different `if`"
-    if ALWAYS_RUN_RE.search(str(step.get("if", ""))):
-        return "uses `always()`, `failure()` or `cancelled()` in `if`, so it could run after a failed scan"
     if previous.get("continue-on-error") not in (None, False, "false"):
         return "is preceded by a scan step that sets `continue-on-error`"
     return None
