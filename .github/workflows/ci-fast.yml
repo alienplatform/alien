@@ -73,6 +73,13 @@ jobs:
       - name: Pull-target next release is newer than the latest release
         run: .github/scripts/check-next-release.sh
 
+      - name: Artifacts and caches never include env or key files
+        run: |
+          python3 -m venv "$RUNNER_TEMP/artifact-check"
+          "$RUNNER_TEMP/artifact-check/bin/pip" install --quiet pyyaml==6.0.2
+          "$RUNNER_TEMP/artifact-check/bin/python" -I scripts/check-artifact-paths.test.py
+          "$RUNNER_TEMP/artifact-check/bin/python" -I scripts/check-artifact-paths.py
+
       - name: Validate PR title and branch
         if: github.event_name == 'pull_request'
         env:

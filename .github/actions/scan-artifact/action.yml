@@ -1,0 +1,124 @@
+name: Scan artifact paths for secrets
+description: >
+  Runs TruffleHog on the exact paths an `actions/upload-artifact` step is about to upload and
+  fails on any finding (verified, unknown or unverified; a dead-looking key in a public artifact is still a leak). Put it directly before the upload with the same `path`.
+
+inputs:
+  path:
+    description: The `path` value of the upload step that follows (one entry per line).
+    required: true
+
+outputs:
+  report-file:
+    description: Path of the redacted findings report (detector, file, line, verification status; never the matched value).
+    value: ${{ steps.scan.outputs.report-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Scan paths with TruffleHog
+      id: scan
+      shell: bash
+      env:
+        SCAN_PATHS: ${{ inputs.path }}
+        EXCLUDE_FILE: ${{ github.action_path }}/exclude-paths.txt
+        TRUFFLEHOG_VERSION: "3.100.1"
+      run: |
+        set -euo pipefail
+
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64)   asset=linux_amd64;   sha256=b2460688116f29ce33f1afe16d14fef3fa3db928e74ba55a6c9fed392c60ad69 ;;
+          Linux-ARM64) asset=linux_arm64;   sha256=017b4f2124199c164579caff85c07839be1c79f6e5908b0f1dd3bccc775c6452 ;;
+          macOS-ARM64) asset=darwin_arm64;  sha256=baf7600403c029adcaabbc7efd262c5e26b7c654fb88d7334eb56682aaa2f000 ;;
+          macOS-X64)   asset=darwin_amd64;  sha256=928cb350c72861077e1e05cca1570513418c54ad22a4fd61141f9fc97634c62f ;;
+          Windows-X64) asset=windows_amd64; sha256=c09bf4660d3d38adb270932bb5cd58ee572867b315cf70dccfe3d217654016ea ;;
+          *) echo "::error::No pinned TruffleHog build for $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
+        esac
+
+        # Hash from stdin: with a file argument, Git Bash on Windows prefixes the hash with a
+        # backslash when the path contains one.
+        # Each run downloads into a fresh directory; the archive must match the pinned sha256.
+        dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/trufflehog.XXXXXX")"
+        archive="$dir/trufflehog.tar.gz"
+        curl --fail --silent --show-error --location --retry 3 \
+          --output "$archive" \
+          "https://github.com/trufflesecurity/trufflehog/releases/download/v${TRUFFLEHOG_VERSION}/trufflehog_${TRUFFLEHOG_VERSION}_${asset}.tar.gz"
+        if command -v sha256sum >/dev/null; then
+          actual="$(sha256sum < "$archive" | cut -d' ' -f1)"
+        else
+          actual="$(shasum -a 256 < "$archive" | cut -d' ' -f1)"
+        fi
+        if [ "$actual" != "$sha256" ]; then
+          echo "::error::TruffleHog archive sha256 mismatch: expected $sha256, got $actual"
+          exit 1
+        fi
+        # Relative paths: GNU tar on Windows reads "D:\..." as a remote host (host:file).
+        mkdir "$dir/bin"
+        (cd "$dir" && tar -xzf trufflehog.tar.gz -C bin)
+        bin="$dir/bin/trufflehog"
+        [ -x "$bin" ] || bin="$bin.exe"
+
+        # Scan the directory part of each path entry that comes before any glob character, which
+        # covers a superset of what the upload step matches. No shell globbing is needed, so this
+        # also runs on bash 3.2 (macOS runners: no globstar, no empty arrays under `set -u`).
+        # Exclusion entries (`!...`) are ignored.
+        targets=()
+        while IFS= read -r entry; do
+          entry="${entry#"${entry%%[![:space:]]*}"}"
+          entry="${entry%"${entry##*[![:space:]]}"}"
+          [ -z "$entry" ] && continue
+          case "$entry" in "!"*) continue ;; esac
+          case "$entry" in
+            *[*?[]*)
+              prefix="${entry%%[*?[]*}"
+              case "$prefix" in */*) prefix="${prefix%/*}" ;; *) prefix="." ;; esac
+              ;;
+            *) prefix="$entry" ;;
+          esac
+          if [ -e "$prefix" ]; then
+            targets+=( "$prefix" )
+          else
+            echo "No match for path entry: $entry"
+          fi
+        done <<< "$SCAN_PATHS"
+
+        if [ "${#targets[@]}" -eq 0 ]; then
+          echo "Nothing to scan: no path entry matched a file."
+          exit 0
+        fi
+
+        # Words of the exclude flag, kept out of an empty-array expansion (bash 3.2 + `set -u`).
+        exclude_args=""
+        if grep -qvE '^\s*(#|$)' "$EXCLUDE_FILE"; then
+          # The exclude file is `regex | reason`; TruffleHog takes the regex only.
+          grep -vE '^\s*(#|$)' "$EXCLUDE_FILE" | cut -d'|' -f1 | sed 's/[[:space:]]*$//' > "$dir/exclude.txt"
+          exclude_args="--exclude-paths=$dir/exclude.txt"
+        fi
+
+        # TruffleHog's default output prints the matched secret, which in a public job log would
+        # publish it. Take JSON and print only detector, file, line and verification status.
+        command -v jq >/dev/null || { echo "::error::jq is required to report findings"; exit 1; }
+        findings="$dir/findings.json"
+        report="$dir/report.txt"
+        start=$SECONDS
+        rc=0
+        "$bin" filesystem "${targets[@]}" \
+          --results=verified,unknown,unverified --json --fail --no-update --no-color \
+          ${exclude_args:+"$exclude_args"} > "$findings" 2> "$dir/stderr.txt" || rc=$?
+        echo "report-file=$report" >> "$GITHUB_OUTPUT"
+        # Fail closed: output that does not parse is an error, not "no findings".
+        if ! jq -r 'select(.DetectorName != null) | "\(.DetectorName) \(.SourceMetadata.Data.Filesystem.file // "?"):\(.SourceMetadata.Data.Filesystem.line // 0) verified=\(.Verified)"' "$findings" > "$report"; then
+          echo "::error::Could not parse TruffleHog output (exit code $rc)"
+          exit 1
+        fi
+        if [ -s "$report" ]; then
+          echo "::error::Secret scan found possible secrets (values are not printed):"
+          cat "$report"
+          exit 1
+        fi
+        if [ "$rc" -ne 0 ]; then
+          echo "::error::TruffleHog failed with exit code $rc"
+          cat "$dir/stderr.txt"
+          exit 1
+        fi
+        echo "Secret scan took $((SECONDS - start))s: no findings"

@@ -222,6 +222,10 @@ jobs:
         if: matrix.os == 'linux'
         run: .npm-dev-tools/packages/bindings/scripts/verify-addon-portability.sh "crates/alien-bindings-node/alien-bindings-node.${{ matrix.triple }}.node"
 
+      - uses: ./.npm-dev-tools/.github/actions/scan-artifact
+        with:
+          path: packages/bindings/npm/${{ matrix.triple }}/alien-bindings-node.${{ matrix.triple }}.node
+
       - uses: actions/upload-artifact@v7
         with:
           name: npm-dev-addon-${{ matrix.triple }}
@@ -243,6 +247,10 @@ jobs:
 
       - name: Assert ai-gateway binary architecture
         run: file "target/${{ matrix.gateway_target }}/release/alien-ai-gateway" | grep -q "${{ matrix.expect_arch }}"
+
+      - uses: ./.npm-dev-tools/.github/actions/scan-artifact
+        with:
+          path: target/${{ matrix.gateway_target }}/release/alien-ai-gateway
 
       - uses: actions/upload-artifact@v7
         with:
@@ -497,6 +505,14 @@ jobs:
             echo "::error::packed but never published: $(tr '\n' ' ' <<< "$missing")"
             exit 1
           fi
+
+      - uses: ./.npm-dev-tools/.github/actions/scan-artifact
+        with:
+          path: |
+            npm-dev-versions.json
+            npm-dev-digests.json
+            npm-dev-pack-results
+            npm-dev-tarballs
 
       - name: Upload package evidence
         uses: actions/upload-artifact@v7

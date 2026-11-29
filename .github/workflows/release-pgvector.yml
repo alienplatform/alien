@@ -95,6 +95,10 @@ jobs:
           CONTAINER
           (cd out && zip -j "pgvector_compiled.zip" vector.so vector.control vector--*.sql)
 
+      - uses: ./.github/actions/scan-artifact
+        with:
+          path: out/pgvector_compiled.zip
+
       - uses: actions/upload-artifact@v7
         with:
           name: pgvector-linux-${{ matrix.target.libc }}-${{ matrix.target.arch }}-pg${{ matrix.pg_major }}
@@ -155,6 +159,10 @@ jobs:
           cp "$LIBDIR/$LIB" "$EXTDIR"/vector.control "$EXTDIR"/vector--*.sql out/
           (cd out && zip -j "pgvector_compiled.zip" "$LIB" vector.control vector--*.sql)
 
+      - uses: ./.github/actions/scan-artifact
+        with:
+          path: out/pgvector_compiled.zip
+
       - uses: actions/upload-artifact@v7
         with:
           name: pgvector-darwin-aarch64-pg${{ matrix.pg_major }}
@@ -170,6 +178,11 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 40
     steps:
+      # Only the local scan action is needed from the repository.
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/actions/scan-artifact
+
       - name: Resolve embedded Postgres version
         id: pg
         shell: bash
@@ -221,6 +234,10 @@ jobs:
           cp "$PGROOT/lib/vector.dll" out/
           cp "$PGROOT"/share/extension/vector.control "$PGROOT"/share/extension/vector--*.sql out/
           (cd out && 7z a -tzip "pgvector_compiled.zip" vector.dll vector.control vector--*.sql)
+
+      - uses: ./.github/actions/scan-artifact
+        with:
+          path: out/pgvector_compiled.zip
 
       - uses: actions/upload-artifact@v7
         with:

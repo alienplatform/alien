@@ -1,0 +1,69 @@
+name: Scan action self-test
+
+# Proves the scan-artifact action runs on every runner OS it is used on (including the bash 3.2
+# of macOS runners) and fails on a planted fake key.
+on:
+  pull_request:
+    paths:
+      - .github/actions/scan-artifact/**
+      - .github/workflows/scan-artifact-selftest.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    name: scan-artifact on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: .github/actions
+          sparse-checkout-cone-mode: false
+
+      - name: Show bash versions
+        shell: bash
+        run: bash --version | head -1; /bin/bash --version | head -1
+
+      - name: Plant a clean file and a fake key
+        shell: bash
+        run: |
+          mkdir -p selftest/clean selftest/fake
+          echo "hello" > selftest/clean/readme.txt
+          # Fake AWS-style pair, stored rot13-encoded so the key never appears in this log
+          # (script text is echoed). Never valid: reported as unverified, which must still fail.
+          id="$(echo NXVNDLYCZA5UUUSCMNZ2 | tr 'A-Za-z' 'N-ZA-Mn-za-m')"
+          secret="$(echo 1gHz636hF1lBRpsC5cis | tr 'A-Za-z' 'N-ZA-Mn-za-m')$(echo dW/zy36zS7NxlUfRH0VH | tr 'A-Za-z' 'N-ZA-Mn-za-m')"
+          printf 'aws_access_key_id = %s\naws_secret_access_key = %s\n' "$id" "$secret" > selftest/fake/creds.txt
+          printf '%s\n%s\n' "$id" "$secret" > "$RUNNER_TEMP/selftest-values.txt"
+
+      - name: Clean path passes
+        uses: ./.github/actions/scan-artifact
+        with:
+          path: |
+            selftest/clean/*.txt
+
+      - name: Fake key is reported
+        id: fake
+        continue-on-error: true
+        uses: ./.github/actions/scan-artifact
+        with:
+          path: selftest/fake
+
+      - name: Scan must have failed on the fake key
+        shell: bash
+        run: |
+          [ "${{ steps.fake.outcome }}" = failure ] || { echo "::error::fake key was not caught"; exit 1; }
+          report="${{ steps.fake.outputs.report-file }}"
+          # The report names the finding but must never contain the matched value.
+          grep -q 'AWS' "$report" || { echo "::error::report lacks the detector name"; exit 1; }
+          while IFS= read -r value; do
+            if grep -qF -- "$value" "$report"; then echo "::error::report contains the secret value"; exit 1; fi
+          done < "$RUNNER_TEMP/selftest-values.txt"
+          echo "Report is redacted"
