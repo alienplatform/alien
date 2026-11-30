@@ -2303,3 +2303,9 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
         run().await
     }
 }
+
+/// Selects the process-wide TLS provider: aws-lc-rs, which prefers hybrid key exchange.
+/// Idempotent; the binary calls this before any TLS client is built.
+pub fn install_tls_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}

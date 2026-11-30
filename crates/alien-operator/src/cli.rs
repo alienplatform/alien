@@ -29,6 +29,12 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
+/// Selects the process-wide TLS provider: aws-lc-rs, which prefers hybrid key exchange.
+/// Idempotent across re-invocations in tests.
+pub fn install_tls_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "operator",
@@ -448,7 +454,7 @@ pub fn cli_main_with_all_loops(
     // process-level CryptoProvider"). Install one explicitly before any
     // rustls-backed client (reqwest, tokio-tungstenite, aws-sdk) is touched.
     // Ignoring `Err` makes this idempotent across re-invocations in tests.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    install_tls_provider();
 
     // `setup-credential` runs next to a live Operator (kubectl exec), so it
     // skips the instance lock and tracing and has its own flags.

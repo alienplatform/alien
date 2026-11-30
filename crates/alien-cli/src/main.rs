@@ -19,7 +19,7 @@ fn main() -> std::process::ExitCode {
 }
 
 async fn async_main() -> std::process::ExitCode {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    alien_cli::install_tls_provider();
 
     let cli = Cli::parse();
     let wants_json_output = cli.wants_json_output();
