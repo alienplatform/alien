@@ -147,6 +147,9 @@ pub struct LocalRedisBinding {
     pub host: BindingValue<String>,
     pub port: BindingValue<u16>,
     pub username: BindingValue<String>,
+    // A placeholder example: generated SDK docs would otherwise show a random,
+    // credential-looking value.
+    #[cfg_attr(feature = "openapi", schema(example = "<password>"))]
     pub password: String,
 }
 

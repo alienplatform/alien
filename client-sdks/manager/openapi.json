@@ -16438,7 +16438,8 @@
             "$ref": "#/components/schemas/BindingValue_String"
           },
           "password": {
-            "type": "string"
+            "type": "string",
+            "example": "<password>"
           },
           "port": {
             "$ref": "#/components/schemas/BindingValue_u16"
@@ -16533,7 +16534,8 @@
             "$ref": "#/components/schemas/BindingValue_String"
           },
           "password": {
-            "type": "string"
+            "type": "string",
+            "example": "<password>"
           },
           "port": {
             "$ref": "#/components/schemas/BindingValue_u16"
