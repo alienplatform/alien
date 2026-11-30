@@ -634,8 +634,10 @@ impl ArtifactRegistry for GarArtifactRegistry {
 
     async fn get_repository(&self, repo_id: &str) -> Result<RepositoryResponse> {
         // A manager reads a project's repository by the bare project ID, as on ECR. It names the
-        // same repository and image path that `create_project_repository` returns.
-        let project_route = (!repo_id.contains('/') && repo_id != self.repository_name)
+        // same repository and image path that `create_project_repository` returns. A bare project
+        // ID always means the project, even when the binding's repository has the same name: the
+        // binding's own names are always qualified with the GCP project.
+        let project_route = (!repo_id.contains('/'))
             .then(|| alien_core::gar_repository::project_repository(&self.repository_name, repo_id))
             .flatten()
             .map(|repository| format!("{}/{repository}/{repo_id}", self.project_id));
@@ -1648,6 +1650,38 @@ mod tests {
             Some("region-docker.pkg.dev/vendor/artifacts-prj-b/prj_b")
         );
         assert!(registry.get_repository("prj_B").await.is_err());
+        // A binding whose repository is itself named like a project ID still reads the project's
+        // repository by that ID: a 404 before it exists, then the name create returns.
+        let named_default = GarArtifactRegistry {
+            client: ArtifactRegistryClient::new(
+                reqwest::Client::builder().no_proxy().build().unwrap(),
+                registry.gcp_config.clone(),
+            ),
+            binding_name: "artifacts".to_string(),
+            project_id: "vendor".to_string(),
+            location: "region".to_string(),
+            repository_name: "default".to_string(),
+            pull_service_account_email: None,
+            push_service_account_email: None,
+            gcp_config: registry.gcp_config.clone(),
+        };
+        assert_eq!(
+            named_default
+                .get_repository("default")
+                .await
+                .unwrap_err()
+                .http_status_code,
+            Some(404)
+        );
+        let created = named_default
+            .create_project_repository("default")
+            .await
+            .unwrap();
+        assert_eq!(created.name, "vendor/default-default/default");
+        assert_eq!(
+            named_default.get_repository("default").await.unwrap().name,
+            created.name
+        );
         assert_eq!(
             registry
                 .create_project_repository("prj_b")
