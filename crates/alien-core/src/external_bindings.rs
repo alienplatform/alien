@@ -82,70 +82,190 @@ impl<'de> Deserialize<'de> for ExternalBinding {
 }
 
 // Utoipa drops a variant marked `#[serde(skip)]`, as `Custom` is, so `ExternalBinding`'s schema
-// is this enum's, with `Custom` added. Its docs repeat `ExternalBinding`'s word for word: they
-// become the TypeScript SDK's descriptions.
-/// Represents a binding to pre-existing infrastructure.
-///
-/// The binding type must match the resource type it's applied to.
-/// Validated at runtime by the executor.
+// is written here. It is one flat `oneOf`: each service of a built-in type (S3, SQS, ...) is its
+// own member, tagged with the type, and the custom variant comes last.
+//
+// It is flat because of how the TypeScript SDK's generator (Speakeasy, `unionStrategy:
+// left-to-right`) reads a union: it sorts the members by their number of required fields, most
+// first, and takes the first that parses. A pattern on the custom variant's `type` is not
+// emitted, so the custom variant (`type` and `service`) matches any built-in binding. Nested per
+// type, each built-in type is a union, which sorts after the custom variant, and the custom
+// variant then took a built-in binding and dropped its fields. Flat, every built-in member
+// requires more fields than the custom variant (its own fields besides `type` and `service`), so
+// the custom variant is tried last. A test checks that.
 #[cfg(feature = "openapi")]
-#[derive(Serialize, utoipa::ToSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
-#[allow(dead_code)]
-enum BuiltInExternalBinding {
-    /// External storage binding (S3-compatible, GCS, Blob Storage)
-    Storage(StorageBinding),
-    /// External queue binding (Kafka, SQS, etc.)
-    Queue(QueueBinding),
-    /// External KV binding (Redis, etc.)
-    Kv(KvBinding),
-    /// External artifact registry binding (OCI registry)
-    ArtifactRegistry(ArtifactRegistryBinding),
-    /// External vault binding (HashiCorp Vault, etc.)
-    Vault(VaultBinding),
-    /// External Azure Container Apps Environment binding (pre-existing environment)
-    ContainerAppsEnvironment(ContainerAppsEnvironmentBinding),
-    /// External Postgres binding (operator-provided / BYO database)
-    Postgres(PostgresBinding),
-    /// External Redis binding (operator-provided Redis-compatible server)
-    Redis(RedisBinding),
-    /// External AI binding: a BYO-key provider (OpenAI/Anthropic, etc.) or a cloud AI service
-    /// reached with the workload's own identity (Bedrock)
-    Ai(ExternalAi),
-}
+macro_rules! external_binding_schema {
+    ($($tag:literal => $binding:ty, $description:literal;)*) => {
+        /// The tag of every built-in variant, in the order of the schema's members.
+        #[cfg(test)]
+        const BUILT_IN_TAGS: &[&str] = &[$($tag),*];
 
-#[cfg(feature = "openapi")]
-impl utoipa::PartialSchema for ExternalBinding {
-    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
-        use utoipa::openapi::schema::Schema;
-        use utoipa::openapi::{Ref, RefOr};
-        use utoipa::ToSchema as _;
-        let mut schema = BuiltInExternalBinding::schema();
-        if let RefOr::T(Schema::OneOf(one_of)) = &mut schema {
-            one_of
-                .items
-                .push(Ref::from_schema_name(CustomExternalBinding::name()).into());
+        impl utoipa::PartialSchema for ExternalBinding {
+            fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+                use utoipa::openapi::schema::OneOfBuilder;
+                use utoipa::openapi::Ref;
+                use utoipa::ToSchema as _;
+                let mut members = OneOfBuilder::new().description(Some(
+                    "Represents a binding to pre-existing infrastructure.\n\n\
+                     The binding type must match the resource type it's applied to.\n\
+                     Validated at runtime by the executor.",
+                ));
+                $(
+                    for member in BuiltInMembers::of::<$binding>($tag, $description).members {
+                        members = members.item(member);
+                    }
+                )*
+                members
+                    .item(Ref::from_schema_name(CustomExternalBinding::name()))
+                    .into()
+            }
         }
-        schema
-    }
+
+        impl utoipa::ToSchema for ExternalBinding {
+            fn schemas(
+                schemas: &mut Vec<(
+                    String,
+                    utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>,
+                )>,
+            ) {
+                use utoipa::PartialSchema as _;
+                $(schemas.extend(BuiltInMembers::of::<$binding>($tag, $description).schemas);)*
+                schemas.push((
+                    CustomExternalBinding::name().into_owned(),
+                    CustomExternalBinding::schema(),
+                ));
+                CustomExternalBinding::schemas(schemas);
+            }
+        }
+    };
 }
 
 #[cfg(feature = "openapi")]
-impl utoipa::ToSchema for ExternalBinding {
-    fn schemas(
-        schemas: &mut Vec<(
-            String,
-            utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>,
-        )>,
-    ) {
-        use utoipa::PartialSchema as _;
-        BuiltInExternalBinding::schemas(schemas);
-        schemas.push((
-            CustomExternalBinding::name().into_owned(),
-            CustomExternalBinding::schema(),
-        ));
-        CustomExternalBinding::schemas(schemas);
+external_binding_schema! {
+    "storage" => StorageBinding, "External storage binding (S3-compatible, GCS, Blob Storage)";
+    "queue" => QueueBinding, "External queue binding (Kafka, SQS, etc.)";
+    "kv" => KvBinding, "External KV binding (Redis, etc.)";
+    "artifact_registry" => ArtifactRegistryBinding, "External artifact registry binding (OCI registry)";
+    "vault" => VaultBinding, "External vault binding (HashiCorp Vault, etc.)";
+    "container_apps_environment" => ContainerAppsEnvironmentBinding,
+        "External Azure Container Apps Environment binding (pre-existing environment)";
+    "postgres" => PostgresBinding, "External Postgres binding (operator-provided / BYO database)";
+    "redis" => RedisBinding, "External Redis binding (operator-provided Redis-compatible server)";
+    "ai" => ExternalAi,
+        "External AI binding: a BYO-key provider (OpenAI/Anthropic, etc.) or a cloud AI service \
+         reached with the workload's own identity (Bedrock)";
+}
+
+/// A built-in binding type as `ExternalBinding`'s members: the type itself, or, when it is a
+/// `oneOf` (`StorageBinding`: S3, Blob, ...), one member per service, each with `type` set to
+/// `tag`. A service that refers to another `oneOf` (`ExternalAi`'s `AmbientAiBinding`) is
+/// expanded too. `schemas` are the ones the members refer to, without the expanded `oneOf`s.
+#[cfg(feature = "openapi")]
+struct BuiltInMembers {
+    members: Vec<utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>>,
+    schemas: Vec<(
+        String,
+        utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>,
+    )>,
+}
+
+#[cfg(feature = "openapi")]
+impl BuiltInMembers {
+    fn of<T: utoipa::ToSchema>(tag: &str, description: &str) -> Self {
+        use utoipa::openapi::schema::{AllOfBuilder, ObjectBuilder, Schema, Type};
+        use utoipa::openapi::{Ref, RefOr};
+
+        let mut dependencies = Vec::new();
+        T::schemas(&mut dependencies);
+        let mut expanded = std::collections::HashSet::new();
+        let mut services = Vec::new();
+        match T::schema() {
+            RefOr::T(Schema::OneOf(one_of)) => {
+                for item in one_of.items {
+                    expand(item, &dependencies, &mut expanded, &mut services);
+                }
+            }
+            schema => {
+                dependencies.push((T::name().into_owned(), schema));
+                let mut reference = Ref::from_schema_name(T::name());
+                reference.description = description.to_string();
+                services.push((reference.into(), None));
+            }
+        }
+
+        let members = services
+            .into_iter()
+            .map(|(service, service_description)| {
+                AllOfBuilder::new()
+                    .item(service)
+                    .item(
+                        ObjectBuilder::new()
+                            .schema_type(Type::Object)
+                            .property(
+                                "type",
+                                ObjectBuilder::new()
+                                    .schema_type(Type::String)
+                                    .enum_values(Some([tag])),
+                            )
+                            .required("type"),
+                    )
+                    .description(Some(match service_description {
+                        Some(service_description) => {
+                            format!("{description}: {service_description}")
+                        }
+                        None => description.to_string(),
+                    }))
+                    .into()
+            })
+            .collect();
+        let schemas = dependencies
+            .into_iter()
+            .filter(|(name, _)| !expanded.contains(name))
+            .collect();
+        Self { members, schemas }
     }
+}
+
+/// Adds `item` to `services` with its description, or, when it refers to a `oneOf` among
+/// `dependencies`, that `oneOf`'s items.
+#[cfg(feature = "openapi")]
+fn expand(
+    item: utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>,
+    dependencies: &[(
+        String,
+        utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>,
+    )],
+    expanded: &mut std::collections::HashSet<String>,
+    services: &mut Vec<(
+        utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>,
+        Option<String>,
+    )>,
+) {
+    use utoipa::openapi::schema::Schema;
+    use utoipa::openapi::RefOr;
+    if let RefOr::Ref(reference) = &item {
+        let name = reference
+            .ref_location
+            .trim_start_matches("#/components/schemas/");
+        if let Some((_, RefOr::T(Schema::OneOf(one_of)))) = dependencies
+            .iter()
+            .find(|(dependency, _)| dependency == name)
+        {
+            expanded.insert(name.to_string());
+            for nested in one_of.items.clone() {
+                expand(nested, dependencies, expanded, services);
+            }
+            return;
+        }
+    }
+    let description = match &item {
+        RefOr::Ref(reference) => Some(reference.description.clone()),
+        RefOr::T(Schema::AllOf(all_of)) => all_of.description.clone(),
+        RefOr::T(Schema::Object(object)) => object.description.clone(),
+        _ => None,
+    }
+    .filter(|description| !description.is_empty());
+    services.push((item, description));
 }
 
 /// A binding to an existing resource of a type an extension defines, such as a DNS zone the
@@ -604,6 +724,87 @@ mod tests {
             assert!(
                 serde_json::from_str::<ExternalBinding>(json).is_err(),
                 "{json} must not read"
+            );
+        }
+    }
+
+    /// The schema lists every built-in tag, in the order of `ExternalBinding`'s variants.
+    #[cfg(feature = "openapi")]
+    #[test]
+    fn the_schema_names_every_built_in_tag() {
+        let refusal = ExternalBinding::deserialize(serde_json::json!({ "type": "not-a-binding" }))
+            .unwrap_err()
+            .to_string();
+        let tags: Vec<&str> = refusal
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|tag| *tag != "not-a-binding")
+            .collect();
+        assert_eq!(tags, BUILT_IN_TAGS, "{refusal}");
+    }
+
+    /// The TypeScript SDK tries a union's members in order of their required fields, most first,
+    /// and takes the first that parses; it does not check the custom variant's `type` pattern.
+    /// So every built-in member must be a plain object (not a nested `oneOf`, which sorts last)
+    /// that requires more fields than the custom variant, or the custom variant takes a built-in
+    /// binding and drops its fields.
+    #[cfg(feature = "openapi")]
+    #[test]
+    fn every_built_in_member_requires_more_fields_than_the_custom_variant() {
+        use utoipa::openapi::schema::Schema;
+        use utoipa::openapi::RefOr;
+        use utoipa::{PartialSchema as _, ToSchema as _};
+
+        let mut components = Vec::new();
+        ExternalBinding::schemas(&mut components);
+        let components: HashMap<String, RefOr<Schema>> = components.into_iter().collect();
+        fn required(
+            schema: &RefOr<Schema>,
+            components: &HashMap<String, RefOr<Schema>>,
+        ) -> Option<std::collections::BTreeSet<String>> {
+            match schema {
+                RefOr::Ref(reference) => required(
+                    &components[reference
+                        .ref_location
+                        .trim_start_matches("#/components/schemas/")],
+                    components,
+                ),
+                RefOr::T(Schema::Object(object)) => Some(object.required.iter().cloned().collect()),
+                RefOr::T(Schema::AllOf(all_of)) => {
+                    let mut fields = std::collections::BTreeSet::new();
+                    for item in &all_of.items {
+                        fields.extend(required(item, components)?);
+                    }
+                    Some(fields)
+                }
+                // A union, which the SDK sorts after every object.
+                _ => None,
+            }
+        }
+
+        let RefOr::T(Schema::OneOf(one_of)) = ExternalBinding::schema() else {
+            panic!("ExternalBinding's schema is not a oneOf");
+        };
+        let (custom, built_ins) = one_of.items.split_last().unwrap();
+        assert!(
+            matches!(custom, RefOr::Ref(reference)
+                if reference.ref_location == "#/components/schemas/CustomExternalBinding"),
+            "the custom variant is not the last member"
+        );
+        let custom_fields = required(custom, &components).unwrap();
+        assert_eq!(custom_fields.len(), 2, "{custom_fields:?}");
+        assert!(built_ins.len() > BUILT_IN_TAGS.len());
+        for member in built_ins {
+            let fields = required(member, &components).unwrap_or_else(|| {
+                panic!(
+                    "a built-in member is a union: {}",
+                    serde_json::to_string(member).unwrap()
+                )
+            });
+            assert!(
+                fields.len() > custom_fields.len() && fields.contains("type"),
+                "a built-in member requires only {fields:?}"
             );
         }
     }

@@ -119,6 +119,41 @@ test("manager SDK sends the observed application with a sync request", () => {
 })
 
 
+test("manager SDK keeps a built-in external binding's fields beside a custom binding", () => {
+  const storage = { type: "storage", service: "s3", bucketName: "example-bucket" }
+  const zone = { type: "acme/dns-zone", service: "route53", zoneId: "Z1" }
+  const request = JSON.parse(stackImportRequestToJSON({
+    deploymentGroupToken: "synthetic-token",
+    deploymentName: "example",
+    platform: "aws",
+    region: "us-east-1",
+    resourcePrefix: "example",
+    resources: [],
+    setupFingerprint: "synthetic-fingerprint",
+    setupFingerprintVersion: 1,
+    setupImportFormatVersion: 1,
+    setupTarget: "aws",
+    stackSettings: {
+      externalBindings: {
+        data: storage,
+        zone: { type: zone.type, service: zone.service, additionalProperties: { zoneId: zone.zoneId } },
+      },
+    },
+  }))
+  assert.deepEqual(request.stackSettings.externalBindings, { data: storage, zone })
+
+  const response = stackSettingsFromJSON(JSON.stringify({ externalBindings: { data: storage, zone } }))
+  assert.equal(response.ok, true)
+  if (response.ok) {
+    assert.deepEqual(response.value.externalBindings.data, storage)
+    assert.deepEqual(response.value.externalBindings.zone, {
+      type: zone.type,
+      service: zone.service,
+      additionalProperties: { zoneId: zone.zoneId },
+    })
+  }
+})
+
 test("manager compute settings preserve selected per-replica resources on the wire", () => {
   const settings = { containers: { api: { cpu: 1, memory: "1Gi" } } }
   const encoded = computeSettingsToJSON(settings)
