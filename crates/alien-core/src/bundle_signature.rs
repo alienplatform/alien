@@ -526,7 +526,8 @@ mod tests {
         .unwrap()
         .trust;
 
-        let cases: Vec<(&str, Box<dyn FnOnce(&mut serde_json::Value)>)> = vec![
+        type Edit = Box<dyn FnOnce(&mut serde_json::Value)>;
+        let cases: Vec<(&str, Edit)> = vec![
             (
                 "files outside the signed manifest differ",
                 Box::new(|value| value["files"]["target.json"] = "bb".into()),
