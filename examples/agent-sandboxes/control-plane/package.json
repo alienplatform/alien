@@ -9,7 +9,7 @@
   },
   "dependencies": {
     "@alienplatform/commands": "^3.3.72",
-    "hono": "^4.13.11"
+    "hono": "^4.13.16"
   },
   "devDependencies": {
     "@types/bun": "^1.3.5",

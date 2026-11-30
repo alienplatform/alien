@@ -11,7 +11,7 @@
   "dependencies": {
     "@alienplatform/sdk": "^1.0.0",
     "@alienplatform/core": "^1.0.1",
-    "hono": "^4.13.11",
+    "hono": "^4.13.16",
     "zod": "4.6.7"
   },
   "devDependencies": {
