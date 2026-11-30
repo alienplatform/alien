@@ -353,7 +353,7 @@ impl SecretKey {
     /// P-256 private key and an ML-DSA-65 one in seed form (RFC 9881), in
     /// either order.
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self> {
-        let blocks = pem_blocks(pem);
+        let blocks = pem_blocks(pem)?;
         let mut ecdsa = None;
         let mut mldsa = None;
         for block in &blocks {
@@ -475,14 +475,20 @@ fn ecdsa_from_bytes(bytes: &[u8; 32]) -> Result<SigningKey> {
         .map_err(|_| key_invalid("the secret bytes are not a valid P-256 scalar"))
 }
 
-/// Each `-----BEGIN …-----` to `-----END …-----` block of `pem`.
-fn pem_blocks(pem: &str) -> Vec<String> {
+/// Each `-----BEGIN …-----` to `-----END …-----` block of `pem`, in copies
+/// that are wiped when dropped. A block that never ends, or that begins
+/// inside another, is refused: a cut-off composite key must not load as its
+/// P-256 half alone.
+fn pem_blocks(pem: &str) -> Result<Vec<Zeroizing<String>>> {
     let mut blocks = Vec::new();
-    let mut current: Option<String> = None;
+    let mut current: Option<Zeroizing<String>> = None;
     for line in pem.lines() {
         let line = line.trim();
         if line.starts_with("-----BEGIN ") {
-            current = Some(String::new());
+            if current.is_some() {
+                return Err(key_invalid("a PEM block begins inside another"));
+            }
+            current = Some(Zeroizing::new(String::new()));
         }
         if let Some(block) = current.as_mut() {
             block.push_str(line);
@@ -492,7 +498,10 @@ fn pem_blocks(pem: &str) -> Vec<String> {
             }
         }
     }
-    blocks
+    if current.is_some() {
+        return Err(key_invalid("a PEM block has no end line"));
+    }
+    Ok(blocks)
 }
 
 fn key_invalid(reason: impl Into<String>) -> AlienError<ErrorData> {
@@ -585,16 +594,38 @@ mod tests {
         refused(&public, b"hellp", &signature);
 
         let pem = key.to_pkcs8_pem().unwrap();
-        assert_eq!(pem_blocks(&pem).len(), 2);
+        assert_eq!(pem_blocks(&pem).unwrap().len(), 2);
         let restored = SecretKey::from_pkcs8_pem(&pem).unwrap();
         assert_eq!(restored.public_key(), public);
         // The two blocks may come in either order.
-        let blocks = pem_blocks(&pem);
-        let swapped = SecretKey::from_pkcs8_pem(&format!("{}{}", blocks[1], blocks[0])).unwrap();
+        let blocks = pem_blocks(&pem).unwrap();
+        let swapped = SecretKey::from_pkcs8_pem(&format!("{}{}", *blocks[1], *blocks[0])).unwrap();
         assert_eq!(swapped.public_key(), public);
         // An ML-DSA-65 key alone is refused: never ML-DSA without P-256.
         let error = SecretKey::from_pkcs8_pem(&blocks[1]).expect_err("ML-DSA alone");
         assert_eq!(error.code, "SIGNING_KEY_INVALID");
+        // A composite key cut off inside its second block, or a block that
+        // begins inside another, is refused, never loaded as P-256 alone.
+        let cut = &pem[..pem.len() - 40];
+        let error = SecretKey::from_pkcs8_pem(cut).expect_err("cut-off second block");
+        assert!(
+            error.message.contains("has no end line"),
+            "{}",
+            error.message
+        );
+        let first_end = blocks[0].trim_end().lines().count() - 1;
+        let unfinished: String = blocks[0]
+            .lines()
+            .take(first_end)
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let nested = format!("{unfinished}{}", *blocks[1]);
+        let error = SecretKey::from_pkcs8_pem(&nested).expect_err("nested block");
+        assert!(
+            error.message.contains("begins inside another"),
+            "{}",
+            error.message
+        );
         assert_ne!(
             public.fingerprint(),
             SecretKey::generate_hybrid()

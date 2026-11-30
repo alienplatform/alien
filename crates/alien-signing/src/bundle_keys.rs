@@ -49,7 +49,8 @@ use crate::key::{Algorithm, PublicKey, SecretKey};
 
 /// The `type` of every version.
 pub const TYPE: &str = "bundle-keys/v1";
-/// Most keys one version may hold.
+/// Most composite keys one version may hold; version 1 also holds the
+/// Ed25519 key.
 pub const MAX_KEYS: usize = 4;
 /// Most versions a chain may hold.
 pub const MAX_VERSIONS: usize = 64;
@@ -429,10 +430,12 @@ fn open_version(statement: &SignedStatement) -> Result<(Vec<u8>, String, BundleK
     if (version == 1) != body.previous.is_none() {
         return Err(refused(version, "only version 1 has no previous version"));
     }
-    if body.keys.is_empty() || body.keys.len() > MAX_KEYS {
+    // Version 1 holds the Ed25519 key beside its composite keys.
+    let most = MAX_KEYS + usize::from(version == 1);
+    if body.keys.is_empty() || body.keys.len() > most {
         return Err(refused(
             version,
-            format!("a version holds 1 to {MAX_KEYS} keys"),
+            format!("version {version} holds 1 to {most} keys"),
         ));
     }
     for (index, key) in body.keys.iter().enumerate() {

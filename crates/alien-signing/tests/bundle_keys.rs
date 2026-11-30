@@ -595,3 +595,31 @@ fn a_version_and_a_manifest_never_pass_as_each_other() {
         "the signature of 'k1' does not verify",
     );
 }
+
+#[test]
+fn version_1_holds_the_ed25519_key_and_up_to_four_composite_keys() {
+    let legacy = Legacy::new(1);
+    let keys: Vec<SecretKey> = (10..15).map(hybrid).collect();
+    let ids: Vec<String> = (1..=5).map(|n| format!("k{n}")).collect();
+    let first = |count: usize| {
+        let entries = (0..count).map(|n| entry(&ids[n], &keys[n])).collect();
+        let signers: Vec<(&str, &SecretKey)> =
+            (0..count).map(|n| (ids[n].as_str(), &keys[n])).collect();
+        legacy.sign_version_with(
+            &BundleKeysBody::first("legacy", &legacy.public(), entries, 1),
+            &signers,
+        )
+    };
+    let chain = BundleKeyChain::from_legacy(&legacy.public(), &[first(4)]).unwrap();
+    assert_refused(
+        BundleKeyChain::from_legacy(&legacy.public(), &[first(5)]),
+        "version 1 holds 1 to 5 keys",
+    );
+
+    // A later version has no Ed25519 key, so four is its limit.
+    let entries: Vec<BundleKey> = (0..5).map(|n| entry(&ids[n], &keys[n])).collect();
+    let signers: Vec<(&str, &SecretKey)> = (0..5).map(|n| (ids[n].as_str(), &keys[n])).collect();
+    let v2 = bundle_keys::sign_version(&chain.next_body(entries, 1), &signers).unwrap();
+    let mut extended = chain.clone();
+    assert_refused(extended.extend(&[v2]), "version 2 holds 1 to 4 keys");
+}
