@@ -221,6 +221,11 @@ impl<'de> Deserialize<'de> for ResourceHeartbeatData {
 
 // Utoipa drops a variant marked `#[serde(skip)]`, as `Custom` is, so the schema lists the
 // built-in variants by hand, each with the shape the derive would give it.
+/// The name the TypeScript SDK gives the custom member of `ResourceHeartbeatData`, like the
+/// built-in members' `ResourceHeartbeatDataStorage`.
+#[cfg(feature = "openapi")]
+const CUSTOM_HEARTBEAT_MEMBER_TITLE: &str = "ResourceHeartbeatDataCustom";
+
 #[cfg(feature = "openapi")]
 macro_rules! heartbeat_data_schema {
     ($($tag:literal => $data:ty),* $(,)?) => {
@@ -242,13 +247,17 @@ macro_rules! heartbeat_data_schema {
                             )
                             .required("resourceType"),
                     ))*
-                    // Inline like the built-in variants, not a `$ref`: generators that sort a
-                    // union's members by kind would otherwise move a reference first, and a
-                    // union that tries the custom variant before the built-ins can take a
-                    // built-in heartbeat's fields and lose them.
+                    // Inline like the built-in variants, not a `$ref`: kubb (`packages/core`) moves a
+                    // reference to the front of a union. The title names it in the TypeScript SDK;
+                    // without one, Speakeasy gave it the union's own name, renamed the union, and
+                    // `resourceHeartbeatDataToJSON` sent a built-in heartbeat as a custom one and
+                    // dropped its fields. Speakeasy tries members with the same number of required
+                    // fields in this order and does not check the `resourceType` pattern, so the
+                    // custom variant stays last.
                     .item(
                         ObjectBuilder::new()
                             .schema_type(Type::Object)
+                            .title(Some(CUSTOM_HEARTBEAT_MEMBER_TITLE))
                             .description(Some(
                                 "The heartbeat of a resource whose type an extension defines.",
                             ))
@@ -3075,6 +3084,49 @@ mod tests {
     use super::*;
     use chrono::TimeZone as _;
     use serde_json::json;
+
+    /// The custom member is the last one, an inline object with its own title, and requires the
+    /// same fields as every built-in member. Untitled, the TypeScript SDK named it
+    /// `ResourceHeartbeatData` and renamed the full union; first, or as a `$ref` (which kubb moves
+    /// first), it would take a built-in heartbeat and drop its fields.
+    #[cfg(feature = "openapi")]
+    #[test]
+    fn the_custom_heartbeat_is_the_last_member_and_has_a_title() {
+        use std::collections::BTreeSet;
+        use utoipa::openapi::schema::Schema;
+        use utoipa::openapi::RefOr;
+        use utoipa::PartialSchema as _;
+
+        let RefOr::T(Schema::OneOf(one_of)) = ResourceHeartbeatData::schema() else {
+            panic!("ResourceHeartbeatData's schema is not a oneOf");
+        };
+        let both: BTreeSet<String> = ["data".into(), "resourceType".into()].into();
+        let mut members = Vec::new();
+        for member in &one_of.items {
+            let RefOr::T(Schema::Object(member)) = member else {
+                panic!(
+                    "a member is not an inline object: {}",
+                    serde_json::to_string(member).unwrap()
+                );
+            };
+            assert_eq!(
+                member.required.iter().cloned().collect::<BTreeSet<_>>(),
+                both
+            );
+            members.push(member);
+        }
+        let (custom, built_ins) = members.split_last().unwrap();
+        assert_eq!(custom.title.as_deref(), Some("ResourceHeartbeatDataCustom"));
+        let tag = serde_json::to_value(&custom.properties["resourceType"]).unwrap();
+        assert_eq!(tag["$ref"], "#/components/schemas/CustomResourceType");
+        for member in built_ins {
+            let tag = serde_json::to_value(&member.properties["resourceType"]).unwrap();
+            assert!(
+                tag["enum"].is_array(),
+                "a built-in member has no tag: {tag}"
+            );
+        }
+    }
 
     fn observed_at() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 5, 28, 10, 30, 0).unwrap()

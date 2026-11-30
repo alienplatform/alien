@@ -21745,6 +21745,7 @@
           },
           {
             "type": "object",
+            "title": "ResourceHeartbeatDataCustom",
             "description": "The heartbeat of a resource whose type an extension defines.",
             "required": [
               "data",

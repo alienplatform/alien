@@ -8,6 +8,8 @@ import { computeSettingsFromJSON, computeSettingsToJSON } from "../typescript/es
 import { agentSyncRequestToJSON } from "../typescript/esm/models/agentsyncrequest.js"
 import { createCommandResponseFromJSON } from "../typescript/esm/models/createcommandresponse.js"
 import { healthResponseFromJSON } from "../typescript/esm/models/healthresponse.js"
+import { resourceHeartbeatToJSON } from "../typescript/esm/models/resourceheartbeat.js"
+import { resourceHeartbeatDataToJSON } from "../typescript/esm/models/resourceheartbeatdata.js"
 import { runtimeIdentityProofToJSON } from "../typescript/esm/models/runtimeidentityproof.js"
 import { stackImportRequestToJSON } from "../typescript/esm/models/stackimportrequest.js"
 import { stackSettingsFromJSON } from "../typescript/esm/models/stacksettings.js"
@@ -151,6 +153,31 @@ test("manager SDK keeps a built-in external binding's fields beside a custom bin
       service: zone.service,
       additionalProperties: { zoneId: zone.zoneId },
     })
+  }
+})
+
+test("manager SDK keeps a built-in heartbeat's fields beside a custom heartbeat", () => {
+  const status = { collectionIssues: [], health: "healthy", lifecycle: "running", partial: false, stale: false }
+  const storage = {
+    resourceType: "storage",
+    data: { backend: "local", path: "/var/lib/example", pathExists: true, status },
+  }
+  const zone = {
+    resourceType: "acme/dns-zone",
+    data: { details: { zoneId: "Z1" }, status },
+  }
+  for (const data of [storage, zone]) {
+    assert.deepEqual(JSON.parse(resourceHeartbeatDataToJSON(data)), data)
+    const heartbeat = JSON.parse(resourceHeartbeatToJSON({
+      backend: "local",
+      controllerPlatform: "local",
+      data,
+      observedAt: new Date("2026-11-30T10:00:00Z"),
+      raw: [],
+      resourceId: "example",
+      resourceType: data.resourceType,
+    }))
+    assert.deepEqual(heartbeat.data, data)
   }
 })
 
