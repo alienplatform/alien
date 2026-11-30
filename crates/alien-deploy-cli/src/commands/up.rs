@@ -1333,7 +1333,11 @@ users:
                 .replace("{b}", b)
                 .replace("{ktoken}", &token)
         };
-        std::fs::write(&path, render("ctx-a", &first.base_url(), &second.base_url())).unwrap();
+        std::fs::write(
+            &path,
+            render("ctx-a", &first.base_url(), &second.base_url()),
+        )
+        .unwrap();
         server
             .mock_async(|when, then| {
                 when.method(httpmock::Method::GET)
@@ -1498,7 +1502,10 @@ users:
         run.result
             .as_ref()
             .expect("the run reaches the listing guard");
-        assert_eq!(run.second, 0, "the listing went to the rewritten-to cluster");
+        assert_eq!(
+            run.second, 0,
+            "the listing went to the rewritten-to cluster"
+        );
         assert_eq!(run.first_after_acquire, 0);
     }
 
