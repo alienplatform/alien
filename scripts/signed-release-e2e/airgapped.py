@@ -60,7 +60,8 @@ class AirgapSuite(connected.Suite):
         super().__init__(args)
         self.alien_deploy = Path(args.alien_deploy or self.binaries / "alien-deploy")
         self.trips = self.work / "airgap"
-        self.trips.mkdir()
+        if not args.down:
+            self.trips.mkdir()
         self.trip_log = []
         connected.NAMESPACE = SITE
         # Two platforms, so each signed image is an index.

@@ -199,12 +199,13 @@ class OperatorCompatSuite(connected.Suite):
         self.old_operator = Path(args.old_operator).resolve()
         # run.py builds images from one directory: the current manager and CLI,
         # the older Operator.
-        new = self.binaries
-        self.binaries = self.work / "binaries"
-        self.binaries.mkdir()
-        for name in ("alien-manager", "alien"):
-            (self.binaries / name).symlink_to(new / name)
-        (self.binaries / "alien-operator").symlink_to(self.old_operator)
+        if not args.down:
+            new = self.binaries
+            self.binaries = self.work / "binaries"
+            self.binaries.mkdir()
+            for name in ("alien-manager", "alien"):
+                (self.binaries / name).symlink_to(new / name)
+            (self.binaries / "alien-operator").symlink_to(self.old_operator)
 
     def suite(self):
         self.save("binaries.json", {
