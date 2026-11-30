@@ -633,6 +633,13 @@ impl ArtifactRegistry for GarArtifactRegistry {
     }
 
     async fn get_repository(&self, repo_id: &str) -> Result<RepositoryResponse> {
+        // A manager reads a project's repository by the bare project ID, as on ECR. It names the
+        // same repository and image path that `create_project_repository` returns.
+        let project_route = (!repo_id.contains('/') && repo_id != self.repository_name)
+            .then(|| alien_core::gar_repository::project_repository(&self.repository_name, repo_id))
+            .flatten()
+            .map(|repository| format!("{}/{repository}/{repo_id}", self.project_id));
+        let repo_id = project_route.as_deref().unwrap_or(repo_id);
         let name = match self.target(repo_id)? {
             GarTarget::Project(name) => name,
             GarTarget::Binding { path } => {
@@ -1633,6 +1640,14 @@ mod tests {
         let own = registry.create_project_repository("prj_b").await.unwrap();
         let other = registry.create_project_repository("prj_a").await.unwrap();
         assert_ne!(own.name, other.name);
+        // The manager's GET route reads a project's repository by the bare project ID.
+        let by_project_id = registry.get_repository("prj_b").await.unwrap();
+        assert_eq!(by_project_id.name, own.name);
+        assert_eq!(
+            by_project_id.uri.as_deref(),
+            Some("region-docker.pkg.dev/vendor/artifacts-prj-b/prj_b")
+        );
+        assert!(registry.get_repository("prj_B").await.is_err());
         assert_eq!(
             registry
                 .create_project_repository("prj_b")
@@ -1701,6 +1716,15 @@ mod tests {
         assert_eq!(
             registry
                 .get_repository(&own.name)
+                .await
+                .unwrap_err()
+                .http_status_code,
+            Some(404)
+        );
+        // A 404 by project ID is what sends the CLI on to create the repository.
+        assert_eq!(
+            registry
+                .get_repository("prj_b")
                 .await
                 .unwrap_err()
                 .http_status_code,
