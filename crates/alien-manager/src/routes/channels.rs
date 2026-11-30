@@ -122,17 +122,13 @@ pub(crate) async fn release_for_deployment(
     subject: &Subject,
     deployment: Option<&DeploymentRecord>,
 ) -> Result<Option<ReleaseRecord>, alien_error::AlienError> {
-    let release_id = crate::release_targeting::release_id_for_deployment(
+    crate::release_targeting::release_for_deployment(
         state.release_channels.as_deref(),
         state.release_store.as_ref(),
         subject,
         deployment,
     )
-    .await?;
-    match release_id {
-        Some(id) => state.release_store.get_release(subject, &id).await,
-        None => Ok(None),
-    }
+    .await
 }
 
 /// Send a newly created release through its channel (or to every deployment

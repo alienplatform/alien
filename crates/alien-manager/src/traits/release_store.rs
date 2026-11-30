@@ -120,6 +120,7 @@ impl ProtectedSetupQuery {
 
 /// Persistence for releases. `caller` is metadata-about-who; `params` is
 /// data-to-persist — never conflate the two on a single struct.
+#[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait ReleaseStore: Send + Sync {
     async fn create_release(
@@ -171,6 +172,28 @@ pub trait ReleaseStore: Send + Sync {
             .get_latest_release(caller)
             .await?
             .map(|release| release.id))
+    }
+
+    /// Whether this store decides which release each deployment runs (its
+    /// pin, else the channel it follows), so that callers ask
+    /// [`get_release_for_deployment`](Self::get_release_for_deployment)
+    /// instead of falling back to the latest release. Standalone stores have
+    /// one release stream and keep the default.
+    fn routes_deployment_releases(&self) -> bool {
+        false
+    }
+
+    /// The release a deployment should run. Only called when
+    /// [`routes_deployment_releases`](Self::routes_deployment_releases) is
+    /// true; `None` means the deployment has no release to run yet, never
+    /// "use the latest".
+    async fn get_release_for_deployment(
+        &self,
+        caller: &crate::auth::Subject,
+        deployment: &crate::traits::DeploymentRecord,
+    ) -> Result<Option<ReleaseRecord>, AlienError> {
+        self.get_default_release(caller, &deployment.project_id)
+            .await
     }
 
     /// Resolve the release used when a project-scoped operation omits an
