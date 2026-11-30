@@ -4455,6 +4455,33 @@ fn chart_image_key(key: &str) -> Result<Vec<&str>> {
     }
 }
 
+/// Point each chart image at the site registry. The tag carries the pin, so an
+/// image node that has a `digest` key has it cleared (a digest from the values
+/// would name another image). The chart's database images have no `digest` key
+/// and their schema refuses one, so those get repository and tag only.
+fn set_chart_image_overrides(
+    overrides: &mut serde_json::Value,
+    chart_images: &BTreeMap<String, SiteImage>,
+) -> Result<()> {
+    for (key, image) in chart_images
+        .iter()
+        .filter(|(key, _)| !key.starts_with(airgap::TEMPLATE_IMAGE_PREFIX))
+    {
+        let parts = chart_image_key(key)?;
+        let has_digest = airgap::CHART_IMAGE_VALUES.contains(&key.as_str());
+        let mut node = &mut *overrides;
+        for part in parts {
+            node = &mut node[part];
+        }
+        node["repository"] = image.repository.clone().into();
+        node["tag"] = image.tag.clone().into();
+        if has_digest {
+            node["digest"] = "".into();
+        }
+    }
+    Ok(())
+}
+
 async fn helm_upgrade(
     settings: &SiteSide,
     record: &InstalledBundle,
@@ -4568,20 +4595,7 @@ async fn helm_upgrade(
         overrides["clusterBootstrap"]["metricsServer"]["image"] =
             format!("{}:{}", image.repository, image.tag).into();
     }
-    for (key, image) in record
-        .chart_images
-        .iter()
-        .filter(|(key, _)| !key.starts_with(airgap::TEMPLATE_IMAGE_PREFIX))
-    {
-        let mut node = &mut overrides;
-        for part in chart_image_key(key)? {
-            node = &mut node[part];
-        }
-        node["repository"] = image.repository.clone().into();
-        node["tag"] = image.tag.clone().into();
-        // The tag carries the pin; a digest from the values would name another image.
-        node["digest"] = "".into();
-    }
+    set_chart_image_overrides(&mut overrides, &record.chart_images)?;
     // The bundle names the exact Operator image; the chart must run it, not its packaged default.
     overrides["runtime"]["image"]["pin"] = true.into();
     overrides["runtime"]["image"]["pullWithManagementToken"] = false.into();
@@ -5172,6 +5186,59 @@ echo INSTALLED >> {log}
         }
         drop(fake_path);
         assert_eq!(std::env::var("PATH").unwrap(), path);
+    }
+
+    /// The install's image overrides must satisfy the generated chart's own
+    /// values schema, including for an in-cluster Postgres.
+    #[test]
+    fn image_overrides_satisfy_the_chart_schema_with_a_database() {
+        let stack = alien_core::Stack::new("database-stack".into())
+            .add(
+                alien_core::Postgres::new("database".into()).build(),
+                alien_core::ResourceLifecycle::Frozen,
+            )
+            .build();
+        let registry = alien_helm::HelmRegistry::built_in();
+        let chart = alien_helm::generate_helm_chart(
+            &stack,
+            alien_helm::HelmOptions {
+                registry: &registry,
+                stack_settings: Default::default(),
+                chart_name: "database-stack".into(),
+            },
+        )
+        .unwrap();
+        let schema: serde_json::Value =
+            serde_json::from_str(&chart.files["values.schema.json"]).unwrap();
+        let image = |name: &str| SiteImage {
+            repository: format!("registry.example.com/site/{name}"),
+            tag: "fixture".into(),
+        };
+        let images = BTreeMap::from([
+            ("runtime.image".to_string(), image("operator")),
+            (
+                "runtime.cleanup.onUninstall.image".to_string(),
+                image("cleanup"),
+            ),
+            ("postgres.database.image".to_string(), image("database")),
+        ]);
+        // The install's values sit on the chart's defaults and the site's own
+        // values, which together give a registered setup its management block.
+        let mut overrides = serde_json::json!({"management": {
+            "token": "fixture", "deploymentId": "dep_fixture", "name": "fixture",
+            "updates": "auto", "telemetry": "auto", "healthChecks": "on",
+        }});
+        set_chart_image_overrides(&mut overrides, &images).unwrap();
+        let validator = jsonschema::draft7::new(&schema).unwrap();
+        let errors: Vec<String> = validator
+            .iter_errors(&overrides)
+            .map(|e| format!("at '{}': {e}", e.instance_path()))
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(overrides["runtime"]["image"]["digest"], "");
+        assert!(overrides["postgres"]["database"]["image"]
+            .get("digest")
+            .is_none());
     }
 
     #[tokio::test]
