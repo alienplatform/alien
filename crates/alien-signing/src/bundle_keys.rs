@@ -4,19 +4,38 @@
 //! without anyone pinning again by hand, the manager publishes
 //! `bundle-keys/v1` versions:
 //!
-//! - version 1 holds the Ed25519 key the site already pins and at least one
-//!   `ecdsa-p256+mldsa65` key, and is signed by the Ed25519 key;
-//! - version n+1 names the digest of version n, holds no Ed25519 key, and is
-//!   signed by every key of version n that is not Ed25519.
+//! - version 1 holds the Ed25519 key the site already pins and one to four
+//!   `ecdsa-p256+mldsa65` keys, and is signed by the Ed25519 key and by each
+//!   of those keys;
+//! - version n+1 names the digest of version n and holds no Ed25519 key;
+//! - every version carries a `rotationThreshold` between 1 and its number of
+//!   composite keys. Version n+1 must be signed by at least that many
+//!   distinct keys of version n, and by every key that is new in version
+//!   n+1, so a key nobody holds never enters the chain.
 //!
 //! So a site that pins the Ed25519 key learns the chain from one bundle,
 //! and once it pins the chain, the Ed25519 key alone can no longer change
-//! it. Bundle manifests are then signed by the keys of the newest version.
+//! it. A lost key does not stop rotation while the threshold of keys that
+//! remain can still sign.
+//!
+//! Each key of the newest version signs bundle manifests alone: any one of
+//! them is enough, and every signature a manifest carries must verify. The
+//! threshold applies only to rotation, the step that changes which keys
+//! sign.
 //!
 //! Each version and each signed manifest is a [`SignedStatement`]: the
-//! payload bytes in base64 beside the signatures over them, with the key's
-//! id as `signer`. A version's payload is a [`BundleKeysBody`], not an
-//! [`crate::Envelope`]: it belongs to no project or signer list.
+//! payload bytes in base64 beside the signatures, with the key's id as
+//! `signer`. Signatures cover [`VERSION_DOMAIN`] or [`MANIFEST_DOMAIN`]
+//! followed by the payload, so a version never verifies as a manifest or a
+//! manifest as a version. A version's payload is a [`BundleKeysBody`], not
+//! an [`crate::Envelope`]: it belongs to no project or signer list.
+//!
+//! A bundle can carry an old part of the chain as well as the newest one.
+//! A site must therefore store the chain it has accepted and, from then on,
+//! read it with [`BundleKeyChain::from_pinned`] and add each bundle's
+//! versions with [`BundleKeyChain::extend`].
+//! [`BundleKeyChain::from_legacy`] trusts what the bundle carries, so it is
+//! only for a site that has no stored chain yet.
 
 use alien_error::AlienError;
 use base64::engine::general_purpose::STANDARD;
@@ -38,6 +57,10 @@ pub const MAX_VERSIONS: usize = 64;
 const MAX_VERSION_BYTES: usize = 64 * 1024;
 /// The prefix of an Ed25519 key or signature, as bundles have carried them.
 pub const ED25519_PREFIX: &str = "ed25519:";
+/// What signatures on a version cover before its payload.
+pub const VERSION_DOMAIN: &[u8] = b"alien bundle-keys v1\0";
+/// What signatures on a manifest cover before its bytes.
+pub const MANIFEST_DOMAIN: &[u8] = b"alien bundle manifest v1\0";
 
 /// One key of a version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,12 +86,20 @@ pub struct BundleKeysBody {
     pub previous: Option<String>,
     /// The keys.
     pub keys: Vec<BundleKey>,
+    /// How many distinct composite keys of this version must sign the next
+    /// one: 1 to the number of composite keys here.
+    pub rotation_threshold: u32,
 }
 
 impl BundleKeysBody {
-    /// Version 1: the Ed25519 key sites pin today, as `legacy_id`, and the
-    /// keys that take over from it.
-    pub fn first(legacy_id: &str, legacy_key: &str, keys: Vec<BundleKey>) -> Self {
+    /// Version 1: the Ed25519 key sites pin today, as `legacy_id`, the keys
+    /// that take over from it, and how many of them must sign version 2.
+    pub fn first(
+        legacy_id: &str,
+        legacy_key: &str,
+        keys: Vec<BundleKey>,
+        rotation_threshold: u32,
+    ) -> Self {
         let mut all = vec![BundleKey {
             id: legacy_id.to_string(),
             key: legacy_key.trim().to_string(),
@@ -79,14 +110,26 @@ impl BundleKeysBody {
             version: 1,
             previous: None,
             keys: all,
+            rotation_threshold,
         }
     }
 
-    /// The payload bytes to sign. The same body always gives the same bytes,
-    /// so every replica of a manager makes the same version 1.
+    /// The payload bytes. The same body always gives the same bytes, so
+    /// every replica of a manager makes the same version 1.
     pub fn to_payload(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("a bundle key version always serializes")
     }
+}
+
+/// The bytes a signature on the version with `payload` covers. Version 1's
+/// Ed25519 signature is over these too.
+pub fn version_message(payload: &[u8]) -> Vec<u8> {
+    [VERSION_DOMAIN, payload].concat()
+}
+
+/// The bytes a signature on `manifest` covers.
+pub fn manifest_message(manifest: &[u8]) -> Vec<u8> {
+    [MANIFEST_DOMAIN, manifest].concat()
 }
 
 /// A version accepted into a chain.
@@ -110,6 +153,11 @@ impl BundleKeyChain {
     /// The chain a site that pins the Ed25519 key `pin` learns from a
     /// bundle's `statements` (versions 1..n, in order). Version 1 must hold
     /// `pin` and be signed by it.
+    ///
+    /// Only for a site with no stored chain: this trusts the newest version
+    /// the bundle carries, so a bundle that carries only older versions
+    /// brings back keys that were rotated out. Store the result and use
+    /// [`Self::from_pinned`] and [`Self::extend`] from then on.
     pub fn from_legacy(pin: &str, statements: &[SignedStatement]) -> Result<Self> {
         let pin_bytes = ed25519_key(pin)?;
         let first = statements
@@ -136,7 +184,8 @@ impl BundleKeyChain {
         Ok(chain)
     }
 
-    /// Version 1, checked against the Ed25519 key it holds.
+    /// Version 1, checked against the Ed25519 key it holds and its own
+    /// composite keys.
     fn start(statement: &SignedStatement) -> Result<Self> {
         let (bytes, digest, body) = open_version(statement)?;
         if body.version != 1 {
@@ -146,9 +195,35 @@ impl BundleKeyChain {
             ));
         }
         let legacy = legacy_key_of(&body)?;
-        let signature = only_signature(statement, &legacy.id, body.version)?;
-        verify_ed25519(&legacy.key, &bytes, &signature.sig).map_err(|reason| refused(1, reason))?;
         let keys = composite_keys(&body)?;
+        let message = version_message(&bytes);
+        let mut legacy_signed = false;
+        let mut signed = Vec::new();
+        for signature in &statement.signatures {
+            if signature.signer == legacy.id {
+                if legacy_signed {
+                    return Err(refused(1, format!("'{}' signed it twice", legacy.id)));
+                }
+                verify_ed25519(&legacy.key, &message, &signature.sig)
+                    .map_err(|reason| refused(1, reason))?;
+                legacy_signed = true;
+            } else {
+                let key = find(&keys, &signature.signer).ok_or_else(|| {
+                    refused(
+                        1,
+                        format!("'{}' is not a key of version 1", signature.signer),
+                    )
+                })?;
+                verify_once(&mut signed, signature, key, &message, 1)?;
+            }
+        }
+        if !legacy_signed {
+            return Err(refused(
+                1,
+                format!("version 1 is not signed by '{}'", legacy.id),
+            ));
+        }
+        check_new_keys_signed(&keys, &signed, 1)?;
         Ok(Self {
             versions: vec![Accepted {
                 statement: statement.clone(),
@@ -204,8 +279,8 @@ impl BundleKeyChain {
                     "only version 1 may hold an Ed25519 key",
                 ));
             }
-            check_signed_by_all(statement, &bytes, &current.keys, body.version)?;
             let keys = composite_keys(&body)?;
+            check_rotation(statement, &bytes, current, &keys, body.version)?;
             next.versions.push(Accepted {
                 statement: statement.clone(),
                 digest,
@@ -246,20 +321,24 @@ impl BundleKeyChain {
             .key
     }
 
-    /// The body of the next version, holding `keys`. Every composite key of
-    /// the newest version must sign it ([`sign_version`]).
-    pub fn next_body(&self, keys: Vec<BundleKey>) -> BundleKeysBody {
+    /// The body of the next version, holding `keys`, of which
+    /// `rotation_threshold` must sign the version after it. At least the
+    /// newest version's threshold of its keys, and every key new in `keys`,
+    /// must sign it ([`sign_version`]).
+    pub fn next_body(&self, keys: Vec<BundleKey>, rotation_threshold: u32) -> BundleKeysBody {
         BundleKeysBody {
             kind: TYPE.to_string(),
             version: self.version() + 1,
             previous: Some(self.current().digest.clone()),
             keys,
+            rotation_threshold,
         }
     }
 
-    /// The manifest bytes inside `signed`, if every signature on it is a
-    /// valid one by a composite key of the newest version. Ed25519 never
-    /// signs a manifest here.
+    /// The manifest bytes inside `signed`, if it carries at least one
+    /// signature and every one is a valid signature by a composite key of
+    /// the newest version. One key is enough. Ed25519 never signs a
+    /// manifest here.
     pub fn verify_manifest(&self, signed: &SignedStatement) -> Result<Vec<u8>> {
         if signed.payload.len() > MAX_PAYLOAD_BYTES / 3 * 4 + 4 {
             return Err(manifest_refused("the manifest is too large"));
@@ -276,19 +355,15 @@ impl BundleKeyChain {
             )));
         }
         let current = self.current();
+        let message = manifest_message(&bytes);
         for signature in &signed.signatures {
-            let key = current
-                .keys
-                .iter()
-                .find(|(id, _)| *id == signature.signer)
-                .map(|(_, key)| key)
-                .ok_or_else(|| {
-                    manifest_refused(format!(
-                        "'{}' is not a key of bundle key version {}",
-                        signature.signer, current.body.version
-                    ))
-                })?;
-            key.verify(&bytes, &signature.sig).map_err(|error| {
+            let key = find(&current.keys, &signature.signer).ok_or_else(|| {
+                manifest_refused(format!(
+                    "'{}' is not a key of bundle key version {}",
+                    signature.signer, current.body.version
+                ))
+            })?;
+            key.verify(&message, &signature.sig).map_err(|error| {
                 manifest_refused(format!(
                     "the signature of '{}' does not verify: {error}",
                     signature.signer
@@ -299,26 +374,29 @@ impl BundleKeyChain {
     }
 }
 
-/// `body` signed by `signers` (id and key), which for version n+1 must be
-/// every composite key of version n.
+/// `body` signed by its composite `signers` (id and key). For version 1
+/// these are all of its composite keys, and the Ed25519 key's signature over
+/// [`version_message`] is added beside them. For version n+1 they are at
+/// least version n's threshold of its keys and every key new in `body`.
 pub fn sign_version(
     body: &BundleKeysBody,
     signers: &[(&str, &SecretKey)],
 ) -> Result<SignedStatement> {
-    sign(&body.to_payload(), signers)
+    let payload = body.to_payload();
+    sign(&payload, &version_message(&payload), signers)
 }
 
 /// `manifest` signed by `signers` (id and key) of the newest version.
 pub fn sign_manifest(manifest: &[u8], signers: &[(&str, &SecretKey)]) -> Result<SignedStatement> {
-    sign(manifest, signers)
+    sign(manifest, &manifest_message(manifest), signers)
 }
 
-fn sign(payload: &[u8], signers: &[(&str, &SecretKey)]) -> Result<SignedStatement> {
+fn sign(payload: &[u8], message: &[u8], signers: &[(&str, &SecretKey)]) -> Result<SignedStatement> {
     let mut statement = SignedStatement::new(payload);
     for (id, key) in signers {
         statement.signatures.push(Signature {
             signer: (*id).to_string(),
-            sig: key.try_sign(payload)?,
+            sig: key.try_sign(message)?,
         });
     }
     Ok(statement)
@@ -427,66 +505,134 @@ fn composite_keys(body: &BundleKeysBody) -> Result<Vec<(String, PublicKey)>> {
             ),
         ));
     }
+    let threshold = body.rotation_threshold as usize;
+    if threshold == 0 || threshold > keys.len() {
+        return Err(refused(
+            body.version,
+            format!(
+                "rotation threshold {threshold} must be between 1 and its {} composite keys",
+                keys.len()
+            ),
+        ));
+    }
     Ok(keys)
 }
 
-/// The statement's one signature, which must be by `id`.
-fn only_signature<'a>(
-    statement: &'a SignedStatement,
-    id: &str,
-    version: u64,
-) -> Result<&'a Signature> {
-    match statement.signatures.as_slice() {
-        [signature] if signature.signer == id => Ok(signature),
-        _ => Err(refused(
-            version,
-            format!("version 1 must be signed by '{id}' alone"),
-        )),
-    }
+fn find<'a>(keys: &'a [(String, PublicKey)], id: &str) -> Option<&'a PublicKey> {
+    keys.iter()
+        .find(|(key_id, _)| key_id == id)
+        .map(|(_, key)| key)
 }
 
-/// Every key in `signers` signed `bytes`, and nobody else did.
-fn check_signed_by_all(
-    statement: &SignedStatement,
-    bytes: &[u8],
-    signers: &[(String, PublicKey)],
+/// Check `signature` by `key`, once per signer; record the signer in
+/// `signed`.
+fn verify_once(
+    signed: &mut Vec<String>,
+    signature: &Signature,
+    key: &PublicKey,
+    message: &[u8],
     version: u64,
 ) -> Result<()> {
-    for signature in &statement.signatures {
-        if !signers.iter().any(|(id, _)| *id == signature.signer) {
+    if signed.contains(&signature.signer) {
+        return Err(refused(
+            version,
+            format!("'{}' signed it twice", signature.signer),
+        ));
+    }
+    key.verify(message, &signature.sig).map_err(|error| {
+        refused(
+            version,
+            format!(
+                "the signature of '{}' does not verify: {error}",
+                signature.signer
+            ),
+        )
+    })?;
+    signed.push(signature.signer.clone());
+    Ok(())
+}
+
+/// Every key in `new` signed (proof that someone holds it).
+fn check_new_keys_signed(
+    new: &[(String, PublicKey)],
+    signed: &[String],
+    version: u64,
+) -> Result<()> {
+    for (id, _) in new {
+        if !signed.contains(id) {
+            return Err(refused(
+                version,
+                format!("the new key '{id}' did not sign it"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Version n+1 (`keys`, signed in `statement`) against version n
+/// (`previous`): at least version n's threshold of its keys signed, every key
+/// new in version n+1 signed, and every signature verifies.
+fn check_rotation(
+    statement: &SignedStatement,
+    bytes: &[u8],
+    previous: &Accepted,
+    keys: &[(String, PublicKey)],
+    version: u64,
+) -> Result<()> {
+    // An id that both versions hold names one key, so a signature's signer
+    // is never ambiguous.
+    for (id, key) in keys {
+        if find(&previous.keys, id).is_some_and(|old| old != key) {
             return Err(refused(
                 version,
                 format!(
-                    "'{}' is not a key of version {}",
-                    signature.signer,
+                    "the id '{id}' names another key than in version {}",
                     version - 1
                 ),
             ));
         }
     }
-    for (id, key) in signers {
-        let mut by_key = statement
-            .signatures
-            .iter()
-            .filter(|signature| signature.signer == *id);
-        let signature = match (by_key.next(), by_key.next()) {
-            (Some(signature), None) => signature,
-            (None, _) => {
-                return Err(refused(
-                    version,
-                    format!("it is not signed by '{id}' of version {}", version - 1),
-                ))
-            }
-            (Some(_), Some(_)) => return Err(refused(version, format!("'{id}' signed it twice"))),
+    let new: Vec<(String, PublicKey)> = keys
+        .iter()
+        .filter(|(_, key)| !previous.keys.iter().any(|(_, old)| old == key))
+        .cloned()
+        .collect();
+    let message = version_message(bytes);
+    let mut signed = Vec::new();
+    let mut by_previous = 0usize;
+    for signature in &statement.signatures {
+        let (key, is_previous) = match find(&previous.keys, &signature.signer) {
+            Some(key) => (key, true),
+            None => (
+                find(&new, &signature.signer).ok_or_else(|| {
+                    refused(
+                        version,
+                        format!(
+                            "'{}' is not a key of version {} or a new key of version {version}",
+                            signature.signer,
+                            version - 1
+                        ),
+                    )
+                })?,
+                false,
+            ),
         };
-        key.verify(bytes, &signature.sig).map_err(|error| {
-            refused(
-                version,
-                format!("the signature of '{id}' does not verify: {error}"),
-            )
-        })?;
+        verify_once(&mut signed, signature, key, &message, version)?;
+        if is_previous {
+            by_previous += 1;
+        }
     }
-    Ok(())
+    let threshold = previous.body.rotation_threshold as usize;
+    if by_previous < threshold {
+        return Err(refused(
+            version,
+            format!(
+                "it is signed by {by_previous} keys of version {}, which needs {threshold}",
+                version - 1
+            ),
+        ));
+    }
+    check_new_keys_signed(&new, &signed, version)
 }
 
 fn is_ed25519(key: &str) -> bool {
