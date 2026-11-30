@@ -176,6 +176,7 @@ dirs = "6"
 docker-archive = "0.0.6"
 dotenvy = "0.15.7"
 flate2 = "1.0"
+fips204 = { version = "0.5", default-features = false, features = ["default-rng", "ml-dsa-65"] }
 fs_extra = "1.3"
 futures = "0.3.31"
 pyo3 = "0.29.2"
@@ -195,6 +196,7 @@ insta = "1"
 # Without its default features it resolves no remote references.
 jsonschema = { version = "0.60", default-features = false }
 zstd = "0.13"
+zeroize = "1"
 lambda-extension = "0.12"
 lambda_http = { version = "0.17", default-features = false, features = ["apigw_http", "tracing"] }
 lambda_runtime = "0.14"
@@ -218,6 +220,7 @@ prost = "0.13"
 prost-types = "0.13"
 rand = "0.9"
 snow = { version = "0.10", default-features = false, features = ["default-resolver", "std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 rand_distr = "0.5"
 regex = "1"
 reqwest = { version = "0.12.23", default-features = false }
@@ -307,6 +310,7 @@ syn = { version = "2.0", features = ["full", "extra-traits"] }
 hex = "0.4"
 pkcs8 = { version = "0.10", features = ["alloc"] }
 ed25519-compact = { version = "2.3", default-features = false, features = ["std"] }
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "getrandom", "pkcs8", "rand_core", "zeroize"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pem", "std"] }
 httpmock = { version = "0.7" }
 mockall = { version = "0.15.0" }

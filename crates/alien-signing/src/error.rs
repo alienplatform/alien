@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, AlienErrorData, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ErrorData {
-    /// A key is not a valid ECDSA P-256 key in the expected encoding.
+    /// A key is not a valid key of a known algorithm in the expected encoding.
     #[error(
         code = "SIGNING_KEY_INVALID",
         message = "Invalid signing key: {reason}",
@@ -263,6 +263,35 @@ pub enum ErrorData {
     BodyRefused {
         /// Statement kind.
         kind: String,
+        /// Why it was refused.
+        reason: String,
+    },
+
+    /// A version of a manager's bundle signing keys does not extend the
+    /// trusted chain.
+    #[error(
+        code = "SIGNING_BUNDLE_KEYS_REFUSED",
+        message = "Bundle key version {version} refused: {reason}",
+        retryable = "false",
+        internal = "false",
+        http_status_code = 403
+    )]
+    BundleKeysRefused {
+        /// Version the refused statement claims, or 0 when it can't be read.
+        version: u64,
+        /// Why it was refused.
+        reason: String,
+    },
+
+    /// A bundle manifest is not signed by the newest bundle keys.
+    #[error(
+        code = "SIGNING_BUNDLE_MANIFEST_REFUSED",
+        message = "Bundle manifest refused: {reason}",
+        retryable = "false",
+        internal = "false",
+        http_status_code = 403
+    )]
+    BundleManifestRefused {
         /// Why it was refused.
         reason: String,
     },

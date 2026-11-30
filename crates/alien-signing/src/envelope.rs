@@ -67,7 +67,7 @@ impl Kind {
         match self {
             Self::Release => "release/v2",
             Self::Config => "config/v1",
-            Self::Session => "session/v1",
+            Self::Session => "session/v2",
             Self::SignerList => "signer-list/v1",
         }
     }
@@ -141,7 +141,8 @@ impl<B: Serialize> Envelope<B> {
 pub struct Signature {
     /// Id of the signer on the signer list.
     pub signer: String,
-    /// Base64 DER ECDSA P-256 signature over the payload bytes.
+    /// Signature over the payload bytes: base64 DER ECDSA for an `ecdsa-p256`
+    /// signer, `<algorithm>:<base64>` for any other algorithm.
     pub sig: String,
 }
 

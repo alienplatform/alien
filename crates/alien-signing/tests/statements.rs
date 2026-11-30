@@ -53,6 +53,12 @@ fn code<T: std::fmt::Debug>(result: alien_signing::Result<T>) -> String {
     result.expect_err("must be refused").code
 }
 
+fn code_message<T: std::fmt::Debug>(result: alien_signing::Result<T>) -> String {
+    let error = result.expect_err("must be refused");
+    assert_eq!(error.code, "SIGNING_BODY_REFUSED");
+    error.message
+}
+
 #[test]
 fn a_signed_release_verifies_and_builds_exactly_what_was_signed() {
     let keys = keys();
@@ -544,7 +550,7 @@ fn a_removed_device_can_no_longer_sign() {
     let mut trust = trust(&keys, &[genesis(&keys), version_2(&keys)]);
     let session = |sequence| {
         statement(
-            "session/v1",
+            "session/v2",
             PROJECT,
             Some(INSTALL),
             sequence,
@@ -948,6 +954,8 @@ fn session_body() -> SessionBody {
         verifier_nonce: "bm9uY2U=".to_string(),
         verifier_key: "dmVyaWZpZXI=".to_string(),
         client_key: "Y2xpZW50".to_string(),
+        verifier_kem_digest: format!("sha256:{}", "b".repeat(64)),
+        client_kem: "Y2lwaGVydGV4dA==".to_string(),
     }
 }
 
@@ -956,7 +964,7 @@ fn sessions_need_the_release_role_and_the_enforcers_own_nonce() {
     let keys = keys();
     let trust = trust(&keys, &[genesis(&keys)]);
     // The recovery key holds only the admin role, so it signs no session.
-    let by_recovery = statement("session/v1", PROJECT, Some(INSTALL), 1, 1, session_body())
+    let by_recovery = statement("session/v2", PROJECT, Some(INSTALL), 1, 1, session_body())
         .sign_with("recovery", &keys.recovery)
         .unwrap();
     assert_eq!(
@@ -964,14 +972,14 @@ fn sessions_need_the_release_role_and_the_enforcers_own_nonce() {
         "SIGNING_SIGNATURE_REFUSED"
     );
     // A release-role key does, CI's included.
-    let by_ci = statement("session/v1", PROJECT, Some(INSTALL), 1, 1, session_body())
+    let by_ci = statement("session/v2", PROJECT, Some(INSTALL), 1, 1, session_body())
         .sign_with("ci", &keys.ci)
         .unwrap();
     trust
         .verify::<SessionBody>(&by_ci, Kind::Session, now())
         .expect("a release-role key signs a session");
 
-    let by_alice = statement("session/v1", PROJECT, Some(INSTALL), 1, 1, session_body())
+    let by_alice = statement("session/v2", PROJECT, Some(INSTALL), 1, 1, session_body())
         .sign_with("alice-laptop", &keys.admin)
         .unwrap();
     let verified = trust
@@ -980,6 +988,7 @@ fn sessions_need_the_release_role_and_the_enforcers_own_nonce() {
     let challenge = SessionChallenge {
         nonce: "bm9uY2U=".to_string(),
         verifier_key: "dmVyaWZpZXI=".to_string(),
+        verifier_kem_digest: format!("sha256:{}", "b".repeat(64)),
         issued_at: now(),
         nonce_lifetime_seconds: 120,
     };
@@ -1011,6 +1020,14 @@ fn sessions_need_the_release_role_and_the_enforcers_own_nonce() {
         code(verified.body.check(&other_key, now())),
         "SIGNING_BODY_REFUSED"
     );
+    let other_kem = SessionChallenge {
+        verifier_kem_digest: format!("sha256:{}", "c".repeat(64)),
+        ..challenge.clone()
+    };
+    assert!(code_message(verified.body.check(&other_kem, now())).contains("ML-KEM key"));
+    let mut no_ciphertext = session_body();
+    no_ciphertext.client_kem = String::new();
+    assert!(code_message(no_ciphertext.check(&challenge, now())).contains("ML-KEM ciphertext"));
     let mut too_long = session_body();
     too_long.max_duration_seconds = 1801;
     assert_eq!(
@@ -1126,6 +1143,214 @@ fn the_workloads_own_binding_and_the_telemetry_switch_pass_when_they_say_only_th
             )),
             "SIGNING_WORKLOAD_REFUSED",
             "{what}"
+        );
+    }
+}
+
+#[test]
+fn a_hybrid_key_on_the_list_signs_releases_and_its_p256_half_alone_does_not() {
+    let keys = keys();
+    let scalar = [11u8; 32];
+    let hybrid = alien_signing::SecretKey::hybrid_from_secret_bytes(&[12u8; 32], &scalar).unwrap();
+    let classical_half = alien_signing::SecretKey::from_secret_bytes(&scalar).unwrap();
+    let mut body = genesis_body(&keys);
+    body.previous = Some(genesis(&keys).open().unwrap().digest);
+    body.signers.push(signer(
+        "ci-hybrid",
+        &hybrid,
+        alien_signing::SignerKind::Ci,
+        &[alien_signing::Role::Release],
+    ));
+    let version_2 = list(PROJECT, 2, 1, body)
+        .sign_with("alice-laptop", &keys.admin)
+        .unwrap();
+    let trust = trust(&keys, &[genesis(&keys), version_2]);
+
+    let unsigned = || statement("release/v2", PROJECT, None, 7, 2, release_body());
+    let verified = trust
+        .verify_release(&unsigned().sign_with("ci-hybrid", &hybrid).unwrap(), now())
+        .expect("a hybrid signature by a listed hybrid key verifies");
+    assert!(verified.signers.contains("ci-hybrid"));
+
+    // The same P-256 scalar signing alone, under the hybrid signer's id.
+    let refused = trust
+        .verify_release(
+            &unsigned().sign_with("ci-hybrid", &classical_half).unwrap(),
+            now(),
+        )
+        .expect_err("a P-256 signature for a hybrid key");
+    assert_eq!(refused.code, "SIGNING_SIGNATURE_REFUSED");
+    assert!(refused.message.contains("ci-hybrid"), "{}", refused.message);
+
+    // A hybrid signature beside an invalid one still refuses the statement.
+    let mut both = unsigned()
+        .sign_with("ci-hybrid", &hybrid)
+        .unwrap()
+        .sign_with("ci", &keys.ci)
+        .unwrap();
+    both.signatures[1].sig = both.signatures[0].sig.clone();
+    assert_eq!(
+        code(trust.verify_release(&both, now())),
+        "SIGNING_SIGNATURE_REFUSED"
+    );
+}
+
+/// The whole `session/v2` exchange as an enforcer and a client run it: the
+/// challenge crosses as JSON, the client signs a statement naming the
+/// enforcer's ML-KEM key and its ciphertext, and the enforcer verifies it,
+/// decapsulates and completes the handshake. A relay that swaps the ML-KEM
+/// key in the challenge gets the session refused before any handshake.
+#[test]
+fn a_session_v2_exchange_runs_end_to_end_and_a_swapped_kem_key_is_refused() {
+    use alien_signing::session::{
+        encapsulate, kem_digest, Challenge, FrameKind, Handshake, SessionKeys, Side,
+    };
+
+    let keys = keys();
+    let trust = trust(&keys, &[genesis(&keys)]);
+    let enforcer_keys = SessionKeys::generate_with_kem().unwrap();
+    let challenge = Challenge::new("ses_1", &enforcer_keys).unwrap();
+    let wire = serde_json::to_string(&challenge).unwrap();
+
+    let client_side = |wire: &str| {
+        let challenge: Challenge = serde_json::from_str(wire).unwrap();
+        let client_keys = SessionKeys::generate().unwrap();
+        let (client_kem, secret) = encapsulate(&challenge.verifier_kem).unwrap();
+        let mut body = session_body();
+        body.verifier_nonce = challenge.nonce.clone();
+        body.verifier_key = challenge.verifier_key.clone();
+        body.client_key = client_keys.public_key();
+        body.verifier_kem_digest = kem_digest(&challenge.verifier_kem).unwrap();
+        body.client_kem = client_kem;
+        let statement = statement("session/v2", PROJECT, Some(INSTALL), 1, 1, body)
+            .sign_with("alice-laptop", &keys.admin)
+            .unwrap();
+        (statement, client_keys, secret, challenge.verifier_key)
+    };
+
+    let (signed, client_keys, client_secret, verifier_key) = client_side(&wire);
+    let verified = trust
+        .verify::<SessionBody>(&signed, Kind::Session, now())
+        .unwrap();
+    verified
+        .body
+        .check(&challenge.expectation().unwrap(), chrono::Utc::now())
+        .unwrap();
+    let enforcer_secret = enforcer_keys
+        .decapsulate(&verified.body.client_kem)
+        .unwrap();
+    let mut client = Handshake::new(
+        Side::Client,
+        &client_keys,
+        &verifier_key,
+        &verified.digest,
+        &client_secret,
+    )
+    .unwrap();
+    let mut enforcer = Handshake::new(
+        Side::Enforcer,
+        &enforcer_keys,
+        &verified.body.client_key,
+        &verified.digest,
+        &enforcer_secret,
+    )
+    .unwrap();
+    enforcer.read(&client.write().unwrap()).unwrap();
+    client.read(&enforcer.write().unwrap()).unwrap();
+    let (mut client, mut enforcer) = (client.finish().unwrap(), enforcer.finish().unwrap());
+    let frame = client.seal(FrameKind::Data, b"uptime\n").unwrap();
+    assert_eq!(
+        enforcer.open(&frame).unwrap(),
+        (FrameKind::Data, b"uptime\n".to_vec())
+    );
+
+    // The relay puts its own ML-KEM key in the challenge to learn the secret.
+    let relay = SessionKeys::generate_with_kem().unwrap();
+    let mut swapped: serde_json::Value = serde_json::from_str(&wire).unwrap();
+    swapped["verifierKem"] = relay.kem_public_key().unwrap().into();
+    let (signed, ..) = client_side(&swapped.to_string());
+    let verified = trust
+        .verify::<SessionBody>(&signed, Kind::Session, now())
+        .unwrap();
+    let refused = verified
+        .body
+        .check(&challenge.expectation().unwrap(), chrono::Utc::now())
+        .expect_err("a statement naming another ML-KEM key");
+    assert!(
+        refused.message.contains("another enforcer ML-KEM key"),
+        "{}",
+        refused.message
+    );
+
+    // A v1 statement is no longer a statement of any kind.
+    let v1 = statement("session/v1", PROJECT, Some(INSTALL), 2, 1, session_body());
+    assert_eq!(code(v1.open()), "SIGNING_STATEMENT_MALFORMED");
+}
+
+/// Signers are counted one per key, so a list where two signers share a
+/// P-256 key or an ML-DSA-65 key (one alone, one inside a composite, or two
+/// composites) is refused.
+#[test]
+fn a_list_where_two_signers_share_a_key_half_is_refused() {
+    let keys = keys();
+    // `keys.admin` is `key(2)`: this scalar.
+    let mut admin_scalar = [2u8; 32];
+    admin_scalar[0] = 1;
+    let cases = [
+        (
+            "a composite around an ecdsa-p256 signer's key",
+            alien_signing::SecretKey::hybrid_from_secret_bytes(&[12u8; 32], &admin_scalar).unwrap(),
+            None,
+        ),
+        (
+            "two composites with one P-256 half",
+            alien_signing::SecretKey::hybrid_from_secret_bytes(&[12u8; 32], &[11u8; 32]).unwrap(),
+            Some(
+                alien_signing::SecretKey::hybrid_from_secret_bytes(&[13u8; 32], &[11u8; 32])
+                    .unwrap(),
+            ),
+        ),
+        (
+            "two composites with one ML-DSA-65 half",
+            alien_signing::SecretKey::hybrid_from_secret_bytes(&[12u8; 32], &[11u8; 32]).unwrap(),
+            Some(
+                alien_signing::SecretKey::hybrid_from_secret_bytes(&[12u8; 32], &[14u8; 32])
+                    .unwrap(),
+            ),
+        ),
+    ];
+    for (what, first, second) in cases {
+        let mut body = genesis_body(&keys);
+        body.previous = Some(genesis(&keys).open().unwrap().digest);
+        body.signers.push(signer(
+            "ci-hybrid",
+            &first,
+            alien_signing::SignerKind::Ci,
+            &[alien_signing::Role::Release],
+        ));
+        if let Some(second) = &second {
+            body.signers.push(signer(
+                "ci-hybrid-2",
+                second,
+                alien_signing::SignerKind::Ci,
+                &[alien_signing::Role::Release],
+            ));
+        }
+        let version_2 = list(PROJECT, 2, 1, body)
+            .sign_with("alice-laptop", &keys.admin)
+            .unwrap();
+        let refused = Trust::new(
+            settings(&keys),
+            install(),
+            &[genesis(&keys), version_2],
+            &Ledger::new(PREFIX),
+        )
+        .expect_err(what);
+        assert_eq!(refused.code, "SIGNING_SIGNER_LIST_REFUSED", "{what}");
+        assert!(
+            refused.message.contains("shares a P-256 or ML-DSA-65 key"),
+            "{what}: {}",
+            refused.message
         );
     }
 }
