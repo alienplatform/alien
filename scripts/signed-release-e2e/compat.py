@@ -48,7 +48,9 @@ from run import log, run, wait_until  # noqa: E402
 
 COMPOSITE = "ecdsa-p256+mldsa65"
 
-CHAIN_MESSAGE = "trusts the chain from this install on"
+# Printed by alien-deploy sync (crates/alien-deploy-cli/src/commands/sync.rs)
+# when a site pinned to the Ed25519 key moves to the key chain.
+CHAIN_MESSAGE = "The update carries the vendor's bundle key chain, signed by the key this site trusts."
 
 
 def sha256(path):
