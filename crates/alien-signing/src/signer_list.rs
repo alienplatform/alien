@@ -574,6 +574,7 @@ fn parse_list(project: &str, opened: &Opened, authorizing_version: u64) -> Resul
     }
     let mut keys = BTreeMap::new();
     let mut key_texts = BTreeSet::new();
+    let mut key_halves = BTreeSet::new();
     for signer in &body.signers {
         if !valid_signer_id(&signer.id) {
             return Err(list_refused(
@@ -591,6 +592,21 @@ fn parse_list(project: &str, opened: &Opened, authorizing_version: u64) -> Resul
             return Err(list_refused(
                 version,
                 format!("signer '{}' reuses a key already on the list", signer.id),
+            ));
+        }
+        // Signers are counted one per key, so no two may share a half: one
+        // P-256 key, alone or inside a composite, is one signer.
+        if !key_halves.insert(key.p256_point())
+            || key
+                .mldsa_half()
+                .is_some_and(|half| !key_halves.insert(half))
+        {
+            return Err(list_refused(
+                version,
+                format!(
+                    "signer '{}' shares a P-256 or ML-DSA-65 key with another signer",
+                    signer.id
+                ),
             ));
         }
         let roles: BTreeSet<Role> = signer.roles.iter().copied().collect();

@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{ErrorData, Result};
 use crate::hybrid::{self, HybridPublicKey, MlDsaKey};
+use zeroize::Zeroizing;
 
 /// Prefix of a P-256 public key in text form.
 pub const PUBLIC_KEY_PREFIX: &str = "ecdsa-p256:";
@@ -205,6 +206,24 @@ impl PublicKey {
         &self.text
     }
 
+    /// The uncompressed P-256 point: the whole key, or the composite's
+    /// P-256 half.
+    pub(crate) fn p256_point(&self) -> Vec<u8> {
+        let key = match &self.key {
+            Public::EcdsaP256(key) => key,
+            Public::Hybrid(key) => key.ecdsa(),
+        };
+        key.to_sec1_point(false).as_bytes().to_vec()
+    }
+
+    /// The composite's ML-DSA-65 half; none for `ecdsa-p256`.
+    pub(crate) fn mldsa_half(&self) -> Option<Vec<u8>> {
+        match &self.key {
+            Public::EcdsaP256(_) => None,
+            Public::Hybrid(key) => Some(key.mldsa_bytes()),
+        }
+    }
+
     /// `SHA256:<hex>` of the key's DER SubjectPublicKeyInfo, for display.
     /// For the composite that is RFC 10073's encoding, so any tool that reads
     /// the RFC's certificates computes the same value.
@@ -292,8 +311,8 @@ impl SecretKey {
 
     /// A new random `ecdsa-p256+mldsa65` key.
     pub fn generate_hybrid() -> Result<Self> {
-        let mut seed = [0u8; 32];
-        getrandom::fill(&mut seed)
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(seed.as_mut())
             .map_err(|error| key_invalid(format!("the system random source failed: {error}")))?;
         Ok(Self(Secret::Hybrid {
             mldsa: MlDsaKey::from_seed(&seed),

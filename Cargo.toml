@@ -196,6 +196,7 @@ insta = "1"
 # Without its default features it resolves no remote references.
 jsonschema = { version = "0.60", default-features = false }
 zstd = "0.13"
+zeroize = "1"
 lambda-extension = "0.12"
 lambda_http = { version = "0.17", default-features = false, features = ["apigw_http", "tracing"] }
 lambda_runtime = "0.14"
@@ -309,7 +310,7 @@ syn = { version = "2.0", features = ["full", "extra-traits"] }
 hex = "0.4"
 pkcs8 = { version = "0.10", features = ["alloc"] }
 ed25519-compact = { version = "2.3", default-features = false, features = ["std"] }
-ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "getrandom", "pkcs8", "rand_core"] }
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "getrandom", "pkcs8", "rand_core", "zeroize"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pem", "std"] }
 httpmock = { version = "0.7" }
 mockall = { version = "0.15.0" }

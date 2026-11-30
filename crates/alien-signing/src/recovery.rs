@@ -18,6 +18,7 @@ use std::fmt;
 use alien_error::AlienError;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{ErrorData, Result};
 use crate::key::{Algorithm, SecretKey};
@@ -38,6 +39,12 @@ const ORDER_MINUS_ONE: [u64; 4] = [
 #[derive(Clone, PartialEq, Eq)]
 pub struct RecoveryCode([u8; SECRET_BYTES]);
 
+impl Drop for RecoveryCode {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 impl fmt::Debug for RecoveryCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("RecoveryCode(..)")
@@ -47,10 +54,10 @@ impl fmt::Debug for RecoveryCode {
 impl RecoveryCode {
     /// A new code from the operating system's generator.
     pub fn generate() -> Result<Self> {
-        let mut secret = [0u8; SECRET_BYTES];
-        getrandom::fill(&mut secret)
+        let mut code = Self([0u8; SECRET_BYTES]);
+        getrandom::fill(&mut code.0)
             .map_err(|error| invalid(format!("the system random source failed: {error}")))?;
-        Ok(Self(secret))
+        Ok(code)
     }
 
     /// Read a code as the admin typed it. Case, spaces and dashes don't
@@ -134,13 +141,13 @@ impl RecoveryCode {
     pub fn key_with(&self, algorithm: Algorithm, project: &str) -> Result<SecretKey> {
         match algorithm {
             Algorithm::EcdsaP256 => {
-                SecretKey::from_secret_bytes(&self.p256_scalar("recovery", project)?)
+                SecretKey::from_secret_bytes(&*self.p256_scalar("recovery", project)?)
             }
             Algorithm::EcdsaP256MlDsa65 => {
                 let scalar = self.p256_scalar("recovery-ecdsa-p256+mldsa65", project)?;
                 let okm = hkdf_sha256(&self.0, &info("recovery-mldsa65", project))?;
                 // HKDF's first 32 bytes are its output for a length of 32.
-                let mut seed = [0u8; 32];
+                let mut seed = Zeroizing::new([0u8; 32]);
                 seed.copy_from_slice(&okm[..32]);
                 SecretKey::hybrid_from_secret_bytes(&seed, &scalar)
             }
@@ -148,11 +155,11 @@ impl RecoveryCode {
     }
 
     /// A P-256 scalar in `[1, n - 1]` from 48 HKDF bytes for `label`.
-    fn p256_scalar(&self, label: &str, project: &str) -> Result<[u8; 32]> {
+    fn p256_scalar(&self, label: &str, project: &str) -> Result<Zeroizing<[u8; 32]>> {
         let okm = hkdf_sha256(&self.0, &info(label, project))?;
-        let mut scalar = reduce_mod_order_minus_one(&okm);
+        let mut scalar = Zeroizing::new(reduce_mod_order_minus_one(&okm));
         add_one(&mut scalar);
-        let mut bytes = [0u8; 32];
+        let mut bytes = Zeroizing::new([0u8; 32]);
         for (index, limb) in scalar.iter().enumerate() {
             bytes[index * 8..index * 8 + 8].copy_from_slice(&limb.to_be_bytes());
         }
@@ -198,22 +205,22 @@ fn info(label: &str, project: &str) -> Vec<u8> {
 
 /// HKDF-SHA256 (RFC 5869) with a zero salt, 48 bytes out. The first 32 are
 /// its output for a length of 32.
-pub(crate) fn hkdf_sha256(ikm: &[u8], info: &[u8]) -> Result<[u8; 48]> {
+pub(crate) fn hkdf_sha256(ikm: &[u8], info: &[u8]) -> Result<Zeroizing<[u8; 48]>> {
     let mut extract =
         Hmac::<Sha256>::new_from_slice(&[0u8; 32]).map_err(|_| invalid("HKDF could not start"))?;
     extract.update(ikm);
-    let prk = extract.finalize().into_bytes();
-    let mut okm = [0u8; 48];
-    let mut previous: Vec<u8> = Vec::new();
+    let prk = Zeroizing::new(<[u8; 32]>::from(extract.finalize().into_bytes()));
+    let mut okm = Zeroizing::new([0u8; 48]);
+    let mut previous: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
     for (counter, block) in okm.chunks_mut(32).enumerate() {
-        let mut expand =
-            Hmac::<Sha256>::new_from_slice(&prk).map_err(|_| invalid("HKDF could not expand"))?;
+        let mut expand = Hmac::<Sha256>::new_from_slice(prk.as_ref())
+            .map_err(|_| invalid("HKDF could not expand"))?;
         expand.update(&previous);
         expand.update(info);
         expand.update(&[counter as u8 + 1]);
-        let output = expand.finalize().into_bytes();
+        let output = Zeroizing::new(<[u8; 32]>::from(expand.finalize().into_bytes()));
         block.copy_from_slice(&output[..block.len()]);
-        previous = output.to_vec();
+        previous = Zeroizing::new(output.to_vec());
     }
     Ok(okm)
 }

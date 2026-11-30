@@ -26,6 +26,7 @@ hmac = { workspace = true }
 getrandom = { workspace = true }
 url = { workspace = true }
 utoipa = { workspace = true, optional = true }
+zeroize = { workspace = true }
 
 # snow's `std` feature builds ring, and aws-lc-rs builds AWS-LC; their C code needs a clang with a
 # wasm32 backend. Extension hooks build for wasm32 through alien-core and never open a session.

@@ -1286,3 +1286,71 @@ fn a_session_v2_exchange_runs_end_to_end_and_a_swapped_kem_key_is_refused() {
     let v1 = statement("session/v1", PROJECT, Some(INSTALL), 2, 1, session_body());
     assert_eq!(code(v1.open()), "SIGNING_STATEMENT_MALFORMED");
 }
+
+/// Signers are counted one per key, so a list where two signers share a
+/// P-256 key or an ML-DSA-65 key (one alone, one inside a composite, or two
+/// composites) is refused.
+#[test]
+fn a_list_where_two_signers_share_a_key_half_is_refused() {
+    let keys = keys();
+    // `keys.admin` is `key(2)`: this scalar.
+    let mut admin_scalar = [2u8; 32];
+    admin_scalar[0] = 1;
+    let cases = [
+        (
+            "a composite around an ecdsa-p256 signer's key",
+            alien_signing::SecretKey::hybrid_from_secret_bytes(&[12u8; 32], &admin_scalar).unwrap(),
+            None,
+        ),
+        (
+            "two composites with one P-256 half",
+            alien_signing::SecretKey::hybrid_from_secret_bytes(&[12u8; 32], &[11u8; 32]).unwrap(),
+            Some(
+                alien_signing::SecretKey::hybrid_from_secret_bytes(&[13u8; 32], &[11u8; 32])
+                    .unwrap(),
+            ),
+        ),
+        (
+            "two composites with one ML-DSA-65 half",
+            alien_signing::SecretKey::hybrid_from_secret_bytes(&[12u8; 32], &[11u8; 32]).unwrap(),
+            Some(
+                alien_signing::SecretKey::hybrid_from_secret_bytes(&[12u8; 32], &[14u8; 32])
+                    .unwrap(),
+            ),
+        ),
+    ];
+    for (what, first, second) in cases {
+        let mut body = genesis_body(&keys);
+        body.previous = Some(genesis(&keys).open().unwrap().digest);
+        body.signers.push(signer(
+            "ci-hybrid",
+            &first,
+            alien_signing::SignerKind::Ci,
+            &[alien_signing::Role::Release],
+        ));
+        if let Some(second) = &second {
+            body.signers.push(signer(
+                "ci-hybrid-2",
+                second,
+                alien_signing::SignerKind::Ci,
+                &[alien_signing::Role::Release],
+            ));
+        }
+        let version_2 = list(PROJECT, 2, 1, body)
+            .sign_with("alice-laptop", &keys.admin)
+            .unwrap();
+        let refused = Trust::new(
+            settings(&keys),
+            install(),
+            &[genesis(&keys), version_2],
+            &Ledger::new(PREFIX),
+        )
+        .expect_err(what);
+        assert_eq!(refused.code, "SIGNING_SIGNER_LIST_REFUSED", "{what}");
+        assert!(
+            refused.message.contains("shares a P-256 or ML-DSA-65 key"),
+            "{what}: {}",
+            refused.message
+        );
+    }
+}

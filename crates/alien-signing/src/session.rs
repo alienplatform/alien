@@ -21,6 +21,7 @@ use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::envelope::Kind;
 use crate::error::{ErrorData, Result};
@@ -216,7 +217,7 @@ impl SessionKeys {
 }
 
 /// An ML-KEM-768 shared secret.
-pub struct KemSecret([u8; 32]);
+pub struct KemSecret(Zeroizing<[u8; 32]>);
 
 impl std::fmt::Debug for KemSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -229,15 +230,15 @@ impl KemSecret {
         let bytes: [u8; 32] = bytes
             .try_into()
             .map_err(|_| channel_error("the ML-KEM secret is not 32 bytes"))?;
-        Ok(Self(bytes))
+        Ok(Self(Zeroizing::new(bytes)))
     }
 
     /// The Noise pre-shared key for the statement with `statement_digest`.
-    fn psk(&self, statement_digest: &str) -> Result<[u8; 32]> {
+    fn psk(&self, statement_digest: &str) -> Result<Zeroizing<[u8; 32]>> {
         let mut info = PSK_INFO.to_vec();
         info.extend_from_slice(statement_digest.as_bytes());
-        let okm = hkdf_sha256(&self.0, &info)?;
-        let mut psk = [0u8; 32];
+        let okm = hkdf_sha256(self.0.as_ref(), &info)?;
+        let mut psk = Zeroizing::new([0u8; 32]);
         psk.copy_from_slice(&okm[..32]);
         Ok(psk)
     }

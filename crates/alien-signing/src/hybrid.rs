@@ -15,12 +15,17 @@
 //! The halves can be made apart: a hardware key signs `M'` with ECDSA as it
 //! signs anything else, and [`MlDsaKey`] or another ML-DSA signer signs it
 //! with the label as context. [`join_signature`] puts them together.
+//!
+//! The ECDSA half accepts high-S signatures, so a signature can be changed
+//! into another valid one for the same bytes. That is harmless here: digests
+//! cover payloads, never signatures, and signers are counted by id.
 
 use ml_dsa::signature::Keypair as _;
 use ml_dsa::{EncodedVerifyingKey, MlDsa65};
 use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{DerSignature, VerifyingKey as EcdsaKey};
 use sha2::{Digest, Sha512};
+use zeroize::Zeroizing;
 
 /// The RFC's prefix, the same for every composite.
 const PREFIX: &[u8] = b"CompositeAlgorithmSignatures2025";
@@ -73,6 +78,16 @@ impl HybridPublicKey {
             mldsa: Box::new(ml_dsa::VerifyingKey::decode(&encoded)),
             ecdsa,
         })
+    }
+
+    /// The ML-DSA-65 half, encoded.
+    pub(crate) fn mldsa_bytes(&self) -> Vec<u8> {
+        self.mldsa.encode().to_vec()
+    }
+
+    /// The P-256 half.
+    pub(crate) fn ecdsa(&self) -> &EcdsaKey {
+        &self.ecdsa
     }
 
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
@@ -129,8 +144,8 @@ impl MlDsaKey {
     }
 
     /// The seed.
-    pub fn seed(&self) -> [u8; 32] {
-        self.0.to_seed().into()
+    pub fn seed(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.0.to_seed().into())
     }
 
     /// The 1952-byte public key.
