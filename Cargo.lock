@@ -598,6 +598,7 @@ dependencies = [
  "which 6.0.3",
  "workspace-hack",
  "workspace_root",
+ "zeroize",
  "zip",
 ]
 
@@ -1356,6 +1357,7 @@ dependencies = [
  "uuid",
  "workspace-hack",
  "workspace_root",
+ "zeroize",
 ]
 
 [[package]]

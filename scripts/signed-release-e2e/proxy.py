@@ -135,6 +135,11 @@ class Handler(BaseHTTPRequestHandler):
                     body = json.dumps(document).encode()
                     self.log_message("attack %s: rewrote /v1/sync (%d changes)", attack.get("name"), applied)
             write_capture("sync-sent.json", body)
+        if path.endswith("/bundle-signature") and self.command == "POST":
+            # What alien-deploy asked the manager to sign, and the answer, for
+            # the compatibility suite.
+            write_capture("bundle-signature-request.json", request_body or b"")
+            write_capture("bundle-signature-response.json", body)
         rewrites = [r for r in attack.get("http", []) if re.search(r["path"], path)]
         if rewrites and response.status == 200:
             document = json.loads(body)

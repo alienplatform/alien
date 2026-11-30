@@ -103,7 +103,7 @@ pub struct AppState {
     /// signing routes off.
     pub signing: Option<Arc<dyn crate::traits::SigningStore>>,
     /// Signs air-gapped bundles. `None` when this manager doesn't sign them.
-    pub bundle_signing_key: Option<Arc<alien_core::bundle_signature::BundleSigningKey>>,
+    pub bundle_signing_key: Option<Arc<alien_core::bundle_signature::BundleSigner>>,
     /// Where bundles' charts and Operator images come from, for managers
     /// that don't serve charts themselves.
     pub bundle_sources: Option<Arc<dyn crate::traits::BundleSourceResolver>>,

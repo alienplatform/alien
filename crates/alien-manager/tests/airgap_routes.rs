@@ -663,8 +663,11 @@ async fn delete_target_carries_the_accepted_data_policy() {
 #[tokio::test]
 async fn deletion_signing_requires_the_accepted_policy() {
     let mut fixture = fixture().await;
-    fixture.state.bundle_signing_key =
-        Some(alien_core::bundle_signature::BundleSigningKey::from_seed([9; 32]).into());
+    fixture.state.bundle_signing_key = Some(std::sync::Arc::new(
+        alien_core::bundle_signature::BundleSigner::legacy(
+            alien_core::bundle_signature::BundleSigningKey::from_seed([9; 32]),
+        ),
+    ));
     fixture
         .state
         .deployment_store
@@ -778,8 +781,11 @@ async fn retained_report_keeps_recovery_state_and_is_replayable() {
 #[tokio::test]
 async fn connected_sites_use_the_sync_routes() {
     let mut fixture = fixture_with_mode(Duration::ZERO, false).await;
-    fixture.state.bundle_signing_key =
-        Some(alien_core::bundle_signature::BundleSigningKey::from_seed([9; 32]).into());
+    fixture.state.bundle_signing_key = Some(std::sync::Arc::new(
+        alien_core::bundle_signature::BundleSigner::legacy(
+            alien_core::bundle_signature::BundleSigningKey::from_seed([9; 32]),
+        ),
+    ));
     let before = fixture
         .state
         .deployment_store
@@ -840,8 +846,11 @@ async fn connected_sites_use_the_sync_routes() {
 #[tokio::test]
 async fn deletion_signing_requires_a_current_deletion_request() {
     let mut fixture = fixture().await;
-    fixture.state.bundle_signing_key =
-        Some(alien_core::bundle_signature::BundleSigningKey::from_seed([9; 32]).into());
+    fixture.state.bundle_signing_key = Some(std::sync::Arc::new(
+        alien_core::bundle_signature::BundleSigner::legacy(
+            alien_core::bundle_signature::BundleSigningKey::from_seed([9; 32]),
+        ),
+    ));
     let manifest = serde_json::json!({"deploymentId":fixture.deployment,"releaseId":"delete","deletionPolicy":"retain"});
     let body = serde_json::json!({"manifest":base64::engine::general_purpose::STANDARD.encode(manifest.to_string())});
     let response = alien_manager::routes::airgap::router()
@@ -974,4 +983,83 @@ async fn an_existing_cluster_bundle_target_renders_without_the_azure_management_
         error.to_string().contains("AZURE_MANAGEMENT_OIDC_ISSUER"),
         "the error names the missing variables: {error}"
     );
+}
+
+/// The signature request a v3.3.79 `alien-deploy` sent to a manager that
+/// signs with a key chain, recorded by `scripts/signed-release-e2e/compat.py`.
+/// That build sends no `format` and reads only `signature` and `publicKey`,
+/// checking the signature over the bytes it sent with Ed25519.
+#[tokio::test]
+async fn a_recorded_older_deploy_cli_request_gets_the_answer_it_reads() {
+    let mut fixture = fixture().await;
+    let legacy = alien_core::bundle_signature::BundleSigningKey::from_seed([9; 32]);
+    let pin = legacy.public_key();
+    let composite =
+        alien_signing::SecretKey::hybrid_from_secret_bytes(&[10; 32], &[10; 32]).unwrap();
+    fixture.state.bundle_signing_key = Some(std::sync::Arc::new(
+        alien_core::bundle_signature::BundleSigner::with_composite(legacy, composite).unwrap(),
+    ));
+    let recorded: serde_json::Value = serde_json::from_str(include_str!(
+        "fixtures/airgap/v3.3.79-bundle-signature-request.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        recorded.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["manifest"]
+    );
+    let manifest = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(recorded["manifest"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    // The manager signs only manifests for the deployment in the path: the
+    // recorded one names the e2e deployment, so it is renamed to this one's.
+    let recorded_deployment = serde_json::from_str::<serde_json::Value>(&manifest).unwrap()
+        ["deploymentId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sent = manifest.replace(&recorded_deployment, &fixture.deployment);
+    assert_eq!(manifest.matches(&recorded_deployment).count(), 1);
+    let body = serde_json::json!({
+        "manifest": base64::engine::general_purpose::STANDARD.encode(sent.as_bytes()),
+    });
+
+    let response = alien_manager::routes::airgap::router()
+        .with_state(fixture.state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/v1/deployments/{}/bundle-signature",
+                    fixture.deployment
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", fixture.site_token),
+                )
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let answer: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let mut fields: Vec<_> = answer.as_object().unwrap().keys().cloned().collect();
+    fields.sort();
+    assert_eq!(fields, ["publicKey", "signature"], "{answer}");
+    assert_eq!(answer["publicKey"], pin);
+    alien_core::bundle_signature::verify(
+        &pin,
+        sent.as_bytes(),
+        answer["signature"].as_str().unwrap(),
+    )
+    .unwrap();
 }

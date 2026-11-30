@@ -6,6 +6,13 @@
 //! none of them keeps a software key: a P-256 key in a file only its owner
 //! can read, which anyone who can read it can sign with.
 //!
+//! A key may also be `ecdsa-p256+mldsa65`, the composite of ML-DSA-65 and
+//! P-256 where both signatures must verify. The software backend keeps both
+//! halves in its file. The TPM keeps the P-256 half as above and derives the
+//! ML-DSA-65 seed with an HMAC key that never leaves the TPM and needs the
+//! same PIN, so the seed is in memory only while the CLI signs. The Secure
+//! Enclave and YubiKey backends make only P-256 keys for now.
+//!
 //! The hardware backends drive the platform's own tools (`swift` with
 //! CryptoKit, `tpm2-tools`, `yubico-piv-tool`), so the CLI links no hardware
 //! libraries and builds the same everywhere.
@@ -15,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use alien_error::{AlienError, Context, IntoAlienError};
-use alien_signing::PublicKey;
+use alien_signing::{Algorithm, PublicKey};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -119,6 +126,14 @@ impl Backend {
         }
     }
 
+    /// Whether the backend can make `algorithm` keys.
+    pub fn supports(self, algorithm: Algorithm) -> bool {
+        match algorithm {
+            Algorithm::EcdsaP256 => true,
+            Algorithm::EcdsaP256MlDsa65 => matches!(self, Backend::Tpm | Backend::Software),
+        }
+    }
+
     /// Whether this machine has what the backend needs.
     pub fn available(self) -> bool {
         match self {
@@ -153,18 +168,40 @@ pub struct DeviceKey {
 }
 
 impl DeviceKey {
-    /// Create a key on `backend`, keeping its handle in `dir`.
-    pub fn create(backend: Backend, dir: &Path) -> Result<Self> {
+    /// Create an `algorithm` key on `backend`, keeping its handle in `dir`.
+    /// A backend that can't hold that algorithm is refused before anything
+    /// is created; it never falls back to another algorithm.
+    pub fn create(backend: Backend, algorithm: Algorithm, dir: &Path) -> Result<Self> {
+        if !backend.supports(algorithm) {
+            return Err(AlienError::new(ErrorData::ConfigurationError {
+                message: format!(
+                    "{} keys are not supported on this device yet ({}); use --algorithm {}",
+                    algorithm.display_name(),
+                    backend.hardware(),
+                    Algorithm::EcdsaP256.as_str()
+                ),
+            }));
+        }
         std::fs::create_dir_all(dir)
             .into_alien_error()
             .context(file_failed(dir, "create the device key directory"))?;
         restrict_dir(dir)?;
         let public_key = match backend {
-            Backend::Tpm => tpm::create(dir)?,
+            Backend::Tpm => tpm::create(dir, algorithm)?,
             Backend::Yubikey => yubikey::create(dir)?,
             Backend::SecureEnclave => secure_enclave::create(dir)?,
-            Backend::Software => software::create(dir)?,
+            Backend::Software => software::create(dir, algorithm)?,
         };
+        if public_key.algorithm() != algorithm {
+            return Err(AlienError::new(ErrorData::SigningFailed {
+                message: format!(
+                    "The {} backend made a {} key, not {}",
+                    backend.as_str(),
+                    public_key.algorithm(),
+                    algorithm
+                ),
+            }));
+        }
         std::fs::write(dir.join("public.txt"), public_key.as_str())
             .into_alien_error()
             .context(file_failed(dir, "write the public key"))?;
@@ -206,7 +243,7 @@ impl DeviceKey {
     /// enforcers will refuse.
     pub fn sign_all(&self, messages: &[Vec<u8>]) -> Result<Vec<String>> {
         let signatures = match self.backend {
-            Backend::Tpm => tpm::sign_all(&self.dir, messages)?,
+            Backend::Tpm => tpm::sign_all(&self.dir, self.public_key.algorithm(), messages)?,
             Backend::Yubikey => messages
                 .iter()
                 .map(|message| yubikey::sign(&self.dir, message))
@@ -237,7 +274,8 @@ impl DeviceKey {
 }
 
 pub(crate) mod software {
-    //! A P-256 key in `software.pem`, readable by its owner only.
+    //! A key in `software.pem`, readable by its owner only: one PKCS#8 block
+    //! for P-256, two for the composite.
 
     use super::*;
     use alien_signing::SecretKey;
@@ -245,20 +283,24 @@ pub(crate) mod software {
     /// The key file inside the device directory.
     pub const KEY_FILE: &str = "software.pem";
 
-    pub(super) fn create(dir: &Path) -> Result<PublicKey> {
-        let key = SecretKey::generate().context(signing_failed("create the software key"))?;
-        let pem = key
-            .to_pkcs8_pem()
-            .context(signing_failed("encode the software key"))?;
+    pub(super) fn create(dir: &Path, algorithm: Algorithm) -> Result<PublicKey> {
+        let key = SecretKey::generate_with(algorithm)
+            .context(signing_failed("create the software key"))?;
+        let pem = zeroize::Zeroizing::new(
+            key.to_pkcs8_pem()
+                .context(signing_failed("encode the software key"))?,
+        );
         write_private(&dir.join(KEY_FILE), &pem)?;
         Ok(key.public_key())
     }
 
     pub(super) fn sign_all(dir: &Path, messages: &[Vec<u8>]) -> Result<Vec<String>> {
         let path = dir.join(KEY_FILE);
-        let pem = std::fs::read_to_string(&path)
-            .into_alien_error()
-            .context(file_failed(&path, "read the software key"))?;
+        let pem = zeroize::Zeroizing::new(
+            std::fs::read_to_string(&path)
+                .into_alien_error()
+                .context(file_failed(&path, "read the software key"))?,
+        );
         let key =
             SecretKey::from_pkcs8_pem(&pem).context(signing_failed("read the software key"))?;
         Ok(messages.iter().map(|message| key.sign(message)).collect())
@@ -270,25 +312,157 @@ mod tpm {
     //! The primary is re-derived from the same template each time, so only
     //! the wrapped key blobs are kept on disk; they are useless without this
     //! machine's TPM.
+    //!
+    //! A composite key adds an HMAC key under the same primary with the same
+    //! PIN (`seed.pub`, `seed.priv`). Its HMAC of [`SEED_LABEL`] is the
+    //! ML-DSA-65 seed: the TPM makes the HMAC key and never releases it, so
+    //! the seed exists only in this process while it signs, after the PIN.
 
     use super::*;
+    use alien_signing::hybrid::{self, MlDsaKey};
+    use zeroize::Zeroizing;
 
     const ATTRIBUTES: &str = "fixedtpm|fixedparent|sensitivedataorigin|userwithauth|sign";
+    /// What the TPM's HMAC key signs to give the ML-DSA-65 seed.
+    const SEED_LABEL: &[u8] = b"alien device key mldsa65 seed v1";
 
-    pub(super) fn create(dir: &Path) -> Result<PublicKey> {
-        let pin = super::pin("Choose a PIN for the TPM signing key")?;
+    pub(super) fn create(dir: &Path, algorithm: Algorithm) -> Result<PublicKey> {
+        let pin = Zeroizing::new(super::pin("Choose a PIN for the TPM signing key")?);
         primary(dir)?;
+        create_key(
+            dir,
+            "ecc256:ecdsa-sha256",
+            "key",
+            &pin,
+            "create the TPM key",
+        )?;
+        if algorithm == Algorithm::EcdsaP256MlDsa65 {
+            create_key(
+                dir,
+                "hmac",
+                "seed",
+                &pin,
+                "create the TPM key for the ML-DSA-65 seed",
+            )?;
+        }
+        let result = loaded_public(dir, algorithm, &pin);
+        cleanup(dir);
+        result
+    }
+
+    fn loaded_public(dir: &Path, algorithm: Algorithm, pin: &str) -> Result<PublicKey> {
+        load(dir, "key")?;
+        tpm(
+            tpm2("tpm2_readpublic").args(["-Q", "-c", "key.ctx", "-f", "der", "-o", "key.der"]),
+            dir,
+            None,
+            "read the TPM public key",
+        )?;
+        let p256 = public_from_der(&dir.join("key.der"))?;
+        if algorithm == Algorithm::EcdsaP256 {
+            return Ok(p256);
+        }
+        load(dir, "seed")?;
+        let mldsa = mldsa_key(dir, pin)?;
+        PublicKey::hybrid_from_halves(&mldsa.public_key_bytes(), &p256_point(&p256)?)
+            .context(signing_failed("join the TPM key's halves"))
+    }
+
+    pub(super) fn sign_all(
+        dir: &Path,
+        algorithm: Algorithm,
+        messages: &[Vec<u8>],
+    ) -> Result<Vec<String>> {
+        let pin = Zeroizing::new(super::pin("TPM signing key PIN")?);
+        let result = (|| {
+            primary(dir)?;
+            load(dir, "key")?;
+            match algorithm {
+                Algorithm::EcdsaP256 => messages
+                    .iter()
+                    .map(|message| sign_loaded(dir, message, &pin).map(|der| STANDARD.encode(der)))
+                    .collect(),
+                Algorithm::EcdsaP256MlDsa65 => {
+                    load(dir, "seed")?;
+                    let mldsa = mldsa_key(dir, &pin)?;
+                    messages
+                        .iter()
+                        .map(|message| {
+                            let representative = hybrid::message_representative(message);
+                            let ecdsa = sign_loaded(dir, &representative, &pin)?;
+                            let mldsa = mldsa
+                                .sign_representative(&representative)
+                                .map_err(signing_error)?;
+                            let joined =
+                                hybrid::join_signature(&mldsa, &ecdsa).map_err(signing_error)?;
+                            Ok(alien_signing::key::hybrid_signature_text(&joined))
+                        })
+                        .collect()
+                }
+            }
+        })();
+        cleanup(dir);
+        result
+    }
+
+    /// The ML-DSA-65 key from the loaded seed key's HMAC of [`SEED_LABEL`].
+    fn mldsa_key(dir: &Path, pin: &str) -> Result<MlDsaKey> {
+        std::fs::write(dir.join("label.bin"), SEED_LABEL)
+            .into_alien_error()
+            .context(file_failed(dir, "write the seed label"))?;
+        let result = tpm_output(
+            tpm2("tpm2_hmac").args([
+                "-c",
+                "seed.ctx",
+                "-p",
+                "file:-",
+                "-g",
+                "sha256",
+                "--hex",
+                "label.bin",
+            ]),
+            dir,
+            Some(pin.as_bytes()),
+            "derive the ML-DSA-65 seed with the TPM",
+        );
+        let _ = std::fs::remove_file(dir.join("label.bin"));
+        let hex = Zeroizing::new(result?);
+        let mut seed = Zeroizing::new([0u8; 32]);
+        hex::decode_to_slice(hex.trim(), seed.as_mut_slice())
+            .map_err(|_| signing_error("the TPM's HMAC is not 32 bytes of hex"))?;
+        Ok(MlDsaKey::from_seed(&seed))
+    }
+
+    /// The uncompressed P-256 point of a P-256 key: the last 65 bytes of its
+    /// DER SubjectPublicKeyInfo.
+    fn p256_point(key: &PublicKey) -> Result<Vec<u8>> {
+        let der = key
+            .as_str()
+            .strip_prefix(alien_signing::PUBLIC_KEY_PREFIX)
+            .and_then(|text| STANDARD.decode(text).ok())
+            .filter(|der| der.len() == 91 && der[26] == 0x04)
+            .ok_or_else(|| {
+                AlienError::new(ErrorData::SigningFailed {
+                    message: "The TPM key is not an uncompressed P-256 key".to_string(),
+                })
+            })?;
+        Ok(der[26..].to_vec())
+    }
+
+    fn create_key(dir: &Path, algorithm: &str, name: &str, pin: &str, action: &str) -> Result<()> {
+        let public = format!("{name}.pub");
+        let private = format!("{name}.priv");
         tpm(
             tpm2("tpm2_create").args([
                 "-Q",
                 "-C",
                 "primary.ctx",
                 "-G",
-                "ecc256:ecdsa-sha256",
+                algorithm,
                 "-u",
-                "key.pub",
+                &public,
                 "-r",
-                "key.priv",
+                &private,
                 "-a",
                 ATTRIBUTES,
                 "-p",
@@ -296,32 +470,12 @@ mod tpm {
             ]),
             dir,
             Some(pin.as_bytes()),
-            "create the TPM key",
-        )?;
-        load(dir)?;
-        tpm(
-            tpm2("tpm2_readpublic").args(["-Q", "-c", "key.ctx", "-f", "der", "-o", "key.der"]),
-            dir,
-            None,
-            "read the TPM public key",
-        )?;
-        cleanup(dir);
-        public_from_der(&dir.join("key.der"))
+            action,
+        )
     }
 
-    pub(super) fn sign_all(dir: &Path, messages: &[Vec<u8>]) -> Result<Vec<String>> {
-        let pin = super::pin("TPM signing key PIN")?;
-        primary(dir)?;
-        load(dir)?;
-        let signatures = messages
-            .iter()
-            .map(|message| sign_loaded(dir, message, &pin))
-            .collect();
-        cleanup(dir);
-        signatures
-    }
-
-    fn sign_loaded(dir: &Path, message: &[u8], pin: &str) -> Result<String> {
+    /// The DER ECDSA signature of the loaded P-256 key over `message`.
+    fn sign_loaded(dir: &Path, message: &[u8], pin: &str) -> Result<Vec<u8>> {
         std::fs::write(dir.join("message.bin"), message)
             .into_alien_error()
             .context(file_failed(dir, "write the message to sign"))?;
@@ -351,7 +505,7 @@ mod tpm {
         });
         let _ = std::fs::remove_file(dir.join("message.bin"));
         let _ = std::fs::remove_file(dir.join("signature.der"));
-        Ok(STANDARD.encode(signature?))
+        signature
     }
 
     fn primary(dir: &Path) -> Result<()> {
@@ -373,18 +527,24 @@ mod tpm {
         )
     }
 
-    fn load(dir: &Path) -> Result<()> {
+    /// Load `<name>.pub`/`<name>.priv` as `<name>.ctx`.
+    fn load(dir: &Path, name: &str) -> Result<()> {
+        let (public, private, context) = (
+            format!("{name}.pub"),
+            format!("{name}.priv"),
+            format!("{name}.ctx"),
+        );
         tpm(
             tpm2("tpm2_load").args([
                 "-Q",
                 "-C",
                 "primary.ctx",
                 "-u",
-                "key.pub",
+                &public,
                 "-r",
-                "key.priv",
+                &private,
                 "-c",
-                "key.ctx",
+                &context,
             ]),
             dir,
             None,
@@ -393,9 +553,16 @@ mod tpm {
     }
 
     fn cleanup(dir: &Path) {
-        // Transient contexts only; the wrapped key stays.
-        let _ = std::fs::remove_file(dir.join("primary.ctx"));
-        let _ = std::fs::remove_file(dir.join("key.ctx"));
+        // Transient contexts only; the wrapped keys stay.
+        for file in ["primary.ctx", "key.ctx", "seed.ctx", "label.bin"] {
+            let _ = std::fs::remove_file(dir.join(file));
+        }
+    }
+
+    fn signing_error(reason: &str) -> AlienError<ErrorData> {
+        AlienError::new(ErrorData::SigningFailed {
+            message: format!("Could not sign with the TPM key: {reason}"),
+        })
     }
 
     /// Runs one tpm2-tools command, then flushes the transient objects it
@@ -403,14 +570,25 @@ mod tpm {
     /// they stay loaded, and a TPM has only a few slots for them. The
     /// context files stay usable: later commands load them again.
     fn tpm(command: &mut Command, dir: &Path, input: Option<&[u8]>, action: &str) -> Result<()> {
-        let result = run(command, dir, input, action);
+        tpm_output(command, dir, input, action).map(|_| ())
+    }
+
+    /// [`tpm`], returning the command's output.
+    fn tpm_output(
+        command: &mut Command,
+        dir: &Path,
+        input: Option<&[u8]>,
+        action: &str,
+    ) -> Result<String> {
+        let result = output(command, dir, input, action);
         let flushed = run(
             tpm2("tpm2_flushcontext").arg("-t"),
             dir,
             None,
             "flush the TPM's transient objects",
         );
-        result.and(flushed)
+        // The command's own error first: it says what went wrong.
+        result.and_then(|output| flushed.map(|()| output))
     }
 }
 
@@ -679,23 +857,112 @@ mod tests {
     use super::*;
 
     /// Runs against a real TPM: the machine's, or a simulator named by
-    /// `TPM2TOOLS_TCTI` (for example `swtpm:port=2321`).
+    /// `TPM2TOOLS_TCTI` (for example `swtpm:port=2321`). Both key types: the
+    /// 'TPM device key' CI job runs this test by its exact name.
     #[test]
     #[ignore = "needs a TPM or a TPM simulator and tpm2-tools"]
     fn a_tpm_key_signs_with_its_pin_and_refuses_a_wrong_one() {
-        std::env::set_var(DEVICE_PIN_ENV, "4321");
-        let dir = tempfile::tempdir().unwrap();
-        let key = DeviceKey::create(Backend::Tpm, dir.path()).unwrap();
-        let signature = DeviceKey::open(Backend::Tpm, dir.path())
-            .unwrap()
-            .sign(b"statement")
-            .unwrap();
-        key.public_key.verify(b"statement", &signature).unwrap();
-        std::env::set_var(DEVICE_PIN_ENV, "0000");
-        key.sign(b"statement").expect_err("a wrong PIN is refused");
-        assert!(
-            !dir.path().join("key.pem").exists(),
-            "nothing exportable is written"
-        );
+        for algorithm in Algorithm::ALL {
+            std::env::set_var(DEVICE_PIN_ENV, "4321");
+            let dir = tempfile::tempdir().unwrap();
+            let key = DeviceKey::create(Backend::Tpm, algorithm, dir.path()).unwrap();
+            assert_eq!(key.public_key.algorithm(), algorithm);
+            let opened = DeviceKey::open(Backend::Tpm, dir.path()).unwrap();
+            assert_eq!(opened.public_key, key.public_key);
+            let signatures = opened
+                .sign_all(&[b"statement".to_vec(), b"another".to_vec()])
+                .unwrap();
+            key.public_key.verify(b"statement", &signatures[0]).unwrap();
+            key.public_key.verify(b"another", &signatures[1]).unwrap();
+            // P-256 signatures carry no type, as before; composite ones do.
+            assert_eq!(
+                signatures[0].starts_with("ecdsa-p256+mldsa65:"),
+                algorithm == Algorithm::EcdsaP256MlDsa65
+            );
+            std::env::set_var(DEVICE_PIN_ENV, "0000");
+            let error = key.sign(b"statement").expect_err("a wrong PIN is refused");
+            assert!(
+                error.message.contains("authorization"),
+                "{algorithm}: {}",
+                error.message
+            );
+            let mut files: Vec<String> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+            files.sort();
+            // Only TPM-wrapped blobs and the public key: nothing that signs
+            // without this TPM and the PIN.
+            let expected: &[&str] = match algorithm {
+                Algorithm::EcdsaP256 => &["key.der", "key.priv", "key.pub", "public.txt"],
+                Algorithm::EcdsaP256MlDsa65 => &[
+                    "key.der",
+                    "key.priv",
+                    "key.pub",
+                    "public.txt",
+                    "seed.priv",
+                    "seed.pub",
+                ],
+            };
+            assert_eq!(files, expected, "{algorithm}");
+        }
+    }
+
+    #[test]
+    fn a_software_key_of_each_type_signs_and_reopens() {
+        for algorithm in Algorithm::ALL {
+            let dir = tempfile::tempdir().unwrap();
+            let key = DeviceKey::create(Backend::Software, algorithm, dir.path()).unwrap();
+            assert_eq!(key.public_key.algorithm(), algorithm);
+            let opened = DeviceKey::open(Backend::Software, dir.path()).unwrap();
+            assert_eq!(opened.public_key, key.public_key);
+            let signatures = opened
+                .sign_all(&[b"statement".to_vec(), b"another".to_vec()])
+                .unwrap();
+            key.public_key.verify(b"statement", &signatures[0]).unwrap();
+            key.public_key.verify(b"another", &signatures[1]).unwrap();
+            let pem = std::fs::read_to_string(dir.path().join(software::KEY_FILE)).unwrap();
+            let begin = format!("-----BEGIN {} KEY-----", "PRIVATE");
+            let blocks = pem.matches(&begin).count();
+            assert_eq!(
+                blocks,
+                if algorithm == Algorithm::EcdsaP256 {
+                    1
+                } else {
+                    2
+                }
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = std::fs::metadata(dir.path().join(software::KEY_FILE))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+        }
+    }
+
+    /// The Secure Enclave and YubiKey backends make P-256 keys only for now.
+    /// Asking them for the composite is refused before any hardware or file
+    /// is touched, and never falls back to a P-256 key.
+    #[test]
+    fn hardware_without_the_composite_refuses_it_and_makes_nothing() {
+        for backend in [Backend::SecureEnclave, Backend::Yubikey] {
+            assert!(!backend.supports(Algorithm::EcdsaP256MlDsa65));
+            let parent = tempfile::tempdir().unwrap();
+            let dir = parent.path().join("device");
+            let error = DeviceKey::create(backend, Algorithm::EcdsaP256MlDsa65, &dir)
+                .expect_err("the composite is not supported there yet");
+            let expected = format!(
+                "P-256 + ML-DSA-65 keys are not supported on this device yet ({}); use --algorithm ecdsa-p256",
+                backend.hardware()
+            );
+            assert!(error.message.ends_with(&expected), "{}", error.message);
+            assert!(!dir.exists(), "{}: nothing is created", backend.as_str());
+        }
+        assert!(Backend::Tpm.supports(Algorithm::EcdsaP256MlDsa65));
+        assert!(Backend::Software.supports(Algorithm::EcdsaP256MlDsa65));
     }
 }

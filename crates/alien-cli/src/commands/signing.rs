@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use alien_error::{AlienError, Context, IntoAlienError};
 use alien_signing::signer_list::KeyBackend;
 use alien_signing::{
-    display_fingerprint, Keep, KeptKind, Kind, PublicKey, RecoveryCode, Role, SecretKey,
+    display_fingerprint, Algorithm, Keep, KeptKind, Kind, PublicKey, RecoveryCode, Role, SecretKey,
     SignedStatement, Signer, SignerChain, SignerKind, SignerListBody,
 };
 use clap::{Args, Subcommand};
@@ -87,6 +87,10 @@ pub enum DevicesCommand {
         /// The project, when the directory isn't linked to one.
         #[arg(long)]
         project: Option<String>,
+        /// Key type for this device and the recovery key: `ecdsa-p256` (default) or
+        /// `ecdsa-p256+mldsa65`.
+        #[arg(long, value_parser = crate::signing::parse_algorithm)]
+        algorithm: Option<Algorithm>,
     },
     /// Show the trusted devices, the recovery key and the fingerprint
     List,
@@ -107,6 +111,9 @@ pub enum DevicesCommand {
     AddCi {
         /// The repository, as OWNER/REPO.
         repository: String,
+        /// Key type: `ecdsa-p256` (default) or `ecdsa-p256+mldsa65`.
+        #[arg(long, value_parser = crate::signing::parse_algorithm)]
+        algorithm: Option<Algorithm>,
     },
     /// Trust a new key for any CI system or remote box to sign releases, and print it once
     AddKey {
@@ -115,6 +122,9 @@ pub enum DevicesCommand {
         /// Write the key to this file (mode 0600) instead of printing it.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Key type: `ecdsa-p256` (default) or `ecdsa-p256+mldsa65`.
+        #[arg(long, value_parser = crate::signing::parse_algorithm)]
+        algorithm: Option<Algorithm>,
     },
     /// Replace a CI key, for example after it leaked
     Rotate {
@@ -131,9 +141,17 @@ pub enum DevicesCommand {
         /// For a key made by `add-key`: write the new key to this file (mode 0600) instead of printing it.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Key type of the new key (default: the old key's).
+        #[arg(long, value_parser = crate::signing::parse_algorithm)]
+        algorithm: Option<Algorithm>,
     },
     /// Restore signing with the recovery code when every admin device is lost
-    Recover,
+    Recover {
+        /// Key type for this device when it has no key yet: `ecdsa-p256` (default) or
+        /// `ecdsa-p256+mldsa65`.
+        #[arg(long, value_parser = crate::signing::parse_algorithm)]
+        algorithm: Option<Algorithm>,
+    },
 }
 
 /// An admin's session: the verified list and the key that signs the next one.
@@ -469,12 +487,43 @@ fn deny_text(entry: &str) -> String {
     }
 }
 
-/// The first characters of a public key, enough to tell keys apart.
+/// The key's type and the start of its fingerprint, enough to tell keys
+/// apart. The start of the key text is not: composite keys of one type share
+/// their first characters far less often than P-256 keys share their DER
+/// header, but neither says which key it is.
 fn short_key(key: &str) -> String {
-    let key = key
-        .strip_prefix(alien_signing::PUBLIC_KEY_PREFIX)
-        .unwrap_or(key);
-    key.chars().take(12).collect()
+    match PublicKey::parse(key) {
+        Ok(key) => {
+            let fingerprint = key.fingerprint();
+            let hex = fingerprint.strip_prefix("SHA256:").unwrap_or(&fingerprint);
+            format!("{} SHA256:{}", key.algorithm().display_name(), &hex[..16])
+        }
+        Err(_) => "not a key".to_string(),
+    }
+}
+
+/// The signer's key type, by name; empty when the key doesn't parse.
+fn algorithm_text(signer: &Signer) -> &'static str {
+    PublicKey::parse(&signer.key)
+        .map(|key| key.algorithm().display_name())
+        .unwrap_or_default()
+}
+
+/// Where the key lives, as the signer who added it said, and for a
+/// composite key where its ML-DSA-65 half is.
+fn key_place(backend: Option<KeyBackend>, algorithm: Option<Algorithm>) -> String {
+    let Some(backend) = backend else {
+        return String::new();
+    };
+    match (backend, algorithm) {
+        (KeyBackend::Tpm, Some(Algorithm::EcdsaP256MlDsa65)) => {
+            "tpm · ML-DSA-65 seed from a TPM key".to_string()
+        }
+        (KeyBackend::Software, Some(Algorithm::EcdsaP256MlDsa65)) => {
+            "software · both halves in the file".to_string()
+        }
+        (backend, _) => backend.as_str().to_string(),
+    }
 }
 
 /// `who`, and where the key lives when the signer who added it said.
@@ -543,7 +592,11 @@ fn prompt(text: &str) -> Result<String> {
 /// `alien devices init`: the only way signing starts for a project. Releases
 /// without `.alien/signing.json` stay unsigned and never reach the signing
 /// routes.
-async fn init(ctx: &ExecutionMode, project: Option<&str>) -> Result<()> {
+async fn init(
+    ctx: &ExecutionMode,
+    project: Option<&str>,
+    algorithm: Option<Algorithm>,
+) -> Result<()> {
     if !can_prompt() {
         return Err(AlienError::new(ErrorData::ConfigurationError {
             message: "`alien devices init` shows a recovery code and asks for part of it back; run it in a terminal".to_string(),
@@ -560,7 +613,7 @@ async fn init(ctx: &ExecutionMode, project: Option<&str>) -> Result<()> {
     }
     let (project_id, _link) = ctx.resolve_project(project, false).await?;
     let api = SigningApi::from_context(ctx).await?;
-    match release::enable(&api, &dir, &project_id).await? {
+    match release::enable(&api, &dir, &project_id, algorithm).await? {
         None => Err(AlienError::new(ErrorData::ConfigurationError {
             message: "This control plane doesn't support signed releases yet, so signing was not turned on".to_string(),
         })),
@@ -637,30 +690,41 @@ async fn protecting_groups(ctx: &ExecutionMode, project_id: &str) -> Result<Vec<
 
 pub async fn devices_task(args: DevicesArgs, ctx: ExecutionMode) -> Result<()> {
     match args.command.unwrap_or(DevicesCommand::List) {
-        DevicesCommand::Init { project } => init(&ctx, project.as_deref()).await,
+        DevicesCommand::Init { project, algorithm } => {
+            init(&ctx, project.as_deref(), algorithm).await
+        }
         DevicesCommand::List => list(&ctx, args.json).await,
         DevicesCommand::Remove {
             name,
             revoke,
             keep_running,
         } => remove(&ctx, &name, intent(revoke, keep_running, "device")?).await,
-        DevicesCommand::AddCi { repository } => add_ci(&ctx, &repository).await,
-        DevicesCommand::AddKey { name, out } => add_key(&ctx, &name, out.as_deref()).await,
+        DevicesCommand::AddCi {
+            repository,
+            algorithm,
+        } => add_ci(&ctx, &repository, algorithm).await,
+        DevicesCommand::AddKey {
+            name,
+            out,
+            algorithm,
+        } => add_key(&ctx, &name, out.as_deref(), algorithm).await,
         DevicesCommand::Rotate {
             name,
             revoke,
             keep_running,
             out,
+            algorithm,
         } => {
             rotate(
                 &ctx,
                 &name,
                 intent(revoke, keep_running, "key")?,
                 out.as_deref(),
+                algorithm,
             )
             .await
         }
-        DevicesCommand::Recover => recover(&ctx).await,
+        DevicesCommand::Recover { algorithm } => recover(&ctx, algorithm).await,
     }
 }
 
@@ -681,6 +745,8 @@ struct DeviceJson<'a> {
     id: &'a str,
     label: Option<&'a str>,
     kind: &'static str,
+    /// The key type, as keys name it; absent when the key doesn't parse.
+    algorithm: Option<&'static str>,
     backend: Option<&'static str>,
     roles: &'a [Role],
 }
@@ -713,6 +779,9 @@ async fn list(ctx: &ExecutionMode, json: bool) -> Result<()> {
                     id: &signer.id,
                     label: signer.label.as_deref(),
                     kind: kind_name(signer.kind),
+                    algorithm: PublicKey::parse(&signer.key)
+                        .ok()
+                        .map(|key| key.algorithm().as_str()),
                     backend: signer.backend.map(|backend| backend.as_str()),
                     roles: &signer.roles,
                 })
@@ -728,15 +797,16 @@ async fn list(ctx: &ExecutionMode, json: bool) -> Result<()> {
         });
     }
     println!("Trusted devices for {}", chain.project());
-    let mut table = crate::ui::make_table(&["Device", "Kind", "Key", "Can", "Label"]);
+    let mut table = crate::ui::make_table(&["Device", "Kind", "Type", "Key", "Can", "Label"]);
     for signer in &list.body.signers {
+        let algorithm = PublicKey::parse(&signer.key)
+            .ok()
+            .map(|key| key.algorithm());
         table.add_row(vec![
             signer.id.clone(),
             kind_name(signer.kind).to_string(),
-            signer
-                .backend
-                .map(|backend| backend.as_str().to_string())
-                .unwrap_or_default(),
+            algorithm_text(signer).to_string(),
+            key_place(signer.backend, algorithm),
             roles_text(&signer.roles),
             signer.label.clone().unwrap_or_default(),
         ]);
@@ -749,9 +819,10 @@ async fn list(ctx: &ExecutionMode, json: bool) -> Result<()> {
             .iter()
             .any(|signer| signer.key == key.public_key.as_str());
         println!(
-            "This device  {} · {}{}",
+            "This device  {} · {} · {}{}",
             record.signer_id,
             record.backend.hardware(),
+            key.public_key.algorithm().display_name(),
             if on_list { "" } else { " · not trusted yet" }
         );
     }
@@ -1202,7 +1273,7 @@ fn check_repository(repository: &str) -> Result<()> {
     }
 }
 
-async fn add_ci(ctx: &ExecutionMode, repository: &str) -> Result<()> {
+async fn add_ci(ctx: &ExecutionMode, repository: &str, algorithm: Option<Algorithm>) -> Result<()> {
     check_repository(repository)?;
     let admin = admin(ctx).await?;
     let id = ci_id(repository);
@@ -1217,7 +1288,7 @@ async fn add_ci(ctx: &ExecutionMode, repository: &str) -> Result<()> {
     // The CLI pin is checked before anything changes, so a release that
     // doesn't verify leaves no key stored and no list published.
     pin_cli(&current_dir()?)?;
-    let key = new_ci_key()?;
+    let key = new_ci_key(algorithm.unwrap_or(Algorithm::EcdsaP256))?;
     let who_can = store_ci_key(repository, &key)?;
     println!(
         "Trusting GitHub Actions in {repository} to sign releases of {}.",
@@ -1247,8 +1318,8 @@ fn check_key_name(name: &str) -> Result<()> {
     }
 }
 
-fn new_ci_key() -> Result<SecretKey> {
-    SecretKey::generate().context(ErrorData::SigningFailed {
+fn new_ci_key(algorithm: Algorithm) -> Result<SecretKey> {
+    SecretKey::generate_with(algorithm).context(ErrorData::SigningFailed {
         message: "Could not create the CI key".to_string(),
     })
 }
@@ -1279,7 +1350,12 @@ async fn publish_ci_signer(
 /// `alien devices add-key`: a software key with the release role for any CI
 /// system or remote box. The key is written (to `--out` or stdout) before the
 /// list that trusts it is published, so a failed write leaves the list unchanged.
-async fn add_key(ctx: &ExecutionMode, name: &str, out: Option<&Path>) -> Result<()> {
+async fn add_key(
+    ctx: &ExecutionMode,
+    name: &str,
+    out: Option<&Path>,
+    algorithm: Option<Algorithm>,
+) -> Result<()> {
     check_key_name(name)?;
     check_out_free(out)?;
     let admin = admin(ctx).await?;
@@ -1291,7 +1367,7 @@ async fn add_key(ctx: &ExecutionMode, name: &str, out: Option<&Path>) -> Result<
             ),
         }));
     }
-    let key = new_ci_key()?;
+    let key = new_ci_key(algorithm.unwrap_or(Algorithm::EcdsaP256))?;
     eprintln!(
         "Trusting a new key, {name}, to sign releases of {}.",
         admin.chain.project()
@@ -1335,7 +1411,13 @@ fn show_ci_key(key: &SecretKey, out: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-async fn rotate(ctx: &ExecutionMode, name: &str, revoke: bool, out: Option<&Path>) -> Result<()> {
+async fn rotate(
+    ctx: &ExecutionMode,
+    name: &str,
+    revoke: bool,
+    out: Option<&Path>,
+    algorithm: Option<Algorithm>,
+) -> Result<()> {
     check_out_free(out)?;
     let admin = admin(ctx).await?;
     let list = admin.chain.current();
@@ -1362,7 +1444,15 @@ async fn rotate(ctx: &ExecutionMode, name: &str, revoke: bool, out: Option<&Path
         .map(str::to_string);
     println!("Replacing the key {name}.");
     let keeps = keep_current(ctx, &admin, &old, revoke).await?;
-    let key = new_ci_key()?;
+    let algorithm = match algorithm {
+        Some(algorithm) => algorithm,
+        None => PublicKey::parse(&old.key)
+            .context(ErrorData::SigningFailed {
+                message: format!("Could not read the key of '{name}'"),
+            })?
+            .algorithm(),
+    };
+    let key = new_ci_key(algorithm)?;
     let who_can = match &github {
         Some(repository) => {
             pin_cli(&current_dir()?)?;
@@ -1701,7 +1791,7 @@ async fn all_items(
     }
 }
 
-async fn recover(ctx: &ExecutionMode) -> Result<()> {
+async fn recover(ctx: &ExecutionMode, algorithm: Option<Algorithm>) -> Result<()> {
     if !can_prompt() {
         return Err(AlienError::new(ErrorData::ConfigurationError {
             message: "`alien devices recover` reads the recovery code from a hidden prompt; run it in a terminal".to_string(),
@@ -1727,20 +1817,16 @@ async fn recover(ctx: &ExecutionMode) -> Result<()> {
     let code = RecoveryCode::parse(&typed).context(ErrorData::SigningFailed {
         message: "That isn't a recovery code".to_string(),
     })?;
-    let recovery = code.key(&project).context(ErrorData::SigningFailed {
-        message: "Could not derive the recovery key".to_string(),
-    })?;
     let list = chain.current();
-    let recovery_signer = signer_with_key(list, &recovery.public_key())
-        .filter(|signer| signer.kind == SignerKind::Recovery)
+    let (recovery_signer, recovery) = crate::signing::recovery_signer(list, &code, &project)?
         .ok_or_else(|| {
             AlienError::new(ErrorData::SigningFailed {
                 message: format!("That code isn't the recovery code of {project}"),
             })
-        })?
-        .clone();
+        })?;
+    let recovery_signer = recovery_signer.clone();
     let home = SigningHome::current()?;
-    let (record, device) = home.device_or_create()?;
+    let (record, device) = home.device_or_create(algorithm)?;
     let mut body = list.body.clone();
     let lost: Vec<String> = body
         .signers
@@ -2205,6 +2291,40 @@ fn gh(args: &[&str], input: Option<&[u8]>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_show_their_type_fingerprint_and_where_their_halves_are() {
+        let p256 = SecretKey::from_secret_bytes(&[7; 32]).unwrap().public_key();
+        let composite = SecretKey::hybrid_from_secret_bytes(&[7; 32], &[8; 32])
+            .unwrap()
+            .public_key();
+        for key in [&p256, &composite] {
+            let fingerprint = key.fingerprint();
+            assert_eq!(
+                short_key(key.as_str()),
+                format!(
+                    "{} {}",
+                    key.algorithm().display_name(),
+                    &fingerprint[..fingerprint.len() - 48]
+                )
+            );
+        }
+        assert_eq!(short_key("ecdsa-p256:AAAA"), "not a key");
+        let composite = Some(Algorithm::EcdsaP256MlDsa65);
+        assert_eq!(
+            key_place(Some(KeyBackend::Tpm), composite),
+            "tpm · ML-DSA-65 seed from a TPM key"
+        );
+        assert_eq!(
+            key_place(Some(KeyBackend::Software), composite),
+            "software · both halves in the file"
+        );
+        assert_eq!(
+            key_place(Some(KeyBackend::Tpm), Some(Algorithm::EcdsaP256)),
+            "tpm"
+        );
+        assert_eq!(key_place(None, composite), "");
+    }
 
     const WORKFLOW: &str = "jobs:\n  release:\n    env:\n      ALIEN_CLI_PIN: \"\"\n    steps:\n      - run: alien release\n";
 

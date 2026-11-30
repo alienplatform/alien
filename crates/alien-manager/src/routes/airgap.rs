@@ -268,6 +268,11 @@ async fn bundle_sources(
 pub struct BundleSignatureRequest {
     /// The bundle's `manifest.json`, base64-encoded, exactly as packaged.
     pub manifest: String,
+    /// 2 to have the manager add its bundle key chain and a signature by its
+    /// current key inside the manifest, and return the manifest to package.
+    /// Absent: only the Ed25519 signature over `manifest`.
+    #[serde(default)]
+    pub format: Option<u32>,
 }
 
 /// A signature over a bundle manifest.
@@ -279,6 +284,14 @@ pub struct BundleSignatureResponse {
     pub signature: String,
     /// `ed25519:<base64>` public key that verifies it.
     pub public_key: String,
+    /// With `format` 2: the `manifest.json` to package, base64-encoded. It
+    /// holds the request's manifest and, when the manager has a bundle key
+    /// chain, a `signed` field; `signature` is over these bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<String>,
+    /// With `format` 2, the manager's bundle key chain, version 1 first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_chain: Option<Vec<alien_signing::SignedStatement>>,
 }
 
 #[cfg_attr(feature = "openapi", utoipa::path(
@@ -348,6 +361,7 @@ async fn bundle_signature(
         &deployment.id,
         &key,
         &manifest,
+        body.format,
     )
     .await
 }
@@ -356,9 +370,18 @@ async fn sign_bundle_manifest(
     store: &dyn crate::traits::DeploymentStore,
     subject: &Subject,
     deployment_id: &str,
-    key: &alien_core::bundle_signature::BundleSigningKey,
+    key: &alien_core::bundle_signature::BundleSigner,
     manifest: &[u8],
+    format: Option<u32>,
 ) -> Response {
+    let chain = match format {
+        None | Some(1) => false,
+        Some(2) => true,
+        Some(other) => {
+            return ErrorData::bad_request(format!("bundle signature format {other} is unknown"))
+                .into_response()
+        }
+    };
     // Sign only manifests for this deployment, so a signature can't be
     // reused to install another deployment's bundle.
     let manifest_value = serde_json::from_slice::<serde_json::Value>(manifest).ok();
@@ -369,7 +392,24 @@ async fn sign_bundle_manifest(
         return ErrorData::bad_request("The manifest is not a bundle manifest for this deployment")
             .into_response();
     }
-    let signature = key.sign(manifest);
+    // Only the manager writes the signed field, in either format.
+    if manifest_value.as_ref().is_some_and(|value| {
+        value
+            .get(alien_core::bundle_signature::SIGNED_FIELD)
+            .is_some()
+    }) {
+        return ErrorData::bad_request("The manifest already holds signatures").into_response();
+    }
+    let signed = match key.sign(manifest, chain) {
+        Ok(signed) => signed,
+        Err(error) => {
+            return ErrorData::bad_request(format!(
+                "The manifest can't be signed: {}",
+                error.message
+            ))
+            .into_response()
+        }
+    };
     if let Some(release_id) = manifest_value
         .as_ref()
         .and_then(|value| value.get("releaseId")?.as_str())
@@ -383,8 +423,10 @@ async fn sign_bundle_manifest(
         }
     }
     Json(BundleSignatureResponse {
-        signature,
-        public_key: key.public_key(),
+        manifest: chain.then(|| base64::engine::general_purpose::STANDARD.encode(&signed.manifest)),
+        signature: signed.signature,
+        public_key: signed.public_key,
+        key_chain: signed.key_chain,
     })
     .into_response()
 }
@@ -1567,7 +1609,9 @@ mod tests {
 
     #[tokio::test]
     async fn signed_release_records_the_authenticated_download() {
-        let key = alien_core::bundle_signature::BundleSigningKey::from_seed([7; 32]);
+        let key = alien_core::bundle_signature::BundleSigner::legacy(
+            alien_core::bundle_signature::BundleSigningKey::from_seed([7; 32]),
+        );
         let manifest = br#"{"deploymentId":"dep_1","releaseId":"rel_1","chart":"chart.tgz"}"#;
         let mut subject = Subject::system();
         subject.workspace_id = "download-workspace".into();
@@ -1581,7 +1625,7 @@ mod tests {
                     && release == "rel_1"
             })
             .returning(|_, _, _| Ok(()));
-        let response = sign_bundle_manifest(&store, &subject, "dep_1", &key, manifest).await;
+        let response = sign_bundle_manifest(&store, &subject, "dep_1", &key, manifest, None).await;
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -1596,8 +1640,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn format_2_returns_a_manifest_that_carries_the_key_chain() {
+        let legacy = alien_core::bundle_signature::BundleSigningKey::from_seed([7; 32]);
+        let pin = legacy.public_key();
+        let composite =
+            alien_signing::SecretKey::hybrid_from_secret_bytes(&[8; 32], &[8; 32]).unwrap();
+        let key =
+            alien_core::bundle_signature::BundleSigner::with_composite(legacy, composite).unwrap();
+        let manifest = br#"{"deploymentId":"dep_1","releaseId":"rel_1","chart":"chart.tgz"}"#;
+        let mut store = crate::traits::deployment_store::MockDeploymentStore::new();
+        store
+            .expect_record_airgapped_bundle_signed()
+            .times(2)
+            .returning(|_, _, _| Ok(()));
+
+        let response =
+            sign_bundle_manifest(&store, &Subject::system(), "dep_1", &key, manifest, Some(2))
+                .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let signed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let outer = base64::engine::general_purpose::STANDARD
+            .decode(signed["manifest"].as_str().unwrap())
+            .unwrap();
+        let signature = signed["signature"].as_str().unwrap();
+        // What a deploy CLI that reads only manifest.sig checks.
+        alien_core::bundle_signature::verify(&pin, &outer, signature).unwrap();
+        let verified = alien_core::bundle_signature::verify_manifest(
+            &alien_core::bundle_signature::BundleTrust::Legacy(pin.clone()),
+            &outer,
+            None,
+        )
+        .unwrap();
+        assert_eq!(verified.manifest, manifest);
+        assert_eq!(
+            signed["keyChain"],
+            serde_json::to_value(key.key_chain().unwrap()).unwrap()
+        );
+
+        // Without a format, the response is what older deploy CLIs read.
+        let response =
+            sign_bundle_manifest(&store, &Subject::system(), "dep_1", &key, manifest, None).await;
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let signed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(signed.get("manifest").is_none() && signed.get("keyChain").is_none());
+        alien_core::bundle_signature::verify(&pin, manifest, signed["signature"].as_str().unwrap())
+            .unwrap();
+
+        let response =
+            sign_bundle_manifest(&store, &Subject::system(), "dep_1", &key, manifest, Some(3))
+                .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // A manifest that already carries a signed field is refused in both
+        // formats.
+        let forged = br#"{"deploymentId":"dep_1","releaseId":"","signed":{}}"#;
+        for format in [None, Some(2)] {
+            let response =
+                sign_bundle_manifest(&store, &Subject::system(), "dep_1", &key, forged, format)
+                    .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
     async fn signing_failure_is_returned_when_download_recording_fails() {
-        let key = alien_core::bundle_signature::BundleSigningKey::from_seed([7; 32]);
+        let key = alien_core::bundle_signature::BundleSigner::legacy(
+            alien_core::bundle_signature::BundleSigningKey::from_seed([7; 32]),
+        );
         let mut store = crate::traits::deployment_store::MockDeploymentStore::new();
         store
             .expect_record_airgapped_bundle_signed()
@@ -1609,6 +1723,7 @@ mod tests {
             "dep_1",
             &key,
             br#"{"deploymentId":"dep_1","releaseId":"rel_1"}"#,
+            None,
         )
         .await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -1616,7 +1731,9 @@ mod tests {
 
     #[tokio::test]
     async fn signing_does_not_record_deletions_or_invalid_manifests() {
-        let key = alien_core::bundle_signature::BundleSigningKey::from_seed([7; 32]);
+        let key = alien_core::bundle_signature::BundleSigner::legacy(
+            alien_core::bundle_signature::BundleSigningKey::from_seed([7; 32]),
+        );
         let mut store = crate::traits::deployment_store::MockDeploymentStore::new();
         store.expect_record_airgapped_bundle_signed().times(0);
         for (manifest, expected) in [
@@ -1635,7 +1752,8 @@ mod tests {
             (b"invalid json".as_slice(), StatusCode::BAD_REQUEST),
         ] {
             let response =
-                sign_bundle_manifest(&store, &Subject::system(), "dep_1", &key, manifest).await;
+                sign_bundle_manifest(&store, &Subject::system(), "dep_1", &key, manifest, None)
+                    .await;
             assert_eq!(response.status(), expected);
         }
     }

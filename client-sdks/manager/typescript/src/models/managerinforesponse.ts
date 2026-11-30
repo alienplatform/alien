@@ -10,8 +10,20 @@ import {
   ManagerCapabilities,
   ManagerCapabilities$inboundSchema,
 } from "./managercapabilities.js";
+import {
+  SignedStatement,
+  SignedStatement$inboundSchema,
+} from "./signedstatement.js";
 
 export type ManagerInfoResponse = {
+  /**
+   * The chain of keys that sign air-gapped bundles beside
+   *
+   * @remarks
+   * `bundleSigningKey`, version 1 first. Absent when the manager signs
+   * with the Ed25519 key alone.
+   */
+  bundleKeyChain?: Array<SignedStatement> | null | undefined;
   /**
    * Public key (`ed25519:<base64>`) that air-gapped environments verify
    *
@@ -43,6 +55,7 @@ export const ManagerInfoResponse$inboundSchema: z.ZodType<
   ManagerInfoResponse,
   unknown
 > = z.object({
+  bundleKeyChain: z.nullable(z.array(SignedStatement$inboundSchema)).optional(),
   bundleSigningKey: z.nullable(z.string()).optional(),
   capabilities: ManagerCapabilities$inboundSchema,
   operatorImage: z.nullable(z.string()).optional(),

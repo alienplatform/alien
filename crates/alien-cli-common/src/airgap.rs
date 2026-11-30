@@ -898,6 +898,43 @@ pub fn chart_images(
     Ok(images)
 }
 
+/// Whether the chart's values schema takes `airgapped.bundleKeys`, the bundle
+/// key chain a site pins. Charts from before the chain refuse it.
+pub fn chart_accepts_bundle_keys(chart: &Path) -> Result<bool> {
+    let file = std::fs::File::open(chart)
+        .into_alien_error()
+        .context(file_failed(format!("opening {}", chart.display())))?;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    for entry in archive
+        .entries()
+        .into_alien_error()
+        .context(invalid("the chart is not a readable archive"))?
+    {
+        let mut entry = entry
+            .into_alien_error()
+            .context(invalid("the chart is not a readable archive"))?;
+        let path = entry
+            .path()
+            .into_alien_error()
+            .context(invalid("the chart has an unreadable path"))?
+            .into_owned();
+        if path.components().count() == 2 && path.ends_with("values.schema.json") {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut entry, &mut text)
+                .into_alien_error()
+                .context(invalid("the chart's values schema is unreadable"))?;
+            let schema: serde_json::Value = serde_json::from_str(&text)
+                .into_alien_error()
+                .context(invalid("the chart's values schema is not JSON"))?;
+            let airgapped = &schema["properties"]["airgapped"];
+            return Ok(!airgapped["properties"]["bundleKeys"].is_null()
+                || airgapped["additionalProperties"] != serde_json::Value::Bool(false));
+        }
+    }
+    // Without a schema Helm checks nothing.
+    Ok(true)
+}
+
 /// Whether the chart's sandbox probe takes its image from `sandbox.cniProbeImage`.
 /// Charts from before that value exist reject it, so install sets it only when true.
 pub fn chart_takes_probe_image(chart: &Path) -> Result<bool> {
@@ -1025,11 +1062,22 @@ pub async fn checksums(dir: &Path) -> Result<BTreeMap<String, String>> {
     Ok(sums)
 }
 
-/// Check a bundle directory: its manifest must be signed by `trusted_key`
-/// (the manager's bundle signing key), and every file must match the
-/// manifest's checksums.
-pub async fn verify(dir: &Path, trusted_key: &str) -> Result<BundleManifest> {
-    let manifest = signed_manifest(dir, trusted_key).await?;
+pub use alien_core::bundle_signature::BundleTrust;
+
+/// A bundle that verified, and what the site trusts after it: a site that
+/// pinned the Ed25519 key learns the manager's bundle key chain from the
+/// first bundle that carries it.
+#[derive(Debug, Clone)]
+pub struct Verified {
+    pub manifest: BundleManifest,
+    pub trust: BundleTrust,
+}
+
+/// Check a bundle directory: its manifest must be signed as `trust`
+/// requires, and every file must match the manifest's checksums.
+pub async fn verify(dir: &Path, trust: &BundleTrust) -> Result<Verified> {
+    let verified = signed_manifest(dir, trust).await?;
+    let manifest = &verified.manifest;
     let actual = checksums(dir).await?;
     if actual != manifest.files {
         let changed: Vec<_> = manifest
@@ -1049,15 +1097,15 @@ pub async fn verify(dir: &Path, trusted_key: &str) -> Result<BundleManifest> {
             message: format!("files changed or missing: {}", changed.join(", ")),
         }));
     }
-    Ok(manifest)
+    Ok(verified)
 }
 
 /// Verify what an installed copy of a bundle keeps: its signed manifest,
 /// target and chart (the images are already in the site's registry). A
 /// rollback reinstalls only what this returns.
-pub async fn verify_installed(dir: &Path, trusted_key: &str) -> Result<BundleManifest> {
-    let manifest = signed_manifest(dir, trusted_key).await?;
-    for path in [TARGET_FILE, manifest.chart.as_str()] {
+pub async fn verify_installed(dir: &Path, trust: &BundleTrust) -> Result<Verified> {
+    let verified = signed_manifest(dir, trust).await?;
+    for path in [TARGET_FILE, verified.manifest.chart.as_str()] {
         let bytes = tokio::fs::read(dir.join(path))
             .await
             .into_alien_error()
@@ -1065,36 +1113,47 @@ pub async fn verify_installed(dir: &Path, trusted_key: &str) -> Result<BundleMan
                 message: format!("{path} is missing"),
             })?;
         let actual = sha256_hex(&bytes);
-        if manifest.files.get(path) != Some(&actual) {
+        if verified.manifest.files.get(path) != Some(&actual) {
             return Err(AlienError::new(ErrorData::BundleInvalid {
                 message: format!("files changed or missing: {path}"),
             }));
         }
     }
-    Ok(manifest)
+    Ok(verified)
 }
 
-/// The manifest in `dir`, if its signature matches `trusted_key` and its
+/// The manifest in `dir`, if it is signed as `trust` requires and its
 /// format is one this tool reads.
-async fn signed_manifest(dir: &Path, trusted_key: &str) -> Result<BundleManifest> {
+async fn signed_manifest(dir: &Path, trust: &BundleTrust) -> Result<Verified> {
     let manifest_bytes = tokio::fs::read(dir.join(MANIFEST_FILE))
         .await
         .into_alien_error()
         .context(ErrorData::BundleInvalid {
             message: "no manifest.json".to_string(),
         })?;
-    let signature = tokio::fs::read_to_string(dir.join(SIGNATURE_FILE))
-        .await
-        .into_alien_error()
-        .context(ErrorData::BundleInvalid {
-            message: format!("the bundle is not signed (no {SIGNATURE_FILE})"),
-        })?;
-    alien_core::bundle_signature::verify(trusted_key, &manifest_bytes, &signature).context(
-        ErrorData::BundleInvalid {
-            message: "the signature does not match the trusted key".to_string(),
-        },
-    )?;
-    let manifest: BundleManifest = serde_json::from_slice(&manifest_bytes)
+    let signature = match tokio::fs::read_to_string(dir.join(SIGNATURE_FILE)).await {
+        Ok(signature) => Some(signature),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(file_error(&dir.join(SIGNATURE_FILE), error)),
+    };
+    let verified =
+        alien_core::bundle_signature::verify_manifest(trust, &manifest_bytes, signature.as_deref())
+            .map_err(|error| {
+                AlienError::new(ErrorData::BundleInvalid {
+                    message: {
+                        let reason = match error.message.split_once(": ") {
+                            Some((_, reason)) => reason.to_string(),
+                            None => error.message.clone(),
+                        };
+                        let reason = match &error.source {
+                            Some(source) => format!("{reason} ({})", source.message),
+                            None => reason,
+                        };
+                        format!("the signature does not match what this site trusts: {reason}")
+                    },
+                })
+            })?;
+    let manifest: BundleManifest = serde_json::from_slice(&verified.manifest)
         .into_alien_error()
         .context(ErrorData::BundleInvalid {
             message: "manifest.json is not valid".to_string(),
@@ -1107,7 +1166,10 @@ async fn signed_manifest(dir: &Path, trusted_key: &str) -> Result<BundleManifest
             ),
         }));
     }
-    Ok(manifest)
+    Ok(Verified {
+        manifest,
+        trust: verified.trust,
+    })
 }
 
 /// Pack `dir` into an uncompressed tar at `file`.
@@ -1812,8 +1874,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("app-1.0.0.tgz");
-        let mut encoder =
-            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         std::io::Write::write_all(&mut encoder, &tar_bytes).unwrap();
         std::fs::write(&path, encoder.finish().unwrap()).unwrap();
 
@@ -1968,7 +2029,7 @@ mod tests {
         let key = BundleSigningKey::from_seed([5; 32]);
         let trusted = key.public_key();
 
-        let error = verify(dir.path(), &trusted)
+        let error = verify(dir.path(), &BundleTrust::Legacy(trusted.clone()))
             .await
             .expect_err("an unsigned bundle fails");
         assert!(error.message.contains("not signed"), "{}", error.message);
@@ -1976,12 +2037,12 @@ mod tests {
         tokio::fs::write(dir.path().join(SIGNATURE_FILE), key.sign(&manifest_bytes))
             .await
             .unwrap();
-        verify(dir.path(), &trusted)
+        verify(dir.path(), &BundleTrust::Legacy(trusted.clone()))
             .await
             .expect("untouched bundle verifies");
 
         let other = BundleSigningKey::from_seed([6; 32]).public_key();
-        let error = verify(dir.path(), &other)
+        let error = verify(dir.path(), &BundleTrust::Legacy(other.clone()))
             .await
             .expect_err("a bundle signed by another key fails");
         assert_eq!(error.code, "AIRGAP_BUNDLE_INVALID");
@@ -1989,11 +2050,61 @@ mod tests {
         tokio::fs::write(dir.path().join(TARGET_FILE), b"{\"tampered\":true}")
             .await
             .unwrap();
-        let error = verify(dir.path(), &trusted)
+        let error = verify(dir.path(), &BundleTrust::Legacy(trusted.clone()))
             .await
             .expect_err("tampered bundle fails");
         assert_eq!(error.code, "AIRGAP_BUNDLE_INVALID");
         assert!(error.message.contains(TARGET_FILE));
+    }
+
+    #[tokio::test]
+    async fn a_bundle_with_the_key_chain_moves_the_site_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join(TARGET_FILE), b"{}")
+            .await
+            .unwrap();
+        let manifest = BundleManifest {
+            format_version: FORMAT_VERSION,
+            deployment_id: "dep_1".to_string(),
+            deployment_name: "customer-1".to_string(),
+            release_id: "rel_1".to_string(),
+            sequence: 1,
+            created_at: "now".to_string(),
+            stack_id: "app".to_string(),
+            images: vec![],
+            chart_images: BTreeMap::new(),
+            chart: "chart/app.tgz".to_string(),
+            files: checksums(dir.path()).await.unwrap(),
+            omitted_blobs: BTreeSet::new(),
+            telemetry_ack: None,
+            deletion_policy: None,
+        };
+        let signer = alien_core::bundle_signature::BundleSigner::with_composite(
+            BundleSigningKey::from_seed([5; 32]),
+            alien_signing::SecretKey::hybrid_from_secret_bytes(&[6; 32], &[6; 32]).unwrap(),
+        )
+        .unwrap();
+        let signed = signer
+            .sign(&serde_json::to_vec(&manifest).unwrap(), true)
+            .unwrap();
+        tokio::fs::write(dir.path().join(MANIFEST_FILE), &signed.manifest)
+            .await
+            .unwrap();
+        let pin = BundleTrust::Legacy(signer.public_key());
+
+        // No manifest.sig: the chain signature is enough.
+        let verified = verify(dir.path(), &pin).await.unwrap();
+        assert_eq!(verified.manifest.release_id, "rel_1");
+        assert!(matches!(verified.trust, BundleTrust::Chain(_)));
+        let chain = verified.trust;
+        verify(dir.path(), &chain).await.unwrap();
+
+        // The signed file list still decides: a file it doesn't name fails.
+        tokio::fs::write(dir.path().join("extra"), b"x")
+            .await
+            .unwrap();
+        let error = verify(dir.path(), &chain).await.unwrap_err();
+        assert!(error.message.contains("extra"), "{}", error.message);
     }
 
     #[tokio::test]
@@ -2044,12 +2155,12 @@ mod tests {
             .await
             .unwrap();
 
-        verify_installed(dir.path(), &key.public_key())
+        verify_installed(dir.path(), &BundleTrust::Legacy(key.public_key()))
             .await
             .expect("the kept files verify without the image layers");
 
         let other = BundleSigningKey::from_seed([6; 32]).public_key();
-        verify_installed(dir.path(), &other)
+        verify_installed(dir.path(), &BundleTrust::Legacy(other.clone()))
             .await
             .expect_err("another key is refused");
 
@@ -2061,7 +2172,7 @@ mod tests {
             tokio::fs::write(dir.path().join(path), tampered)
                 .await
                 .unwrap();
-            let error = verify_installed(dir.path(), &key.public_key())
+            let error = verify_installed(dir.path(), &BundleTrust::Legacy(key.public_key()))
                 .await
                 .expect_err("a changed file is refused");
             assert!(error.message.contains(path), "{}", error.message);
@@ -2112,7 +2223,7 @@ mod tests {
             .await
             .unwrap();
 
-        let error = verify(dir.path(), &key.public_key())
+        let error = verify(dir.path(), &BundleTrust::Legacy(key.public_key()))
             .await
             .expect_err("a rewritten manifest fails");
         assert!(error.message.contains("signature"), "{}", error.message);

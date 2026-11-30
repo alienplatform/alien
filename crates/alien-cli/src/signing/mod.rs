@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 
 use alien_error::{AlienError, Context, IntoAlienError};
 use alien_signing::{
-    Envelope, Kind, PublicKey, Role, SecretKey, Signature, SignedStatement, Signer, SignerChain,
-    SignerKind, SignerListBody, TrustedList,
+    Algorithm, Envelope, Kind, PublicKey, Role, SecretKey, Signature, SignedStatement, Signer,
+    SignerChain, SignerKind, SignerListBody, TrustedList,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -181,13 +181,32 @@ impl SigningHome {
     }
 
     /// This machine's device key, created on the first hardware backend it
-    /// has, or as a software key when it has none.
-    pub fn device_or_create(&self) -> Result<(DeviceRecord, DeviceKey)> {
+    /// has, or as a software key when it has none. `algorithm` is the key
+    /// type asked for (default `ecdsa-p256`); an existing key of another type
+    /// is refused rather than used.
+    pub fn device_or_create(
+        &self,
+        algorithm: Option<Algorithm>,
+    ) -> Result<(DeviceRecord, DeviceKey)> {
         if let Some(device) = self.device()? {
+            let existing = device.1.public_key.algorithm();
+            if let Some(asked) = algorithm.filter(|asked| *asked != existing) {
+                return Err(AlienError::new(ErrorData::ConfigurationError {
+                    message: format!(
+                        "This device's key is {}, and a device key keeps its type; run without --algorithm to sign with it, not as {}",
+                        existing.display_name(),
+                        asked.display_name()
+                    ),
+                }));
+            }
             return Ok(device);
         }
         let backend = Backend::detect().unwrap_or(Backend::Software);
-        let key = DeviceKey::create(backend, &self.device_dir())?;
+        let key = DeviceKey::create(
+            backend,
+            algorithm.unwrap_or(Algorithm::EcdsaP256),
+            &self.device_dir(),
+        )?;
         if backend == Backend::Software {
             eprintln!(
                 "Warning: This key is stored in a file, not in hardware: anyone who can read {} can sign as an admin.",
@@ -202,6 +221,20 @@ impl SigningHome {
         write_json(&self.device_record_path(), &record)?;
         Ok((record, key))
     }
+}
+
+/// `--algorithm`: a key type by the name keys carry.
+pub fn parse_algorithm(name: &str) -> std::result::Result<Algorithm, String> {
+    Algorithm::parse(name).ok_or_else(|| {
+        let names: Vec<&str> = Algorithm::ALL
+            .iter()
+            .map(|algorithm| algorithm.as_str())
+            .collect();
+        format!(
+            "'{name}' is not a key type; use one of {}",
+            names.join(", ")
+        )
+    })
 }
 
 /// A key that signs statements.
@@ -281,6 +314,36 @@ pub fn signer_with_key<'a>(list: &'a TrustedList, key: &PublicKey) -> Option<&'a
         .signers
         .iter()
         .find(|signer| PublicKey::parse(&signer.key).is_ok_and(|parsed| &parsed == key))
+}
+
+/// The recovery signer on `list` whose key `code` derives for `project`,
+/// with that key. Each recovery signer's own algorithm decides which key the
+/// code derives, so a list whose recovery key is `ecdsa-p256+mldsa65` is
+/// recovered with that key and never with the P-256 one.
+pub fn recovery_signer<'a>(
+    list: &'a TrustedList,
+    code: &alien_signing::RecoveryCode,
+    project: &str,
+) -> Result<Option<(&'a Signer, alien_signing::SecretKey)>> {
+    for signer in list
+        .body
+        .signers
+        .iter()
+        .filter(|signer| signer.kind == SignerKind::Recovery)
+    {
+        let Ok(public) = PublicKey::parse(&signer.key) else {
+            continue;
+        };
+        let key = code
+            .key_with(public.algorithm(), project)
+            .context(ErrorData::SigningFailed {
+                message: "Could not derive the recovery key".to_string(),
+            })?;
+        if key.public_key() == public {
+            return Ok(Some((signer, key)));
+        }
+    }
+    Ok(None)
 }
 
 /// The project's signer chain, verified from the repository's pin. A server
@@ -734,6 +797,50 @@ pub fn check_config_for_release(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_device_key_keeps_its_type() {
+        let root = tempfile::tempdir().unwrap();
+        let home = SigningHome {
+            root: root.path().to_path_buf(),
+        };
+        let key =
+            DeviceKey::create(Backend::Software, Algorithm::EcdsaP256, &home.device_dir()).unwrap();
+        write_json(
+            &home.device_record_path(),
+            &DeviceRecord {
+                backend: Backend::Software,
+                signer_id: "laptop".to_string(),
+                label: None,
+            },
+        )
+        .unwrap();
+        for asked in [None, Some(Algorithm::EcdsaP256)] {
+            let (_, device) = home.device_or_create(asked).unwrap();
+            assert_eq!(device.public_key, key.public_key);
+        }
+        let error = home
+            .device_or_create(Some(Algorithm::EcdsaP256MlDsa65))
+            .expect_err("a P-256 device key is not used as a composite one");
+        assert!(
+            error.message.contains("This device's key is P-256"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn algorithm_names_parse_as_keys_carry_them() {
+        assert_eq!(parse_algorithm("ecdsa-p256"), Ok(Algorithm::EcdsaP256));
+        assert_eq!(
+            parse_algorithm("ecdsa-p256+mldsa65"),
+            Ok(Algorithm::EcdsaP256MlDsa65)
+        );
+        assert_eq!(
+            parse_algorithm("mldsa65").unwrap_err(),
+            "'mldsa65' is not a key type; use one of ecdsa-p256, ecdsa-p256+mldsa65"
+        );
+    }
+
     use super::*;
 
     fn list_v1() -> SignedStatement {
@@ -781,6 +888,83 @@ mod tests {
         SignedStatement::new(&envelope.to_payload().unwrap())
             .sign_with("alice", &SecretKey::from_secret_bytes(&[seed; 32]).unwrap())
             .unwrap()
+    }
+
+    /// A list `alice` signs, with `recovery` as its recovery signer.
+    fn list_with_recovery(recovery: &SecretKey) -> SignerChain {
+        let alice = SecretKey::from_secret_bytes(&[1; 32]).unwrap();
+        let signer = |id: &str, key: &SecretKey, kind, roles| Signer {
+            id: id.to_string(),
+            key: key.public_key().as_str().to_string(),
+            kind,
+            backend: None,
+            roles,
+            label: None,
+        };
+        let v1 = SignedStatement::new(
+            &Envelope {
+                kind: Kind::SignerList.as_str().to_string(),
+                project: "prj".to_string(),
+                install: None,
+                sequence: 1,
+                not_after: None,
+                signer_list_version: 1,
+                body: SignerListBody {
+                    previous: None,
+                    admin_threshold: 1,
+                    signers: vec![
+                        signer(
+                            "alice",
+                            &alice,
+                            SignerKind::Device,
+                            vec![Role::Admin, Role::Release],
+                        ),
+                        signer(
+                            "recovery",
+                            recovery,
+                            SignerKind::Recovery,
+                            vec![Role::Admin],
+                        ),
+                    ],
+                    deny: Vec::new(),
+                    keep: Vec::new(),
+                    recovered: false,
+                },
+            }
+            .to_payload()
+            .unwrap(),
+        )
+        .sign_with("alice", &alice)
+        .unwrap();
+        let fingerprint = alien_signing::fingerprint(&v1.open().unwrap().digest);
+        SignerChain::from_statements(&fingerprint, &[v1]).unwrap()
+    }
+
+    #[test]
+    fn recovery_derives_the_key_type_the_list_holds() {
+        let code = alien_signing::RecoveryCode::generate().unwrap();
+        for algorithm in [
+            alien_signing::Algorithm::EcdsaP256,
+            alien_signing::Algorithm::EcdsaP256MlDsa65,
+        ] {
+            let key = code.key_with(algorithm, "prj").unwrap();
+            let chain = list_with_recovery(&key);
+            let (signer, derived) = recovery_signer(chain.current(), &code, "prj")
+                .unwrap()
+                .expect("the code must find its recovery signer");
+            assert_eq!(signer.id, "recovery");
+            assert_eq!(derived.public_key(), key.public_key());
+            assert_eq!(derived.algorithm(), algorithm);
+
+            // Another code, or the same code for another project, finds none.
+            let other = alien_signing::RecoveryCode::generate().unwrap();
+            assert!(recovery_signer(chain.current(), &other, "prj")
+                .unwrap()
+                .is_none());
+            assert!(recovery_signer(chain.current(), &code, "other")
+                .unwrap()
+                .is_none());
+        }
     }
 
     #[test]

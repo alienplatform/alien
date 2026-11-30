@@ -32,7 +32,7 @@ use std::{
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 
-use alien_cli_common::airgap::{self, BundleManifest, RegistryAccess};
+use alien_cli_common::airgap::{self, BundleManifest, BundleTrust, RegistryAccess};
 use alien_core::{embedded_config::DeployCliConfig, DeletionPolicy, ResourceHeartbeat};
 use alien_error::{AlienError, Context, ContextError, IntoAlienError};
 use base64::Engine as _;
@@ -108,7 +108,8 @@ pub struct SyncArgs {
     /// Kubernetes context (defaults to the current one). Remembered.
     #[arg(long)]
     pub kube_context: Option<String>,
-    /// The vendor's bundle key (`ed25519:...`). Needed for the first install.
+    /// The vendor's bundle key (`ed25519:...`), or a file holding the
+    /// vendor's bundle key chain (JSON). Needed for the first install.
     #[arg(long, env = "ALIEN_TRUSTED_KEY")]
     pub trusted_key: Option<String>,
     /// With release signing pinned, install this chart (`sha256:...`, as
@@ -522,7 +523,7 @@ pub async fn rollback_command(args: RollbackArgs) -> Result<()> {
             message: "This site runs only signed releases newer than the one it has. Ask the vendor to release the previous version again".to_string(),
         }));
     }
-    let trusted_key = pinned_key(&settings, &record.stack_id, &namespace)
+    let trust = pinned_trust(&settings, &record.stack_id, &namespace)
         .await?
         .ok_or_else(|| {
             AlienError::new(ErrorData::ValidationError {
@@ -532,12 +533,13 @@ pub async fn rollback_command(args: RollbackArgs) -> Result<()> {
         })?;
     // The folder travels: install only what the key this install trusts
     // signed, the same rule a sync follows.
-    let manifest = airgap::verify_installed(previous, &trusted_key)
+    let manifest = airgap::verify_installed(previous, &trust)
         .await
         .context(config_error(format!(
             "verifying {} before reinstalling it",
             previous.display()
-        )))?;
+        )))?
+        .manifest;
     if manifest.deployment_id != site.deployment_id || manifest.stack_id != record.stack_id {
         return Err(AlienError::new(ErrorData::ValidationError {
             field: "rollback".to_string(),
@@ -584,7 +586,7 @@ pub async fn rollback_command(args: RollbackArgs) -> Result<()> {
         &previous.join(&manifest.chart),
         &namespace,
         None,
-        &trusted_key,
+        &trust,
         &site.deployment_id,
         &site.name,
         None,
@@ -1202,9 +1204,12 @@ async fn download_update(
     let selection_hash = hex::encode(Sha256::digest(&selection));
     let pending = by_sequence(&folder.join(TO_SITE), Some(BUNDLE_EXTENSION))?;
     let mut already_carried = None;
+    // Whether the manager signs with a key chain, asked only when a pending
+    // bundle carries none.
+    let mut manager_has_chain = None;
     for (_, path) in &pending {
-        let manifest = match pending_manifest(path) {
-            Ok(manifest) => manifest,
+        let (manifest, carries_chain) = match pending_manifest(path) {
+            Ok(found) => found,
             Err(error) => {
                 eprintln!(
                     "Cannot reuse pending bundle {}: {error}. Downloading a replacement if needed.",
@@ -1224,6 +1229,27 @@ async fn download_update(
             // --full replaces a pending bundle that left layers out.
             && (!full || manifest.omitted_blobs.is_empty())
         {
+            if !carries_chain {
+                let has_chain = match manager_has_chain {
+                    Some(known) => known,
+                    None => {
+                        let info: serde_json::Value =
+                            manager_get(manager, &token.token, "/v1/manager").await?;
+                        let known = info["bundleKeyChain"].is_array();
+                        manager_has_chain = Some(known);
+                        known
+                    }
+                };
+                // An older alien-deploy made it: a site that trusts the
+                // manager's key chain would refuse it.
+                if has_chain {
+                    println!(
+                        "Replacing {}: it carries no bundle key chain.",
+                        path.display()
+                    );
+                    continue;
+                }
+            }
             already_carried = Some(path);
             break;
         }
@@ -1411,22 +1437,16 @@ async fn download_update(
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .into_alien_error()
         .context(config_error("encoding the manifest"))?;
-    std::fs::write(dir.join(airgap::MANIFEST_FILE), &manifest_bytes)
-        .map_err(|error| transfer_file_error(dir, error))?;
     let signature: serde_json::Value = manager_post(
         manager,
         &token.token,
         &format!("/v1/deployments/{}/bundle-signature", site.deployment_id),
-        &serde_json::json!({
-            "manifest": base64::engine::general_purpose::STANDARD.encode(&manifest_bytes),
-        }),
+        &signature_request(&manifest_bytes),
     )
     .await?;
-    let signature_text = signature["signature"].as_str().ok_or_else(|| {
-        AlienError::new(ErrorData::ManagerRequestFailed {
-            message: "The manager returned no signature".to_string(),
-        })
-    })?;
+    let (manifest_bytes, signature_text) = signed_manifest_of(&signature, manifest_bytes)?;
+    std::fs::write(dir.join(airgap::MANIFEST_FILE), &manifest_bytes)
+        .map_err(|error| transfer_file_error(dir, error))?;
     std::fs::write(dir.join(airgap::SIGNATURE_FILE), signature_text)
         .map_err(|error| transfer_file_error(dir, error))?;
     site.bundle_key = signature["publicKey"].as_str().map(str::to_string);
@@ -1437,10 +1457,10 @@ async fn download_update(
     let file = folder
         .join(TO_SITE)
         .join(format!("{sequence}-{release_id}.{BUNDLE_EXTENSION}"));
-    let trusted_key = site.bundle_key.as_deref().ok_or_else(|| {
+    let trusted_key = site.bundle_key.clone().ok_or_else(|| {
         AlienError::new(config_error("the manager returned no bundle signing key"))
     })?;
-    write_update_bundle(dir, &file, folder, trusted_key).await?;
+    write_update_bundle(dir, &file, folder, &BundleTrust::Legacy(trusted_key)).await?;
     remove_superseded_bundles(&pending, &file)?;
 
     let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
@@ -1459,8 +1479,50 @@ async fn download_update(
     Ok(())
 }
 
-/// Read metadata without extracting or scanning image blobs in the tar file.
-fn pending_manifest(path: &Path) -> Result<BundleManifest> {
+/// The body that asks the manager to sign `manifest`. Format 2 asks it to
+/// add its bundle key chain; a manager that predates it ignores the field.
+fn signature_request(manifest: &[u8]) -> serde_json::Value {
+    serde_json::json!({
+        "manifest": base64::engine::general_purpose::STANDARD.encode(manifest),
+        "format": 2,
+    })
+}
+
+/// `manifest.json` and `manifest.sig` from the manager's answer to
+/// [`signature_request`]: the manifest it returns, or, from a manager that
+/// returns none, `sent` as it was.
+fn signed_manifest_of(answer: &serde_json::Value, sent: Vec<u8>) -> Result<(Vec<u8>, String)> {
+    let signature = answer["signature"].as_str().ok_or_else(|| {
+        AlienError::new(ErrorData::ManagerRequestFailed {
+            message: "The manager returned no signature".to_string(),
+        })
+    })?;
+    let Some(encoded) = answer["manifest"].as_str() else {
+        return Ok((sent, signature.to_string()));
+    };
+    let returned = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .into_alien_error()
+        .context(ErrorData::ManagerRequestFailed {
+            message: "The manager returned a manifest that is not base64".to_string(),
+        })?;
+    // The manager adds only its signatures: anything else it changed would
+    // be packaged as if this tool had written it.
+    let mut outer = serde_json::from_slice::<serde_json::Value>(&returned).ok();
+    if let Some(object) = outer.as_mut().and_then(serde_json::Value::as_object_mut) {
+        object.remove(alien_core::bundle_signature::SIGNED_FIELD);
+    }
+    if outer.is_none() || outer != serde_json::from_slice::<serde_json::Value>(&sent).ok() {
+        return Err(AlienError::new(ErrorData::ManagerRequestFailed {
+            message: "The manager returned another manifest than the one sent".to_string(),
+        }));
+    }
+    Ok((returned, signature.to_string()))
+}
+
+/// Read metadata without extracting or scanning image blobs in the tar file,
+/// and whether the manifest carries the manager's key chain.
+fn pending_manifest(path: &Path) -> Result<(BundleManifest, bool)> {
     let file = std::fs::File::open(path)
         .into_alien_error()
         .context(config_error("opening the pending bundle"))?;
@@ -1481,9 +1543,16 @@ fn pending_manifest(path: &Path) -> Result<BundleManifest> {
             .filter(|part| *part != std::path::Component::CurDir)
             .eq(Path::new(airgap::MANIFEST_FILE).components())
         {
-            return serde_json::from_reader(entry)
+            let value: serde_json::Value = serde_json::from_reader(entry)
                 .into_alien_error()
-                .context(config_error("parsing the pending manifest"));
+                .context(config_error("parsing the pending manifest"))?;
+            let carries_chain = value
+                .get(alien_core::bundle_signature::SIGNED_FIELD)
+                .is_some();
+            let manifest = serde_json::from_value(value)
+                .into_alien_error()
+                .context(config_error("parsing the pending manifest"))?;
+            return Ok((manifest, carries_chain));
         }
     }
     Err(AlienError::new(config_error(
@@ -1508,9 +1577,9 @@ async fn write_update_bundle(
     dir: &Path,
     file: &Path,
     folder: &Path,
-    trusted_key: &str,
+    trust: &BundleTrust,
 ) -> Result<()> {
-    airgap::verify(dir, trusted_key)
+    airgap::verify(dir, trust)
         .await
         .context(config_error("verifying the downloaded update"))?;
     let parent = file.parent().unwrap_or(folder);
@@ -1580,12 +1649,14 @@ async fn download_deletion(
     let bytes = serde_json::to_vec_pretty(&manifest)
         .into_alien_error()
         .context(config_error("encoding deletion manifest"))?;
-    let signature: serde_json::Value = manager_post(&token.url, &token.token,
+    let signature: serde_json::Value = manager_post(
+        &token.url,
+        &token.token,
         &format!("/v1/deployments/{}/bundle-signature", site.deployment_id),
-        &serde_json::json!({ "manifest": base64::engine::general_purpose::STANDARD.encode(&bytes) })).await?;
-    let signed = signature["signature"]
-        .as_str()
-        .ok_or_else(|| AlienError::new(config_error("missing deletion signature")))?;
+        &signature_request(&bytes),
+    )
+    .await?;
+    let (bytes, signed) = signed_manifest_of(&signature, bytes)?;
     std::fs::write(work.path().join(airgap::MANIFEST_FILE), bytes)
         .into_alien_error()
         .context(config_error("writing deletion manifest"))?;
@@ -2956,20 +3027,23 @@ async fn install_pending(
         }));
     }
     let namespace = settings.namespace(&unverified.stack_id);
-    let trusted_key = match (
-        pinned_key(settings, &unverified.stack_id, &namespace).await?,
-        args.trusted_key.as_deref().map(str::trim),
-    ) {
-        (Some(pinned), Some(given)) if pinned != given => {
-            return Err(AlienError::new(ErrorData::ValidationError {
-                field: "trusted-key".to_string(),
-                message: format!(
-                    "This install already trusts {pinned}; updates must be signed with that key"
-                ),
-            }));
+    let pinned = pinned_trust(settings, &unverified.stack_id, &namespace).await?;
+    let trust = match (pinned.clone(), args.trusted_key.as_deref().map(str::trim)) {
+        (Some(pinned), Some(given)) => {
+            let given = given_trust(given)?;
+            if pinned.legacy_key() != given.legacy_key() {
+                return Err(AlienError::new(ErrorData::ValidationError {
+                    field: "trusted-key".to_string(),
+                    message: format!(
+                        "This install already trusts {}; updates must be signed with that key",
+                        pinned.legacy_key()
+                    ),
+                }));
+            }
+            pinned
         }
-        (Some(pinned), _) => pinned,
-        (None, Some(given)) => given.to_string(),
+        (Some(pinned), None) => pinned,
+        (None, Some(given)) => given_trust(given)?,
         (None, None) => {
             let seen = site
                 .bundle_key
@@ -2988,9 +3062,18 @@ async fn install_pending(
             }));
         }
     };
-    let manifest = airgap::verify(work.path(), &trusted_key)
+    let airgap::Verified {
+        manifest,
+        trust: trusted,
+    } = airgap::verify(work.path(), &trust)
         .await
         .context(config_error("verifying the update"))?;
+    if matches!(trust, BundleTrust::Legacy(_)) && matches!(trusted, BundleTrust::Chain(_)) {
+        println!(
+            "The update carries the vendor's bundle key chain, signed by the key this site trusts."
+        );
+    }
+    let trust = trusted;
     let target_bytes = std::fs::read(work.path().join(airgap::TARGET_FILE))
         .into_alien_error()
         .context(config_error("reading the target"))?;
@@ -3031,7 +3114,7 @@ async fn install_pending(
         println!(
             "Update {} verified (signed by {}).",
             manifest.release_id,
-            short_key(&trusted_key)
+            short_key(&trust.identity())
         );
         println!(
             "  Release   {} → {}",
@@ -3062,6 +3145,13 @@ async fn install_pending(
                 _ if foreign_chart(&values, chart_fingerprint.as_deref(), &digest)?.is_some() => {
                     println!("  Chart     {digest} refused: it pins other signing settings than this site's")
                 }
+                Ok(ChartDecision::KeepInstalled(_))
+                    if keeps_trust(pinned.as_ref(), &trust, &digest).is_err() =>
+                {
+                    println!(
+                        "  Chart     {digest} not accepted. The update moves the site to new bundle keys, which the site keeps with its chart, so it installs only with --accept-chart {digest}."
+                    )
+                }
                 _ => println!(
                     "  Chart     {digest} not accepted; the installed chart stays. Pass --accept-chart {digest} to install it."
                 ),
@@ -3086,7 +3176,8 @@ async fn install_pending(
             stored_pull_credentials(&settings, &manifest.stack_id, &namespace).await?;
     }
     let settings = &settings;
-    let fingerprint = install_fingerprint(&manifest, settings, &namespace, &trusted_key, site)?;
+    let fingerprint =
+        install_fingerprint(&manifest, settings, &namespace, &trust.identity(), site)?;
     let resume = installed_fingerprint(settings, &manifest.stack_id, &namespace)
         .await?
         .as_deref()
@@ -3109,6 +3200,11 @@ async fn install_pending(
             args.accept_chart.as_deref(),
         )?)
     };
+    // The site's trust is kept in the Helm values, which only a chart
+    // install writes.
+    if let Some(ChartDecision::KeepInstalled(digest)) = &chart {
+        keeps_trust(pinned.as_ref(), &trust, digest)?;
+    }
     if resume {
         println!(
             "Update {} is already installed; resuming rollout.",
@@ -3171,7 +3267,7 @@ async fn install_pending(
                     &work.path().join(&manifest.chart),
                     &namespace,
                     pull_secret.as_deref(),
-                    &trusted_key,
+                    &trust,
                     &site.deployment_id,
                     &site.name,
                     Some(&fingerprint),
@@ -3198,16 +3294,7 @@ async fn install_pending(
     std::fs::create_dir_all(keep.join(airgap::CHART_DIR))
         .into_alien_error()
         .context(config_error("saving the installed update"))?;
-    for file in [
-        airgap::MANIFEST_FILE,
-        airgap::SIGNATURE_FILE,
-        airgap::TARGET_FILE,
-        manifest.chart.as_str(),
-    ] {
-        std::fs::copy(work.path().join(file), keep.join(file))
-            .into_alien_error()
-            .context(config_error(format!("saving the installed {file}")))?;
-    }
+    keep_signed_files(work.path(), &keep, &manifest.chart)?;
     std::fs::write(
         keep.join("install.json"),
         serde_json::to_vec_pretty(&record)
@@ -3403,21 +3490,111 @@ fn installed_record(
     })
 }
 
+/// Copy what rollback verifies again into `keep`. A bundle signed through
+/// the key chain has no `manifest.sig`; the bundle verified, so a missing
+/// one is not needed.
+fn keep_signed_files(bundle: &Path, keep: &Path, chart: &str) -> Result<()> {
+    for file in [
+        airgap::MANIFEST_FILE,
+        airgap::SIGNATURE_FILE,
+        airgap::TARGET_FILE,
+        chart,
+    ] {
+        match std::fs::copy(bundle.join(file), keep.join(file)) {
+            Err(error)
+                if file == airgap::SIGNATURE_FILE
+                    && error.kind() == std::io::ErrorKind::NotFound => {}
+            result => {
+                result
+                    .into_alien_error()
+                    .context(config_error(format!("saving the installed {file}")))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A protected site that keeps its chart writes no Helm values, where it
+/// keeps the bundle keys it trusts. So an update that moves the site to
+/// other keys (the chain, or a newer version of it) installs only with its
+/// chart: otherwise the next sync would trust the old keys again.
+fn keeps_trust(pinned: Option<&BundleTrust>, trust: &BundleTrust, digest: &str) -> Result<()> {
+    if pinned.map(BundleTrust::identity) == Some(trust.identity()) {
+        return Ok(());
+    }
+    Err(AlienError::new(ErrorData::ValidationError {
+        field: "accept-chart".to_string(),
+        message: format!(
+            "This update moves the site to new bundle keys ({}), which the site keeps with its chart, and the update's chart {digest} isn't accepted. Nothing was installed. Review `alien-deploy sync --dry-run`, confirm {digest} with the vendor, then pass --accept-chart {digest}",
+            trust.identity()
+        ),
+    }))
+}
+
 fn short_key(key: &str) -> String {
     key.chars().take(20).collect::<String>() + "…"
 }
 
-/// The key the install pinned, from its Helm values. `None` before the first
-/// install.
-async fn pinned_key(settings: &SiteSide, release: &str, namespace: &str) -> Result<Option<String>> {
-    Ok(release_values(settings, release, namespace)
-        .await?
-        .and_then(|values| {
-            values["airgapped"]["bundleSigningKey"]
-                .as_str()
-                .filter(|key| !key.is_empty())
-                .map(str::to_string)
-        }))
+/// What the install pinned, from its Helm values: the bundle key chain, or
+/// before that the Ed25519 key. `None` before the first install.
+async fn pinned_trust(
+    settings: &SiteSide,
+    release: &str,
+    namespace: &str,
+) -> Result<Option<BundleTrust>> {
+    let Some(values) = release_values(settings, release, namespace).await? else {
+        return Ok(None);
+    };
+    pinned_in(&values["airgapped"])
+}
+
+/// What the `airgapped` Helm values pin.
+fn pinned_in(airgapped: &serde_json::Value) -> Result<Option<BundleTrust>> {
+    match &airgapped["bundleKeys"] {
+        serde_json::Value::Null => {}
+        serde_json::Value::Array(chain) if chain.is_empty() => {}
+        chain => {
+            let statements: Vec<alien_signing::SignedStatement> =
+                serde_json::from_value(chain.clone())
+                    .into_alien_error()
+                    .context(config_error(
+                        "reading the bundle key chain this install trusts (airgapped.bundleKeys)",
+                    ))?;
+            return BundleTrust::from_chain(&statements)
+                .map(Some)
+                .context(config_error(
+                    "checking the bundle key chain this install trusts (airgapped.bundleKeys)",
+                ));
+        }
+    }
+    Ok(airgapped["bundleSigningKey"]
+        .as_str()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(|key| BundleTrust::Legacy(key.to_string())))
+}
+
+/// `--trusted-key`: an `ed25519:` key, or a file holding a bundle key chain.
+fn given_trust(given: &str) -> Result<BundleTrust> {
+    if given.starts_with(alien_signing::bundle_keys::ED25519_PREFIX) {
+        return Ok(BundleTrust::Legacy(given.to_string()));
+    }
+    let bytes = std::fs::read(given)
+        .into_alien_error()
+        .context(ErrorData::ValidationError {
+            field: "trusted-key".to_string(),
+            message: format!("{given} is neither an ed25519: key nor a readable file"),
+        })?;
+    let statements: Vec<alien_signing::SignedStatement> = serde_json::from_slice(&bytes)
+        .into_alien_error()
+        .context(ErrorData::ValidationError {
+            field: "trusted-key".to_string(),
+            message: format!("{given} does not hold a bundle key chain"),
+        })?;
+    BundleTrust::from_chain(&statements).context(ErrorData::ValidationError {
+        field: "trusted-key".to_string(),
+        message: format!("the bundle key chain in {given} does not verify"),
+    })
 }
 
 async fn release_values(
@@ -4482,13 +4659,45 @@ fn set_chart_image_overrides(
     Ok(())
 }
 
+/// The `airgapped` values an install sets: the Ed25519 key, which older
+/// deploy CLIs read, and the chain when `trust` is one and the chart takes
+/// it. A chart that can't keep a chain the install already stores is
+/// refused, since installing it would leave the site trusting the Ed25519
+/// key alone again.
+fn airgapped_values(
+    trust: &BundleTrust,
+    chart_takes_chain: bool,
+    saved: Option<&serde_json::Value>,
+) -> Result<serde_json::Value> {
+    let mut values = serde_json::json!({"enabled": true, "bundleSigningKey": trust.legacy_key()});
+    let saved_chain = saved.is_some_and(|saved| {
+        saved["bundleKeys"]
+            .as_array()
+            .is_some_and(|chain| !chain.is_empty())
+    });
+    match trust.chain_statements() {
+        Some(chain) if chart_takes_chain => {
+            values["bundleKeys"] = serde_json::to_value(chain)
+                .into_alien_error()
+                .context(config_error("encoding the bundle key chain"))?;
+        }
+        _ if saved_chain => {
+            return Err(AlienError::new(config_error(
+                "this install trusts the vendor's bundle key chain, and this release's chart can't keep it (it is older than the chain). Ask the vendor for the release again from their current manager",
+            )));
+        }
+        _ => {}
+    }
+    Ok(values)
+}
+
 async fn helm_upgrade(
     settings: &SiteSide,
     record: &InstalledBundle,
     chart: &Path,
     namespace: &str,
     pull_secret: Option<&str>,
-    trusted_key: &str,
+    trust: &BundleTrust,
     deployment_id: &str,
     deployment_name: &str,
     fingerprint: Option<&str>,
@@ -4497,10 +4706,22 @@ async fn helm_upgrade(
     // Match --reset-then-reuse-values: new chart defaults, saved user values,
     // then the files supplied for this installation.
     let mut values = Vec::new();
-    if let Some(saved) = read_release_values(settings, &record.stack_id, namespace, false)
+    let saved = read_release_values(settings, &record.stack_id, namespace, false)
         .await?
-        .filter(|saved| !saved.is_null())
-    {
+        .filter(|saved| !saved.is_null());
+    let airgapped = airgapped_values(
+        trust,
+        airgap::chart_accepts_bundle_keys(chart)
+            .context(config_error("reading the chart's values schema"))?,
+        saved.as_ref().map(|saved| &saved["airgapped"]),
+    )?;
+    if trust.chain_statements().is_some() && airgapped.get("bundleKeys").is_none() {
+        println!(
+            "This release's chart is older than the bundle key chain, so the site keeps trusting the Ed25519 key {} until a chart that keeps the chain is installed.",
+            short_key(trust.legacy_key())
+        );
+    }
+    if let Some(saved) = saved {
         values.push(
             serde_yaml::to_value(saved)
                 .into_alien_error()
@@ -4566,7 +4787,7 @@ async fn helm_upgrade(
     // bundle; in a file they stay strings, where `--set` would read a comma as
     // another assignment.
     let mut overrides = serde_json::json!({
-        "airgapped": {"enabled": true, "bundleSigningKey": trusted_key},
+        "airgapped": airgapped,
         "management": {"deploymentId": deployment_id, "name": deployment_name},
         // The Operator buffers container logs for the next report.
         "logCollector": {"enabled": true, "mode": "podApi"},
@@ -4952,6 +5173,338 @@ mod tests {
 
     use super::*;
 
+    fn chain_signer() -> alien_core::bundle_signature::BundleSigner {
+        alien_core::bundle_signature::BundleSigner::with_composite(
+            BundleSigningKey::from_seed([9; 32]),
+            alien_signing::SecretKey::hybrid_from_secret_bytes(&[10; 32], &[10; 32]).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn chain_trust() -> BundleTrust {
+        BundleTrust::from_chain(&chain_signer().key_chain().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_chain_is_pinned_when_the_chart_takes_it() {
+        let trust = chain_trust();
+        let values = airgapped_values(&trust, true, None).unwrap();
+        assert_eq!(values["bundleSigningKey"], chain_signer().public_key());
+        let pinned = pinned_in(&values).unwrap().unwrap();
+        assert_eq!(pinned.identity(), trust.identity());
+
+        // An older chart: the site keeps the Ed25519 pin it had.
+        let values = airgapped_values(&trust, false, None).unwrap();
+        assert!(values.get("bundleKeys").is_none());
+        assert!(matches!(
+            pinned_in(&values).unwrap(),
+            Some(BundleTrust::Legacy(_))
+        ));
+
+        // A site that stores the chain refuses a chart that would drop it.
+        let saved = airgapped_values(&trust, true, None).unwrap();
+        let error = airgapped_values(&trust, false, Some(&saved)).unwrap_err();
+        assert!(error.message.contains("can't keep it"), "{}", error.message);
+    }
+
+    /// A protected site that keeps its chart writes no Helm values, so an
+    /// update that moves it to other bundle keys installs only with its
+    /// chart. Once installed with it, the next sync refuses an update the
+    /// Ed25519 key alone signed.
+    #[test]
+    fn a_site_that_keeps_its_chart_does_not_move_to_new_bundle_keys() {
+        let ed25519 = alien_core::bundle_signature::BundleSigningKey::from_seed([9; 32]);
+        let legacy = BundleTrust::Legacy(ed25519.public_key());
+        let chain = chain_trust();
+        let other_chain = BundleTrust::from_chain(
+            &alien_core::bundle_signature::BundleSigner::with_composite(
+                alien_core::bundle_signature::BundleSigningKey::from_seed([9; 32]),
+                alien_signing::SecretKey::hybrid_from_secret_bytes(&[11; 32], &[11; 32]).unwrap(),
+            )
+            .unwrap()
+            .key_chain()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(chain.identity(), other_chain.identity());
+
+        // The same keys: the target installs with the installed chart.
+        keeps_trust(Some(&legacy), &legacy, "sha256:new").unwrap();
+        keeps_trust(Some(&chain), &chain, "sha256:new").unwrap();
+        // Other keys, or none pinned yet: refused, naming the chart to accept.
+        for (pinned, trust) in [
+            (Some(&legacy), &chain),
+            (Some(&chain), &other_chain),
+            (None, &legacy),
+        ] {
+            let error = keeps_trust(pinned, trust, "sha256:new").unwrap_err();
+            assert!(
+                error.message.contains("--accept-chart sha256:new"),
+                "{}",
+                error.message
+            );
+        }
+
+        // With the chart accepted, the install's values pin the chain ...
+        let saved = airgapped_values(&legacy, true, None).unwrap();
+        let values = airgapped_values(&chain, true, Some(&saved)).unwrap();
+        let pinned = pinned_in(&values).unwrap().unwrap();
+        assert_eq!(pinned.identity(), chain.identity());
+        // ... and an update signed by the Ed25519 key alone is refused from then on.
+        let manifest = br#"{"releaseId":"rel_2"}"#;
+        let signature = ed25519.sign(manifest);
+        alien_core::bundle_signature::verify_manifest(&legacy, manifest, Some(&signature)).unwrap();
+        alien_core::bundle_signature::verify_manifest(&pinned, manifest, Some(&signature))
+            .expect_err("a site that trusts the chain refuses an Ed25519-only update");
+    }
+
+    /// The same in a real cluster, through `install_pending`: a protected
+    /// site that pins the Ed25519 key refuses a chain-signed update whose
+    /// chart it hasn't accepted, before anything reaches the site, and keeps
+    /// its pin and its Helm release as they were.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires Helm, kubectl and ALIEN_SYNC_TEST_CONTEXT for a disposable Kind cluster"]
+    async fn a_protected_site_refuses_new_bundle_keys_without_their_chart() {
+        const SITE: &str =
+            "SHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let context = std::env::var("ALIEN_SYNC_TEST_CONTEXT").expect("explicit test context");
+        let namespace = format!("sync-keep-chart-keys-{}", std::process::id());
+        let (folder, mut site) = folder_with_report();
+        let signer = chain_signer();
+        let charts = tempfile::tempdir().unwrap();
+        let package = |name: &str, out: &Path| {
+            let dir = charts.path().join(name);
+            std::fs::create_dir_all(dir.join("templates")).unwrap();
+            std::fs::write(
+                dir.join("Chart.yaml"),
+                format!("apiVersion: v2\nname: app\nversion: 0.1.0\ndescription: {name}\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("values.yaml"),
+                format!("signing:\n  fingerprint: \"{SITE}\"\n"),
+            )
+            .unwrap();
+            std::fs::create_dir_all(out).unwrap();
+            let status = std::process::Command::new("helm")
+                .arg("package")
+                .arg(&dir)
+                .arg("--destination")
+                .arg(out)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            out.join("app-0.1.0.tgz")
+        };
+        let installed_chart = package("installed", &charts.path().join("installed-out"));
+        let install = std::process::Command::new("helm")
+            .args(["install", "app"])
+            .arg(&installed_chart)
+            .args([
+                "--namespace",
+                &namespace,
+                "--create-namespace",
+                "--kube-context",
+                &context,
+                "--set-string",
+                &format!("airgapped.bundleSigningKey={}", signer.public_key()),
+                "--set-string",
+                &format!("management.deploymentId={}", site.deployment_id),
+            ])
+            .status()
+            .unwrap();
+        assert!(install.success());
+
+        let bundle = tempfile::tempdir().unwrap();
+        package("update", &bundle.path().join(airgap::CHART_DIR));
+        std::fs::write(bundle.path().join(airgap::TARGET_FILE), b"{}").unwrap();
+        let manifest = BundleManifest {
+            format_version: airgap::FORMAT_VERSION,
+            deployment_id: site.deployment_id.clone(),
+            deployment_name: site.name.clone(),
+            release_id: "rel_2".into(),
+            sequence: 2,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            stack_id: "app".into(),
+            images: Vec::new(),
+            chart_images: BTreeMap::new(),
+            chart: "chart/app-0.1.0.tgz".into(),
+            files: airgap::checksums(bundle.path()).await.unwrap(),
+            omitted_blobs: BTreeSet::new(),
+            telemetry_ack: None,
+            deletion_policy: None,
+        };
+        let signed = signer
+            .sign(&serde_json::to_vec(&manifest).unwrap(), true)
+            .unwrap();
+        std::fs::write(bundle.path().join(airgap::MANIFEST_FILE), &signed.manifest).unwrap();
+        std::fs::create_dir_all(folder.path().join(TO_SITE)).unwrap();
+        airgap::pack(
+            bundle.path(),
+            &folder.path().join(TO_SITE).join("2-rel_2.bundle"),
+        )
+        .unwrap();
+
+        let settings = SiteSide {
+            registry: "registry.example.com/site".into(),
+            registry_credentials: None,
+            insecure_registry: false,
+            namespace: Some(namespace.clone()),
+            values: Vec::new(),
+            kube_context: Some(context.clone()),
+        };
+        let args = SyncArgs::try_parse_from(["sync"]).unwrap();
+        let result = install_pending(folder.path(), &mut site, &settings, &args).await;
+        let pinned = pinned_trust(&settings, "app", &namespace).await;
+        let mut history = Command::new("helm");
+        history.args([
+            "history",
+            "app",
+            "-n",
+            &namespace,
+            "--kube-context",
+            &context,
+            "-o",
+            "json",
+        ]);
+        let history = run(history, "reading the release history").await;
+        let mut cleanup = kubectl(Some(&context));
+        cleanup.args([
+            "delete",
+            "namespace",
+            &namespace,
+            "--ignore-not-found",
+            "--wait=true",
+        ]);
+        run(cleanup, "removing the fixture").await.unwrap();
+
+        let error = result.expect_err("new bundle keys without their chart must be refused");
+        assert!(
+            error
+                .to_string()
+                .contains("moves the site to new bundle keys")
+                && error.to_string().contains("--accept-chart sha256:"),
+            "{error}"
+        );
+        assert!(matches!(
+            pinned.unwrap(),
+            Some(BundleTrust::Legacy(key)) if key == signer.public_key()
+        ));
+        let history: Vec<serde_json::Value> = serde_json::from_slice(&history.unwrap()).unwrap();
+        assert_eq!(history.len(), 1, "{history:?}");
+        assert!(installed_bundles(folder.path()).unwrap().is_empty());
+    }
+
+    /// A bundle signed through the key chain has no manifest.sig; the
+    /// install keeps it anyway, and rollback verifies the kept copy.
+    #[tokio::test]
+    async fn an_installed_bundle_without_manifest_sig_is_kept_and_verifies_again() {
+        let bundle = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(bundle.path().join(airgap::CHART_DIR)).unwrap();
+        std::fs::write(bundle.path().join(airgap::TARGET_FILE), b"{}").unwrap();
+        std::fs::write(bundle.path().join("chart/app.tgz"), b"chart").unwrap();
+        let manifest = BundleManifest {
+            format_version: airgap::FORMAT_VERSION,
+            deployment_id: "dep_1".into(),
+            deployment_name: "site".into(),
+            release_id: "rel_1".into(),
+            sequence: 1,
+            created_at: "now".into(),
+            stack_id: "app".into(),
+            images: Vec::new(),
+            chart_images: BTreeMap::new(),
+            chart: "chart/app.tgz".into(),
+            files: airgap::checksums(bundle.path()).await.unwrap(),
+            omitted_blobs: BTreeSet::new(),
+            telemetry_ack: None,
+            deletion_policy: None,
+        };
+        let signed = chain_signer()
+            .sign(&serde_json::to_vec(&manifest).unwrap(), true)
+            .unwrap();
+        std::fs::write(bundle.path().join(airgap::MANIFEST_FILE), &signed.manifest).unwrap();
+        assert!(!bundle.path().join(airgap::SIGNATURE_FILE).exists());
+        let trust = chain_trust();
+        airgap::verify(bundle.path(), &trust).await.unwrap();
+
+        let keep = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(keep.path().join(airgap::CHART_DIR)).unwrap();
+        keep_signed_files(bundle.path(), keep.path(), &manifest.chart).unwrap();
+        assert!(!keep.path().join(airgap::SIGNATURE_FILE).exists());
+        let kept = airgap::verify_installed(keep.path(), &trust).await.unwrap();
+        assert_eq!(kept.manifest.release_id, "rel_1");
+
+        // Only manifest.sig may be missing.
+        std::fs::remove_file(bundle.path().join(airgap::TARGET_FILE)).unwrap();
+        let again = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(again.path().join(airgap::CHART_DIR)).unwrap();
+        keep_signed_files(bundle.path(), again.path(), &manifest.chart)
+            .expect_err("a missing target is an error");
+    }
+
+    #[test]
+    fn pins_are_read_from_helm_values() {
+        assert!(pinned_in(&serde_json::json!({})).unwrap().is_none());
+        assert!(
+            pinned_in(&serde_json::json!({"bundleSigningKey": "", "bundleKeys": []}))
+                .unwrap()
+                .is_none()
+        );
+        let key = chain_signer().public_key();
+        assert!(matches!(
+            pinned_in(&serde_json::json!({"bundleSigningKey": key, "bundleKeys": []})).unwrap(),
+            Some(BundleTrust::Legacy(pinned)) if pinned == key
+        ));
+        // A stored chain is checked again, and one that doesn't verify is an
+        // error, never a fallback to the Ed25519 key.
+        let mut chain = serde_json::to_value(chain_signer().key_chain().unwrap()).unwrap();
+        chain[0]["signatures"] = serde_json::json!([]);
+        pinned_in(&serde_json::json!({"bundleSigningKey": key, "bundleKeys": chain}))
+            .expect_err("a stored chain that doesn't verify must be refused");
+    }
+
+    #[test]
+    fn trusted_key_takes_a_key_or_a_chain_file() {
+        let key = chain_signer().public_key();
+        assert!(matches!(given_trust(&key).unwrap(), BundleTrust::Legacy(_)));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bundle-keys.json");
+        std::fs::write(
+            &file,
+            serde_json::to_vec(&chain_signer().key_chain().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let trust = given_trust(file.to_str().unwrap()).unwrap();
+        assert_eq!(trust.identity(), chain_trust().identity());
+        given_trust(dir.path().join("missing").to_str().unwrap())
+            .expect_err("a missing file is refused");
+    }
+
+    #[test]
+    fn the_signed_manifest_is_the_managers_or_the_one_sent() {
+        let sent = b"{}".to_vec();
+        let (bytes, signature) = signed_manifest_of(
+            &serde_json::json!({"signature": "ed25519:AA", "publicKey": "ed25519:BB"}),
+            sent.clone(),
+        )
+        .unwrap();
+        assert_eq!((bytes, signature.as_str()), (sent.clone(), "ed25519:AA"));
+        let returned = br#"{"signed":{}}"#;
+        let (bytes, _) = signed_manifest_of(
+            &serde_json::json!({"signature": "ed25519:AA", "manifest": base64::engine::general_purpose::STANDARD.encode(returned)}),
+            sent.clone(),
+        )
+        .unwrap();
+        assert_eq!(bytes, returned);
+        signed_manifest_of(
+            &serde_json::json!({"signature": "ed25519:AA", "manifest": base64::engine::general_purpose::STANDARD.encode(br#"{"a":1,"signed":{}}"#)}),
+            sent.clone(),
+        )
+        .expect_err("a manager must not change the manifest");
+        signed_manifest_of(&serde_json::json!({}), sent).expect_err("no signature");
+    }
+
     #[cfg(unix)]
     /// A `helm` first on PATH that logs each call and its `HELM_PLUGINS`, turns `upgrade
     /// --install` into a render of the same chart, values and post-renderer by the real Helm,
@@ -5144,7 +5697,7 @@ echo INSTALLED >> {log}
                         &package.join("app-0.1.0.tgz"),
                         "ns",
                         None,
-                        "key",
+                        &BundleTrust::Legacy("key".to_string()),
                         "dep_1",
                         "app",
                         None,
@@ -5295,7 +5848,7 @@ echo INSTALLED >> {log}
             &chart.path().join(&record.chart),
             &namespace,
             None,
-            "fixture",
+            &BundleTrust::Legacy("fixture".to_string()),
             "dep_fixture",
             "fixture",
             None,
@@ -5334,7 +5887,7 @@ echo INSTALLED >> {log}
             &chart.path().join(&record.chart),
             &namespace,
             None,
-            "fixture",
+            &BundleTrust::Legacy("fixture".to_string()),
             "dep_fixture",
             "fixture",
             None,
@@ -5350,7 +5903,7 @@ echo INSTALLED >> {log}
             &chart.path().join(&record.chart),
             &namespace,
             None,
-            "fixture",
+            &BundleTrust::Legacy("fixture".to_string()),
             "dep_fixture",
             "fixture",
             None,
@@ -5366,7 +5919,7 @@ echo INSTALLED >> {log}
             &chart.path().join(&record.chart),
             &namespace,
             None,
-            "fixture",
+            &BundleTrust::Legacy("fixture".to_string()),
             "dep_fixture",
             "fixture",
             None,
@@ -5380,7 +5933,7 @@ echo INSTALLED >> {log}
             &chart.path().join(&record.chart),
             &namespace,
             None,
-            "fixture",
+            &BundleTrust::Legacy("fixture".to_string()),
             "dep_fixture",
             "fixture",
             None,
@@ -5463,7 +6016,7 @@ echo INSTALLED >> {log}
             &chart.path().join(&record.chart),
             &namespace,
             None,
-            "fixture",
+            &BundleTrust::Legacy("fixture".to_string()),
             "dep_fixture",
             "site,signing.channel=attacker",
             None,
@@ -6128,10 +6681,13 @@ stringData:
             "failed rollout must remain uninstallable"
         );
         let record = read_installed(&installs[0].1).unwrap();
-        let verified =
-            airgap::verify_installed(&installs[0].1, args.trusted_key.as_deref().unwrap())
-                .await
-                .unwrap();
+        let verified = airgap::verify_installed(
+            &installs[0].1,
+            &given_trust(args.trusted_key.as_deref().unwrap()).unwrap(),
+        )
+        .await
+        .unwrap()
+        .manifest;
         assert_eq!(record.stack_id, verified.stack_id);
         assert_eq!(record.release_id, verified.release_id);
         assert_eq!(verified.deployment_id, site.deployment_id);
@@ -7829,9 +8385,14 @@ stringData:
         std::fs::write(bundle.path().join(airgap::MANIFEST_FILE), &bytes).unwrap();
         std::fs::write(bundle.path().join(airgap::SIGNATURE_FILE), key.sign(&bytes)).unwrap();
         let output = folder.path().join("update.alienbundle");
-        write_update_bundle(bundle.path(), &output, folder.path(), &key.public_key())
-            .await
-            .unwrap();
+        write_update_bundle(
+            bundle.path(),
+            &output,
+            folder.path(),
+            &BundleTrust::Legacy(key.public_key()),
+        )
+        .await
+        .unwrap();
         assert!(output.is_file());
         let executable = folder.path().join("tools/acmectl-linux-x86_64");
         let result = std::process::Command::new(&executable).output().unwrap();
@@ -7854,11 +8415,14 @@ stringData:
         let saved_tools = folder.path().join("saved-tools");
         std::fs::rename(&tools, &saved_tools).unwrap();
         std::fs::write(&tools, b"not a directory").unwrap();
-        assert!(
-            write_update_bundle(bundle.path(), &output, folder.path(), &key.public_key())
-                .await
-                .is_err()
-        );
+        assert!(write_update_bundle(
+            bundle.path(),
+            &output,
+            folder.path(),
+            &BundleTrust::Legacy(key.public_key()),
+        )
+        .await
+        .is_err());
         assert_eq!(std::fs::read(&output).unwrap(), original);
         assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 3);
         std::fs::remove_file(&tools).unwrap();
@@ -7866,11 +8430,14 @@ stringData:
 
         // Changed downloads must not replace the carried executable.
         std::fs::write(bundle.path().join("tools/acmectl-linux-x86_64"), b"changed").unwrap();
-        assert!(
-            write_update_bundle(bundle.path(), &output, folder.path(), &key.public_key())
-                .await
-                .is_err()
-        );
+        assert!(write_update_bundle(
+            bundle.path(),
+            &output,
+            folder.path(),
+            &BundleTrust::Legacy(key.public_key()),
+        )
+        .await
+        .is_err());
         assert_eq!(
             std::process::Command::new(executable)
                 .output()
@@ -7941,16 +8508,101 @@ stringData:
         ack: i64,
         omitted: &[&str],
     ) {
+        pending_test_bundle_with(path, target, ack, omitted, true);
+    }
+
+    /// A pending bundle; `chain` says whether the manager's key chain signed
+    /// it, as this build writes it, or not, as an older alien-deploy did.
+    fn pending_test_bundle_with(
+        path: &Path,
+        target: &serde_json::Value,
+        ack: i64,
+        omitted: &[&str],
+        chain: bool,
+    ) {
         let dir = tempfile::tempdir().unwrap();
-        let manifest = serde_json::json!({
+        let mut manifest = serde_json::json!({
             "formatVersion": 1, "deploymentId": "dep_1", "deploymentName": "site",
             "releaseId": target["releaseInfo"]["releaseId"], "sequence": 2,
             "createdAt": "now", "stackId": "app", "chart": "chart/app.tgz",
             "images": [], "chartImages": {}, "telemetryAck": ack, "omittedBlobs": omitted,
             "files": {"target.json": hex::encode(Sha256::digest(serde_json::to_vec_pretty(target).unwrap()))}
         });
+        if chain {
+            manifest[alien_core::bundle_signature::SIGNED_FIELD] = serde_json::json!({});
+        }
         std::fs::write(dir.path().join(airgap::MANIFEST_FILE), manifest.to_string()).unwrap();
         airgap::pack(dir.path(), path).unwrap();
+    }
+
+    /// A site that trusts the manager's key chain refuses a bundle an older
+    /// alien-deploy downloaded, and tells the admin to download it again with
+    /// a current one: that download must replace the pending bundle rather
+    /// than call it already in the folder.
+    #[tokio::test]
+    async fn a_pending_update_without_the_key_chain_is_replaced_when_the_manager_has_one() {
+        let target = serde_json::json!({
+            "releaseInfo": {"releaseId": "rel_new", "stack": {"id": "app"}}
+        });
+        for (bundle_chain, manager_chain, downloads) in [
+            (false, true, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let server = MockServer::start_async().await;
+            server
+                .mock_async(|when, then| {
+                    when.method(GET).path("/v1/deployments/dep_1/target");
+                    then.status(200).json_body(target.clone());
+                })
+                .await;
+            let info = server
+                .mock_async(|when, then| {
+                    when.method(GET).path("/v1/manager");
+                    then.status(200).json_body(if manager_chain {
+                        serde_json::json!({"bundleKeyChain": [{"payload": "", "signatures": []}]})
+                    } else {
+                        serde_json::json!({})
+                    });
+                })
+                .await;
+            let sources = server
+                .mock_async(|when, then| {
+                    when.method(GET)
+                        .path("/v1/deployments/dep_1/bundle-sources");
+                    then.status(503).body("download reached");
+                })
+                .await;
+            let folder = tempfile::tempdir().unwrap();
+            let pending = folder.path().join(TO_SITE).join("2-rel_new.bundle");
+            std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+            pending_test_bundle_with(&pending, &target, 0, &[], bundle_chain);
+            let mut site = SiteState {
+                deployment_id: "dep_1".into(),
+                ..Default::default()
+            };
+
+            let result = download_update(
+                folder.path(),
+                &mut site,
+                &access(&server),
+                false,
+                false,
+                &[],
+            )
+            .await;
+
+            let case = format!("bundle chain {bundle_chain}, manager chain {manager_chain}");
+            if downloads {
+                result.expect_err("the replacement download reaches bundle-sources");
+                sources.assert_hits_async(1).await;
+            } else {
+                result.unwrap_or_else(|error| panic!("{case}: reused, got {error:?}"));
+                sources.assert_hits_async(0).await;
+            }
+            // The manager is asked only about a bundle without the chain.
+            info.assert_hits_async(usize::from(!bundle_chain)).await;
+        }
     }
 
     /// `--full` is the recovery when a site registry lacks a layer an update
@@ -8124,6 +8776,17 @@ stringData:
 
     #[tokio::test]
     async fn refresh_publishes_new_settings_and_ack_before_removing_pending_bundles() {
+        refresh_publishes_new_settings(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_manager_with_a_key_chain_signs_downloads_with_it() {
+        refresh_publishes_new_settings(true).await;
+    }
+
+    /// With `chain`, the manager answers as one with a bundle key chain;
+    /// without, as one that predates it.
+    async fn refresh_publishes_new_settings(chain: bool) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let host = listener.local_addr().unwrap().to_string();
@@ -8154,7 +8817,15 @@ stringData:
         .to_string()
         .into_bytes();
         let image = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#.to_vec();
-        let key = BundleSigningKey::from_seed([7; 32]);
+        let key = if chain {
+            alien_core::bundle_signature::BundleSigner::with_composite(
+                BundleSigningKey::from_seed([7; 32]),
+                alien_signing::SecretKey::hybrid_from_secret_bytes(&[8; 32], &[8; 32]).unwrap(),
+            )
+            .unwrap()
+        } else {
+            alien_core::bundle_signature::BundleSigner::legacy(BundleSigningKey::from_seed([7; 32]))
+        };
         let public_key = key.public_key();
         let desired = target.clone();
         let server_host = host.clone();
@@ -8204,7 +8875,21 @@ stringData:
                     let manifest = base64::engine::general_purpose::STANDARD
                         .decode(request["manifest"].as_str().unwrap())
                         .unwrap();
-                    serde_json::json!({"signature": key.sign(&manifest), "publicKey": key.public_key()}).to_string().into_bytes()
+                    if chain {
+                        assert_eq!(request["format"], 2);
+                        let signed = key.sign(&manifest, true).unwrap();
+                        serde_json::json!({
+                            "signature": signed.signature,
+                            "publicKey": signed.public_key,
+                            "manifest": base64::engine::general_purpose::STANDARD.encode(&signed.manifest),
+                            "keyChain": signed.key_chain,
+                        })
+                    } else {
+                        // A manager that predates format 2 ignores it.
+                        serde_json::json!({"signature": key.sign(&manifest, false).unwrap().signature, "publicKey": key.public_key()})
+                    }
+                    .to_string()
+                    .into_bytes()
                 } else if path == "/v2/" {
                     b"{}".to_vec()
                 } else if path == "/v2/charts/app/manifests/1" {
@@ -8254,7 +8939,12 @@ stringData:
             assert!(!old_path.exists());
             let extracted = tempfile::tempdir().unwrap();
             airgap::unpack(&pending[0].1, extracted.path()).unwrap();
-            let manifest = airgap::verify(extracted.path(), &public_key).await.unwrap();
+            let verified =
+                airgap::verify(extracted.path(), &BundleTrust::Legacy(public_key.clone()))
+                    .await
+                    .unwrap();
+            assert_eq!(matches!(verified.trust, BundleTrust::Chain(_)), chain);
+            let manifest = verified.manifest;
             assert_eq!(manifest.telemetry_ack, (case == "ack").then_some(9));
             assert_eq!(
                 manifest.files[airgap::TARGET_FILE],

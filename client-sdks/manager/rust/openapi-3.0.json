@@ -6648,6 +6648,13 @@
           "manifest"
         ],
         "properties": {
+          "format": {
+            "type": "integer",
+            "format": "int32",
+            "description": "2 to have the manager add its bundle key chain and a signature by its\ncurrent key inside the manifest, and return the manifest to package.\nAbsent: only the Ed25519 signature over `manifest`.",
+            "minimum": 0,
+            "nullable": true
+          },
           "manifest": {
             "type": "string",
             "description": "The bundle's `manifest.json`, base64-encoded, exactly as packaged."
@@ -6662,6 +6669,19 @@
           "publicKey"
         ],
         "properties": {
+          "keyChain": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SignedStatement"
+            },
+            "description": "With `format` 2, the manager's bundle key chain, version 1 first.",
+            "nullable": true
+          },
+          "manifest": {
+            "type": "string",
+            "description": "With `format` 2: the `manifest.json` to package, base64-encoded. It\nholds the request's manifest and, when the manager has a bundle key\nchain, a `signed` field; `signature` is over these bytes.",
+            "nullable": true
+          },
           "publicKey": {
             "type": "string",
             "description": "`ed25519:<base64>` public key that verifies it."
@@ -15498,6 +15518,14 @@
           "capabilities"
         ],
         "properties": {
+          "bundleKeyChain": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SignedStatement"
+            },
+            "description": "The chain of keys that sign air-gapped bundles beside\n`bundleSigningKey`, version 1 first. Absent when the manager signs\nwith the Ed25519 key alone.",
+            "nullable": true
+          },
           "bundleSigningKey": {
             "type": "string",
             "description": "Public key (`ed25519:<base64>`) that air-gapped environments verify\nbundles from this manager with.",
@@ -20232,7 +20260,7 @@
         "properties": {
           "sig": {
             "type": "string",
-            "description": "Base64 DER ECDSA P-256 signature over the payload bytes."
+            "description": "Signature over the payload bytes: base64 DER ECDSA for an `ecdsa-p256`\nsigner, `<algorithm>:<base64>` for any other algorithm."
           },
           "signer": {
             "type": "string",

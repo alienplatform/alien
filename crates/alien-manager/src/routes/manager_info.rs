@@ -34,6 +34,11 @@ pub struct ManagerInfoResponse {
     /// bundles from this manager with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bundle_signing_key: Option<String>,
+    /// The chain of keys that sign air-gapped bundles beside
+    /// `bundleSigningKey`, version 1 first. Absent when the manager signs
+    /// with the Ed25519 key alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_key_chain: Option<Vec<alien_signing::SignedStatement>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -93,6 +98,10 @@ async fn manager_info(State(state): State<AppState>, headers: HeaderMap) -> Resp
             .bundle_signing_key
             .as_ref()
             .map(|key| key.public_key()),
+        bundle_key_chain: state
+            .bundle_signing_key
+            .as_ref()
+            .and_then(|key| key.key_chain()),
     })
     .into_response()
 }

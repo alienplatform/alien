@@ -362,7 +362,9 @@ esac
 
     def registry_digest(self, repository, tag):
         """The digest the plain registry gives a pushed image."""
-        headers = run(["curl", "-sI", "-H", "Accept: application/vnd.oci.image.manifest.v1+json,"
+        # Docker with the containerd image store pushes an index.
+        headers = run(["curl", "-sI", "-H", "Accept: application/vnd.oci.image.index.v1+json,"
+                       "application/vnd.oci.image.manifest.v1+json,"
                        "application/vnd.docker.distribution.manifest.v2+json",
                        f"http://localhost:{REGISTRY_PORT}/v2/{repository}/manifests/{tag}"]).stdout
         return re.search(r"(?im)^docker-content-digest: (sha256:[0-9a-f]{64})", headers).group(1)
@@ -426,7 +428,7 @@ esac
             context.mkdir(parents=True)
             run(["strip", "-o", context / binary, self.binaries / binary])
             (context / "Dockerfile").write_text(
-                "FROM debian:bookworm-slim\n"
+                "FROM debian:trixie-slim\n"  # glibc 2.41: runs builds from newer hosts too
                 "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates"
                 f" && rm -rf /var/lib/apt/lists/* && mkdir -p {state} && chown 65532:65532 {state}\n"
                 f"COPY {binary} /app/{binary}\n"

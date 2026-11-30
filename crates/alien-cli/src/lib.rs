@@ -1232,7 +1232,7 @@ async fn serve_task(args: ServeArgs) -> Result<()> {
         .context(ErrorData::ServerStartFailed {
             reason: "Failed to set up the response signing key".to_string(),
         })?;
-    let bundle_signing_key = alien_manager::bootstrap::bundle_signing_key(state_dir).context(
+    let bundle_signer = alien_manager::bootstrap::bundle_signer(state_dir).context(
         ErrorData::ServerStartFailed {
             reason: "Failed to set up the bundle signing key".to_string(),
         },
@@ -1259,7 +1259,7 @@ async fn serve_task(args: ServeArgs) -> Result<()> {
             )
             .with_update_older_operators(toml_config.operator.update_older_operators),
         )
-        .bundle_signing_key(bundle_signing_key)
+        .bundle_signer(bundle_signer)
         .with_standalone_defaults(&toml_config)
         .await
         .context(ErrorData::ServerStartFailed {
