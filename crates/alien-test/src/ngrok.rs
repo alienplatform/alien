@@ -48,7 +48,7 @@ pub async fn start_tunnel(port: u16) -> anyhow::Result<NgrokTunnel> {
     // are compiled in. Our workspace has both `ring` (from reqwest) and
     // `aws-lc-rs` (from ngrok). Install `ring` as the process default since
     // that's what the rest of the codebase already uses via reqwest.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let forward_url = format!("http://localhost:{}", port);
     let forward_url_parsed =

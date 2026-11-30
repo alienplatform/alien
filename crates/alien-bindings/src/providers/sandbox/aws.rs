@@ -39,9 +39,10 @@ const SANDBOX_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 #[cfg(not(test))]
 const SANDBOX_READY_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
-// A unit test has no reachable agent, so the budget only decides how long it takes to say so.
+// A unit test has no reachable agent, so the budget only decides how long it takes to say so. It
+// must still cover a debug-build TLS handshake with the hybrid key exchange (tens of ms).
 #[cfg(test)]
-const SANDBOX_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(20);
+const SANDBOX_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 #[cfg(test)]
 const SANDBOX_READY_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 

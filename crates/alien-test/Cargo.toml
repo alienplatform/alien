@@ -76,7 +76,7 @@ rand = { workspace = true }
 
 # Ngrok tunnel for pull tests
 ngrok = { workspace = true }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 url = { workspace = true }
 async-trait = { workspace = true }
 workspace-hack = { version = "0.1", path = "../workspace-hack" }

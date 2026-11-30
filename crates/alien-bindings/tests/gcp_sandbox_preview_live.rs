@@ -523,7 +523,7 @@ impl Live {
 #[ignore = "needs a live GCP project, an engine, an image and four identities"]
 async fn live_preview_is_owner_access() {
     // The WebSocket client needs a process-wide TLS provider.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let ports: Vec<u16> = std::env::var("GCP_PREVIEW_PORTS")
         .unwrap_or_else(|_| "8080,8081,8090".to_string())
         .split(',')
@@ -711,7 +711,7 @@ async fn live_preview_is_owner_access() {
 #[tokio::test]
 #[ignore = "needs a live GCP project, an engine, an image that carries the daemon and four identities"]
 async fn live_preview_reaches_a_daemon_with_its_own_protocol() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     require_env(&[
         "GCP_PROJECT",
         "GCP_REGION",

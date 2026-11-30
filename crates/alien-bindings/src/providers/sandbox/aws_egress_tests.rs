@@ -344,7 +344,7 @@ async fn exercise(delivery_status: StatusCode, delivery_body: &str) {
 fn serve_agent(agent: Router) -> (String, reqwest::Client, tokio::task::JoinHandle<()>) {
     let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
     let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

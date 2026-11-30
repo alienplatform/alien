@@ -656,7 +656,7 @@ async fn test_proxy_push_gar_via_ngrok() {
     // We need to know the ngrok URL before starting the manager (for base_url),
     // but we need the manager's port for the ngrok tunnel. Resolve by
     // pre-allocating a port, starting ngrok, then starting the manager.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let port = free_port();
     let forward_url = url::Url::parse(&format!("http://localhost:{}", port)).unwrap();
 

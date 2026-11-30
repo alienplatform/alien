@@ -98,7 +98,7 @@ opentelemetry_sdk = { version = "0.30", features = ["testing"] }
 parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
 percent-encoding = { version = "2" }
 phf_shared = { version = "0.11" }
-postgresql_archive = { version = "0.22", default-features = false, features = ["theseus", "tls-rustls-ring", "zip"] }
+postgresql_archive = { version = "0.22", default-features = false, features = ["theseus", "tls-rustls-aws-lc-rs", "zip"] }
 potential_utf = { version = "0.1", default-features = false, features = ["alloc", "zerovec"] }
 predicates = { version = "3" }
 prettyplease = { version = "0.2", default-features = false, features = ["verbatim"] }
@@ -113,7 +113,8 @@ rand_core = { version = "0.6", default-features = false, features = ["std"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa", "perf", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "http2", "json", "rustls-tls", "rustls-tls-native-roots", "stream"] }
+reqwest-594e8ee84c453af0 = { package = "reqwest", version = "0.13", default-features = false, features = ["http2", "json", "query", "rustls", "rustls-no-provider", "stream"] }
+reqwest-5ef9efb8ec2df382 = { package = "reqwest", version = "0.12", default-features = false, features = ["blocking", "http2", "json", "rustls-tls", "rustls-tls-native-roots", "stream"] }
 ring = { version = "0.17", features = ["std"] }
 rustc-hash = { version = "2" }
 rustls = { version = "0.23", default-features = false, features = ["logging", "prefer-post-quantum", "ring", "std", "tls12"] }
@@ -141,7 +142,7 @@ temp-env = { version = "0.3", features = ["async_closure"] }
 time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 tinystr = { version = "0.8", default-features = false, features = ["alloc", "zerovec"] }
 tokio = { version = "1", features = ["full", "test-util"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
 tokio-stream = { version = "0.1", features = ["fs", "io-util", "net"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["codec", "compat", "io-util", "join-map"] }
@@ -260,7 +261,7 @@ opentelemetry_sdk = { version = "0.30", features = ["testing"] }
 parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
 percent-encoding = { version = "2" }
 phf_shared = { version = "0.11" }
-postgresql_archive = { version = "0.22", default-features = false, features = ["theseus", "tls-rustls-ring", "zip"] }
+postgresql_archive = { version = "0.22", default-features = false, features = ["theseus", "tls-rustls-aws-lc-rs", "zip"] }
 potential_utf = { version = "0.1", default-features = false, features = ["alloc", "zerovec"] }
 predicates = { version = "3" }
 prettyplease = { version = "0.2", default-features = false, features = ["verbatim"] }
@@ -275,7 +276,8 @@ rand_core = { version = "0.6", default-features = false, features = ["std"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa", "perf", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "http2", "json", "rustls-tls", "rustls-tls-native-roots", "stream"] }
+reqwest-594e8ee84c453af0 = { package = "reqwest", version = "0.13", default-features = false, features = ["http2", "json", "query", "rustls", "rustls-no-provider", "stream"] }
+reqwest-5ef9efb8ec2df382 = { package = "reqwest", version = "0.12", default-features = false, features = ["blocking", "http2", "json", "rustls-tls", "rustls-tls-native-roots", "stream"] }
 ring = { version = "0.17", features = ["std"] }
 rustc-hash = { version = "2" }
 rustls = { version = "0.23", default-features = false, features = ["logging", "prefer-post-quantum", "ring", "std", "tls12"] }
@@ -305,7 +307,7 @@ time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 tiny-keccak = { version = "2", features = ["sha3", "shake"] }
 tinystr = { version = "0.8", default-features = false, features = ["alloc", "zerovec"] }
 tokio = { version = "1", features = ["full", "test-util"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
 tokio-stream = { version = "0.1", features = ["fs", "io-util", "net"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["codec", "compat", "io-util", "join-map"] }
@@ -344,7 +346,7 @@ data-encoding = { version = "2" }
 der = { version = "0.7", default-features = false, features = ["oid", "pem", "std"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", default-features = false, features = ["oid"] }
 hybrid-array = { version = "0.4", default-features = false, features = ["ctutils", "extra-sizes"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
 lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "io_uring", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
 mio = { version = "1", features = ["net", "os-ext"] }
@@ -353,6 +355,7 @@ pkcs8 = { version = "0.10", default-features = false, features = ["pem", "std"] 
 rustix = { version = "1", features = ["io_uring", "mm", "param", "pipe", "process", "stdio", "termios", "time"] }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", features = ["oid"] }
 spki = { version = "0.7", default-features = false, features = ["pem", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["follow-redirect"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
@@ -363,7 +366,7 @@ data-encoding = { version = "2" }
 der = { version = "0.7", default-features = false, features = ["oid", "pem", "std"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", default-features = false, features = ["oid"] }
 hybrid-array = { version = "0.4", default-features = false, features = ["ctutils", "extra-sizes"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
 lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "io_uring", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
 mio = { version = "1", features = ["net", "os-ext"] }
@@ -372,6 +375,7 @@ pkcs8 = { version = "0.10", default-features = false, features = ["pem", "std"] 
 rustix = { version = "1", features = ["io_uring", "mm", "param", "pipe", "process", "stdio", "termios", "time"] }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", features = ["oid"] }
 spki = { version = "0.7", default-features = false, features = ["pem", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["follow-redirect"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
@@ -382,7 +386,7 @@ data-encoding = { version = "2" }
 der = { version = "0.7", default-features = false, features = ["oid", "pem", "std"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", default-features = false, features = ["oid"] }
 hybrid-array = { version = "0.4", default-features = false, features = ["ctutils", "extra-sizes"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
 lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "io_uring", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
 mio = { version = "1", features = ["net", "os-ext"] }
@@ -391,6 +395,7 @@ pkcs8 = { version = "0.10", default-features = false, features = ["pem", "std"] 
 rustix = { version = "1", features = ["io_uring", "mm", "param", "pipe", "process", "stdio", "termios", "time"] }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", features = ["oid"] }
 spki = { version = "0.7", default-features = false, features = ["pem", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["follow-redirect"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
@@ -401,7 +406,7 @@ data-encoding = { version = "2" }
 der = { version = "0.7", default-features = false, features = ["oid", "pem", "std"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", default-features = false, features = ["oid"] }
 hybrid-array = { version = "0.4", default-features = false, features = ["ctutils", "extra-sizes"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
 lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "io_uring", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
 mio = { version = "1", features = ["net", "os-ext"] }
@@ -410,6 +415,7 @@ pkcs8 = { version = "0.10", default-features = false, features = ["pem", "std"] 
 rustix = { version = "1", features = ["io_uring", "mm", "param", "pipe", "process", "stdio", "termios", "time"] }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", features = ["oid"] }
 spki = { version = "0.7", default-features = false, features = ["pem", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["follow-redirect"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
@@ -420,7 +426,7 @@ data-encoding = { version = "2" }
 der = { version = "0.7", default-features = false, features = ["oid", "pem", "std"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", default-features = false, features = ["oid"] }
 hybrid-array = { version = "0.4", default-features = false, features = ["ctutils", "extra-sizes"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
 lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "io_uring", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
 mio = { version = "1", features = ["net", "os-ext"] }
@@ -429,6 +435,7 @@ pkcs8 = { version = "0.10", default-features = false, features = ["pem", "std"] 
 rustix = { version = "1", features = ["io_uring", "mm", "param", "pipe", "process", "stdio", "termios", "time"] }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", features = ["oid"] }
 spki = { version = "0.7", default-features = false, features = ["pem", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["follow-redirect"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
@@ -439,7 +446,7 @@ data-encoding = { version = "2" }
 der = { version = "0.7", default-features = false, features = ["oid", "pem", "std"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", default-features = false, features = ["oid"] }
 hybrid-array = { version = "0.4", default-features = false, features = ["ctutils", "extra-sizes"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
 lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "io_uring", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
 mio = { version = "1", features = ["net", "os-ext"] }
@@ -448,6 +455,7 @@ pkcs8 = { version = "0.10", default-features = false, features = ["pem", "std"] 
 rustix = { version = "1", features = ["io_uring", "mm", "param", "pipe", "process", "stdio", "termios", "time"] }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", features = ["oid"] }
 spki = { version = "0.7", default-features = false, features = ["pem", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["follow-redirect"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
@@ -458,7 +466,7 @@ data-encoding = { version = "2" }
 der = { version = "0.7", default-features = false, features = ["oid", "pem", "std"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", default-features = false, features = ["oid"] }
 hybrid-array = { version = "0.4", default-features = false, features = ["ctutils", "extra-sizes"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
 lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "io_uring", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
 mio = { version = "1", features = ["net", "os-ext"] }
@@ -467,6 +475,7 @@ pkcs8 = { version = "0.10", default-features = false, features = ["pem", "std"] 
 rustix = { version = "1", features = ["io_uring", "mm", "param", "pipe", "process", "stdio", "termios", "time"] }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", features = ["oid"] }
 spki = { version = "0.7", default-features = false, features = ["pem", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["follow-redirect"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
@@ -477,7 +486,7 @@ data-encoding = { version = "2" }
 der = { version = "0.7", default-features = false, features = ["oid", "pem", "std"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", default-features = false, features = ["oid"] }
 hybrid-array = { version = "0.4", default-features = false, features = ["ctutils", "extra-sizes"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
 lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "io_uring", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
 mio = { version = "1", features = ["net", "os-ext"] }
@@ -486,6 +495,7 @@ pkcs8 = { version = "0.10", default-features = false, features = ["pem", "std"] 
 rustix = { version = "1", features = ["io_uring", "mm", "param", "pipe", "process", "stdio", "termios", "time"] }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", features = ["oid"] }
 spki = { version = "0.7", default-features = false, features = ["pem", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["follow-redirect"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
@@ -497,7 +507,7 @@ der = { version = "0.7", default-features = false, features = ["oid", "pem", "st
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", default-features = false, features = ["oid"] }
 errno = { version = "0.3" }
 hybrid-array = { version = "0.4", default-features = false, features = ["ctutils", "extra-sizes"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
 lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 libc = { version = "0.2", default-features = false, features = ["extra_traits"] }
 mio = { version = "1", features = ["net", "os-ext"] }
@@ -508,6 +518,7 @@ rustix = { version = "1", features = ["io_uring", "mm", "param", "pipe", "proces
 security-framework-sys = { version = "2", features = ["OSX_10_10", "OSX_10_11", "OSX_10_12", "OSX_10_9"] }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", features = ["oid"] }
 spki = { version = "0.7", default-features = false, features = ["pem", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["follow-redirect"] }
 
@@ -518,7 +529,7 @@ der = { version = "0.7", default-features = false, features = ["oid", "pem", "st
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", default-features = false, features = ["oid"] }
 errno = { version = "0.3" }
 hybrid-array = { version = "0.4", default-features = false, features = ["ctutils", "extra-sizes"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
 lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 libc = { version = "0.2", default-features = false, features = ["extra_traits"] }
 mio = { version = "1", features = ["net", "os-ext"] }
@@ -529,6 +540,7 @@ rustix = { version = "1", features = ["io_uring", "mm", "param", "pipe", "proces
 security-framework-sys = { version = "2", features = ["OSX_10_10", "OSX_10_11", "OSX_10_12", "OSX_10_9"] }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", features = ["oid"] }
 spki = { version = "0.7", default-features = false, features = ["pem", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["follow-redirect"] }
 
@@ -539,7 +551,7 @@ der = { version = "0.7", default-features = false, features = ["oid", "pem", "st
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", default-features = false, features = ["oid"] }
 errno = { version = "0.3" }
 hybrid-array = { version = "0.4", default-features = false, features = ["ctutils", "extra-sizes"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
 lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 libc = { version = "0.2", default-features = false, features = ["extra_traits"] }
 mio = { version = "1", features = ["net", "os-ext"] }
@@ -550,6 +562,7 @@ rustix = { version = "1", features = ["io_uring", "mm", "param", "pipe", "proces
 security-framework-sys = { version = "2", features = ["OSX_10_10", "OSX_10_11", "OSX_10_12", "OSX_10_9"] }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", features = ["oid"] }
 spki = { version = "0.7", default-features = false, features = ["pem", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["follow-redirect"] }
 
@@ -560,7 +573,7 @@ der = { version = "0.7", default-features = false, features = ["oid", "pem", "st
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", default-features = false, features = ["oid"] }
 errno = { version = "0.3" }
 hybrid-array = { version = "0.4", default-features = false, features = ["ctutils", "extra-sizes"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
 lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 libc = { version = "0.2", default-features = false, features = ["extra_traits"] }
 mio = { version = "1", features = ["net", "os-ext"] }
@@ -571,6 +584,7 @@ rustix = { version = "1", features = ["io_uring", "mm", "param", "pipe", "proces
 security-framework-sys = { version = "2", features = ["OSX_10_10", "OSX_10_11", "OSX_10_12", "OSX_10_9"] }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", features = ["oid"] }
 spki = { version = "0.7", default-features = false, features = ["pem", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["follow-redirect"] }
 
@@ -580,12 +594,13 @@ data-encoding = { version = "2" }
 der = { version = "0.7", default-features = false, features = ["oid", "pem", "std"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", default-features = false, features = ["oid"] }
 hybrid-array = { version = "0.4", default-features = false, features = ["ctutils", "extra-sizes"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
 lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 num-iter = { version = "0.1", default-features = false, features = ["i128", "std"] }
 pkcs8 = { version = "0.10", default-features = false, features = ["pem", "std"] }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", features = ["oid"] }
 spki = { version = "0.7", default-features = false, features = ["pem", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["follow-redirect"] }
 winapi = { version = "0.3", default-features = false, features = ["cfg", "consoleapi", "errhandlingapi", "evntrace", "fileapi", "handleapi", "impl-default", "in6addr", "inaddr", "knownfolders", "minwinbase", "minwindef", "ntsecapi", "objbase", "processenv", "processthreadsapi", "profileapi", "shlobj", "std", "synchapi", "sysinfoapi", "winbase", "wincon", "windef", "winerror", "winioctl", "winnt", "winuser"] }
@@ -599,12 +614,13 @@ data-encoding = { version = "2" }
 der = { version = "0.7", default-features = false, features = ["oid", "pem", "std"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", default-features = false, features = ["oid"] }
 hybrid-array = { version = "0.4", default-features = false, features = ["ctutils", "extra-sizes"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "tls12", "webpki-tokio"] }
 lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 num-iter = { version = "0.1", default-features = false, features = ["i128", "std"] }
 pkcs8 = { version = "0.10", default-features = false, features = ["pem", "std"] }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", features = ["oid"] }
 spki = { version = "0.7", default-features = false, features = ["pem", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["follow-redirect"] }
 winapi = { version = "0.3", default-features = false, features = ["cfg", "consoleapi", "errhandlingapi", "evntrace", "fileapi", "handleapi", "impl-default", "in6addr", "inaddr", "knownfolders", "minwinbase", "minwindef", "ntsecapi", "objbase", "processenv", "processthreadsapi", "profileapi", "shlobj", "std", "synchapi", "sysinfoapi", "winbase", "wincon", "windef", "winerror", "winioctl", "winnt", "winuser"] }

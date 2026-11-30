@@ -9,7 +9,7 @@ use rcgen::{
     GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose, NameConstraints,
 };
 use rustls::{
-    crypto::ring,
+    crypto::aws_lc_rs,
     pki_types::{PrivatePkcs8KeyDer, ServerName},
     ClientConfig, RootCertStore, ServerConfig,
 };
@@ -98,7 +98,7 @@ impl Credentials {
                 .context(unavailable("load upstream CA"))?;
         }
         // Workspace feature unification may enable more than one TLS provider.
-        let mut config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        let mut config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
             .into_alien_error()
             .context(unavailable("configure upstream TLS versions"))?
@@ -196,7 +196,7 @@ impl Credentials {
             .signed_by(&key, &issuer)
             .into_alien_error()
             .context(unavailable("sign leaf certificate"))?;
-        let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        let mut config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
             .into_alien_error()
             .context(unavailable("configure guest TLS versions"))?
@@ -293,7 +293,7 @@ mod tests {
             .unwrap();
         let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
             Arc::new(roots),
-            Arc::new(ring::default_provider()),
+            Arc::new(aws_lc_rs::default_provider()),
         )
         .build()
         .unwrap();
