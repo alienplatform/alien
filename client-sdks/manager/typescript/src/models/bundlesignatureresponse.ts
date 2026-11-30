@@ -6,11 +6,27 @@ import * as z from "zod/v4";
 import { safeParse } from "../lib/schemas.js";
 import { Result as SafeParseResult } from "../types/fp.js";
 import { SDKValidationError } from "./errors/sdkvalidationerror.js";
+import {
+  SignedStatement,
+  SignedStatement$inboundSchema,
+} from "./signedstatement.js";
 
 /**
  * A signature over a bundle manifest.
  */
 export type BundleSignatureResponse = {
+  /**
+   * With `format` 2, the manager's bundle key chain, version 1 first.
+   */
+  keyChain?: Array<SignedStatement> | null | undefined;
+  /**
+   * With `format` 2: the `manifest.json` to package, base64-encoded. It
+   *
+   * @remarks
+   * holds the request's manifest and, when the manager has a bundle key
+   * chain, a `signed` field; `signature` is over these bytes.
+   */
+  manifest?: string | null | undefined;
   /**
    * `ed25519:<base64>` public key that verifies it.
    */
@@ -26,6 +42,8 @@ export const BundleSignatureResponse$inboundSchema: z.ZodType<
   BundleSignatureResponse,
   unknown
 > = z.object({
+  keyChain: z.nullable(z.array(SignedStatement$inboundSchema)).optional(),
+  manifest: z.nullable(z.string()).optional(),
   publicKey: z.string(),
   signature: z.string(),
 });

@@ -9,6 +9,14 @@ import * as z from "zod/v4";
  */
 export type BundleSignatureRequest = {
   /**
+   * 2 to have the manager add its bundle key chain and a signature by its
+   *
+   * @remarks
+   * current key inside the manifest, and return the manifest to package.
+   * Absent: only the Ed25519 signature over `manifest`.
+   */
+  format?: number | null | undefined;
+  /**
    * The bundle's `manifest.json`, base64-encoded, exactly as packaged.
    */
   manifest: string;
@@ -16,6 +24,7 @@ export type BundleSignatureRequest = {
 
 /** @internal */
 export type BundleSignatureRequest$Outbound = {
+  format?: number | null | undefined;
   manifest: string;
 };
 
@@ -24,6 +33,7 @@ export const BundleSignatureRequest$outboundSchema: z.ZodType<
   BundleSignatureRequest$Outbound,
   BundleSignatureRequest
 > = z.object({
+  format: z.nullable(z.int()).optional(),
   manifest: z.string(),
 });
 
