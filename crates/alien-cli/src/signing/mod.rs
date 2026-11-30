@@ -283,6 +283,36 @@ pub fn signer_with_key<'a>(list: &'a TrustedList, key: &PublicKey) -> Option<&'a
         .find(|signer| PublicKey::parse(&signer.key).is_ok_and(|parsed| &parsed == key))
 }
 
+/// The recovery signer on `list` whose key `code` derives for `project`,
+/// with that key. Each recovery signer's own algorithm decides which key the
+/// code derives, so a list whose recovery key is `ecdsa-p256+mldsa65` is
+/// recovered with that key and never with the P-256 one.
+pub fn recovery_signer<'a>(
+    list: &'a TrustedList,
+    code: &alien_signing::RecoveryCode,
+    project: &str,
+) -> Result<Option<(&'a Signer, alien_signing::SecretKey)>> {
+    for signer in list
+        .body
+        .signers
+        .iter()
+        .filter(|signer| signer.kind == SignerKind::Recovery)
+    {
+        let Ok(public) = PublicKey::parse(&signer.key) else {
+            continue;
+        };
+        let key = code
+            .key_with(public.algorithm(), project)
+            .context(ErrorData::SigningFailed {
+                message: "Could not derive the recovery key".to_string(),
+            })?;
+        if key.public_key() == public {
+            return Ok(Some((signer, key)));
+        }
+    }
+    Ok(None)
+}
+
 /// The project's signer chain, verified from the repository's pin. A server
 /// that shows another chain, or one for another project, is refused.
 pub async fn verified_chain(api: &api::SigningApi, repo: &RepoSigning) -> Result<SignerChain> {
@@ -781,6 +811,83 @@ mod tests {
         SignedStatement::new(&envelope.to_payload().unwrap())
             .sign_with("alice", &SecretKey::from_secret_bytes(&[seed; 32]).unwrap())
             .unwrap()
+    }
+
+    /// A list `alice` signs, with `recovery` as its recovery signer.
+    fn list_with_recovery(recovery: &SecretKey) -> SignerChain {
+        let alice = SecretKey::from_secret_bytes(&[1; 32]).unwrap();
+        let signer = |id: &str, key: &SecretKey, kind, roles| Signer {
+            id: id.to_string(),
+            key: key.public_key().as_str().to_string(),
+            kind,
+            backend: None,
+            roles,
+            label: None,
+        };
+        let v1 = SignedStatement::new(
+            &Envelope {
+                kind: Kind::SignerList.as_str().to_string(),
+                project: "prj".to_string(),
+                install: None,
+                sequence: 1,
+                not_after: None,
+                signer_list_version: 1,
+                body: SignerListBody {
+                    previous: None,
+                    admin_threshold: 1,
+                    signers: vec![
+                        signer(
+                            "alice",
+                            &alice,
+                            SignerKind::Device,
+                            vec![Role::Admin, Role::Release],
+                        ),
+                        signer(
+                            "recovery",
+                            recovery,
+                            SignerKind::Recovery,
+                            vec![Role::Admin],
+                        ),
+                    ],
+                    deny: Vec::new(),
+                    keep: Vec::new(),
+                    recovered: false,
+                },
+            }
+            .to_payload()
+            .unwrap(),
+        )
+        .sign_with("alice", &alice)
+        .unwrap();
+        let fingerprint = alien_signing::fingerprint(&v1.open().unwrap().digest);
+        SignerChain::from_statements(&fingerprint, &[v1]).unwrap()
+    }
+
+    #[test]
+    fn recovery_derives_the_key_type_the_list_holds() {
+        let code = alien_signing::RecoveryCode::generate().unwrap();
+        for algorithm in [
+            alien_signing::Algorithm::EcdsaP256,
+            alien_signing::Algorithm::EcdsaP256MlDsa65,
+        ] {
+            let key = code.key_with(algorithm, "prj").unwrap();
+            let chain = list_with_recovery(&key);
+            let (signer, derived) = recovery_signer(chain.current(), &code, "prj")
+                .unwrap()
+                .expect("the code must find its recovery signer");
+            assert_eq!(signer.id, "recovery");
+            assert_eq!(derived.public_key(), key.public_key());
+            assert_eq!(derived.algorithm(), algorithm);
+
+            // Another code, or the same code for another project, finds none.
+            let other = alien_signing::RecoveryCode::generate().unwrap();
+            assert!(recovery_signer(chain.current(), &other, "prj")
+                .unwrap()
+                .is_none());
+            assert!(recovery_signer(chain.current(), &code, "other")
+                .unwrap()
+                .is_none());
+        }
     }
 
     #[test]

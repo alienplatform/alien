@@ -1727,18 +1727,14 @@ async fn recover(ctx: &ExecutionMode) -> Result<()> {
     let code = RecoveryCode::parse(&typed).context(ErrorData::SigningFailed {
         message: "That isn't a recovery code".to_string(),
     })?;
-    let recovery = code.key(&project).context(ErrorData::SigningFailed {
-        message: "Could not derive the recovery key".to_string(),
-    })?;
     let list = chain.current();
-    let recovery_signer = signer_with_key(list, &recovery.public_key())
-        .filter(|signer| signer.kind == SignerKind::Recovery)
+    let (recovery_signer, recovery) = crate::signing::recovery_signer(list, &code, &project)?
         .ok_or_else(|| {
             AlienError::new(ErrorData::SigningFailed {
                 message: format!("That code isn't the recovery code of {project}"),
             })
-        })?
-        .clone();
+        })?;
+    let recovery_signer = recovery_signer.clone();
     let home = SigningHome::current()?;
     let (record, device) = home.device_or_create()?;
     let mut body = list.body.clone();
