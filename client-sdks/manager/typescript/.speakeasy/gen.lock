@@ -1,7 +1,7 @@
 lockVersion: 2.0.0
 id: 8940d7e8-6d5d-4ea9-9632-85457ecd75f0
 management:
-  docChecksum: 8f915d79725064edc41c0f8ccdf7d3e3
+  docChecksum: b016b94e03c5da61354576d2b89b410b
   docVersion: 1.0.0
   speakeasyVersion: 1.680.11
   generationVersion: 2.788.15
@@ -10,9 +10,9 @@ management:
   repoURL: https://github.com/alienplatform/alien.git
   repoSubDirectory: client-sdks/manager/typescript
 persistentEdits:
-  generation_id: 369bc5f1-e663-4bd0-9cd6-cee9c6de53e4
-  pristine_commit_hash: 0e7d18f440d8ead8c74248043fda10680e404dad
-  pristine_tree_hash: 2103adc7ac2b2206bf41446d279e35aa6183d029
+  generation_id: 1b093021-da2c-4c00-9488-278b945fc10b
+  pristine_commit_hash: ef0388872a6d4a482d3aec7f9bf40a612600a94e
+  pristine_tree_hash: 84fd4bfb393caeb868b4c5fc1ca2f5935c62085f
 features:
   typescript:
     additionalDependencies: 0.1.0
@@ -521,8 +521,8 @@ trackedFiles:
     pristine_git_object: b3b3ebfdae40405038f4e33fdeea80e51ceff948
   docs/models/customheartbeatdata.md:
     id: 7f3515868b9b
-    last_write_checksum: sha1:4f82fa07f78305b85a82416ac553101293596e3e
-    pristine_git_object: b709fb45579dc9da11975d2a5acd24306c60d26e
+    last_write_checksum: sha1:28f58ca2532b1eedac35d55b45541946a2c44462
+    pristine_git_object: ef139877c7c7c2c407d200d21503fea526e05f6e
   docs/models/customheartbeatstatus.md:
     id: b5b69745428c
     last_write_checksum: sha1:60fd2969a36d7082bf04d4b4c3b07752916986d6
@@ -2033,12 +2033,12 @@ trackedFiles:
     pristine_git_object: 522aa4a8eafb81952b74452e4c07aefd5c346fe0
   docs/models/resourceheartbeat.md:
     id: a11ea71a67e4
-    last_write_checksum: sha1:f9c0adbd6c5b0bc2fddc067abdd82beb3ba1be7b
-    pristine_git_object: eec5d48ae38a4df86cd5e14d12f6b23339633e49
+    last_write_checksum: sha1:46e83ac4f1c37d9619e5039babb4cf612cb75fbd
+    pristine_git_object: 21b89b32177255a1fc051e1830d429646a625e7c
   docs/models/resourceheartbeatdata.md:
     id: 98f7bd951885
-    last_write_checksum: sha1:fad99a60c85263f475ba63f48a0bc0c02ffebec5
-    pristine_git_object: 9566c3fd47019c99fd44006b36ea8116bbedfa09
+    last_write_checksum: sha1:7bfe4c99c9ead627e82fbf723226de39a8c02ebc
+    pristine_git_object: e21807fcc7b82a752dd97c14c1e38f6dcab8120f
   docs/models/resourceheartbeatdataai.md:
     id: 9fe7355b992f
     last_write_checksum: sha1:ce8c26cca9b1229e64d5583aaa56b20ba53a9201
@@ -2075,6 +2075,10 @@ trackedFiles:
     id: f9cc6ccd4cdd
     last_write_checksum: sha1:db2557637c3cb098384fbe43e637bbdbb198852d
     pristine_git_object: 0a3176edc19dbd25c078b851c85db202c086b5ec
+  docs/models/resourceheartbeatdatacustom.md:
+    id: 12fa07fbbf45
+    last_write_checksum: sha1:aa81f7fba546852ba93dc8c5d4e4576c16211795
+    pristine_git_object: 2e53afc1e21b07b0ebbb4a7f6ccf37a495fd524e
   docs/models/resourceheartbeatdatadaemon.md:
     id: 851a3dd337de
     last_write_checksum: sha1:ed3dccdfc255777874c6a958a439a3273dd2b74d
@@ -2127,10 +2131,6 @@ trackedFiles:
     id: 05dab155ff6e
     last_write_checksum: sha1:f61c82001694cc8c6e2b303e2da28fc7c61d2e8a
     pristine_git_object: 0b9c126ef72a483da07fd130f0324180f2feae9b
-  docs/models/resourceheartbeatdataunion.md:
-    id: 943692ca9ed5
-    last_write_checksum: sha1:9ef60e232eede31afeb68425bc7f4e49f996f54c
-    pristine_git_object: e94b182511c8dd97d4b10ea4694443d5eeea83d1
   docs/models/resourceheartbeatdatavault.md:
     id: 04ac8cc495ca
     last_write_checksum: sha1:22d8cfb10f8d29b2bc96483c58440fc2af6dbac3
@@ -3009,8 +3009,8 @@ trackedFiles:
     pristine_git_object: 5297d425e001731b41102f05010aa64b6d267dd1
   package.json:
     id: 7030d0b2f71b
-    last_write_checksum: sha1:8ed6e4ce61939082a7a16bd543f7668765cd7050
-    pristine_git_object: d61a9ca067c8dfbc80c8998066bc691d9900892e
+    last_write_checksum: sha1:25cc235387e83a0326fe194289c596b56eb0a5c0
+    pristine_git_object: a6b916f4252098bd32cbe8a8b4069d3ec26b2cc0
   src/core.ts:
     id: f431fdbcd144
     last_write_checksum: sha1:a3b94f76908a8f9a4857fea8aac869403adb797c
@@ -3953,8 +3953,8 @@ trackedFiles:
     pristine_git_object: 89518bfb8678ec100b59d9fba96fa46b7c1bc524
   src/models/index.ts:
     id: f93644b0f37e
-    last_write_checksum: sha1:aa09b4cada2041129f414a9cce5590f2436cb37a
-    pristine_git_object: 95b52d8bf98a7b00d920a0ad9d30fa9fbe9bef58
+    last_write_checksum: sha1:18af175b8e530d35cb4432f7cfafb21037dd2fb8
+    pristine_git_object: 3e8c40f63846c53896f1e02ce549d80963af2f17
   src/models/initialdesiredrelease.ts:
     id: 02797165f21e
     last_write_checksum: sha1:5648c16c94e5da50401460ee7fc7e42349f1d870
@@ -4749,12 +4749,12 @@ trackedFiles:
     pristine_git_object: 281fad9d9f9453b97d61057d689b1a69b15531e6
   src/models/resourceheartbeat.ts:
     id: 2df71c4ae0f7
-    last_write_checksum: sha1:017a43ea7f2227dce2683b47b4f2adf374eb5494
-    pristine_git_object: e544add1db5d66ee6423c15cde56586c025e03fc
-  src/models/resourceheartbeatdataunion.ts:
-    id: c85a1354a0af
-    last_write_checksum: sha1:ef4075efa88faed918ded17faa4cd4550c89bf6f
-    pristine_git_object: 6ccdc058023668fb20ab9236e9e34d029c2ac58b
+    last_write_checksum: sha1:9f41d5c65adcc790607dc848f8c6ae12954cefa1
+    pristine_git_object: 3ce8190075caae9a004a015695b8727848f61709
+  src/models/resourceheartbeatdata.ts:
+    id: f8fdb74d062f
+    last_write_checksum: sha1:4916c2f5720c15ac97c30588a210f5cb90f835b4
+    pristine_git_object: 95c745c7d0c01e33ae92abae683bab1182de3404
   src/models/resourcelifecycle.ts:
     id: 093073f38edb
     last_write_checksum: sha1:ab23b624440fce9cfa0d3971df6405b3c4ee3ac9

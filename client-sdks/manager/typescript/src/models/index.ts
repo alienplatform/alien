@@ -284,7 +284,7 @@ export * from "./resolvebindingresponse.js";
 export * from "./resolvependingchangerequest.js";
 export * from "./resourceentry.js";
 export * from "./resourceheartbeat.js";
-export * from "./resourceheartbeatdataunion.js";
+export * from "./resourceheartbeatdata.js";
 export * from "./resourcelifecycle.js";
 export * from "./resourceref.js";
 export * from "./resourcestatus.js";

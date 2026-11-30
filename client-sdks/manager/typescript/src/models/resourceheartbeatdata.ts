@@ -133,7 +133,7 @@ import {
 /**
  * The heartbeat of a resource whose type an extension defines.
  */
-export type ResourceHeartbeatData = {
+export type ResourceHeartbeatDataCustom = {
   data: CustomHeartbeatData;
   /**
    * The type of a resource an extension defines, such as `acme/dns-zone`.
@@ -415,7 +415,7 @@ export type ResourceHeartbeatDataStorage = {
   resourceType: ResourceTypeStorage;
 };
 
-export type ResourceHeartbeatDataUnion =
+export type ResourceHeartbeatData =
   | ResourceHeartbeatDataStorage
   | ResourceHeartbeatDataWorker
   | ResourceHeartbeatDataContainer
@@ -440,28 +440,30 @@ export type ResourceHeartbeatDataUnion =
   | ResourceHeartbeatDataAi
   | ResourceHeartbeatDataKey
   | ResourceHeartbeatDataSandbox
-  | ResourceHeartbeatData;
+  | ResourceHeartbeatDataCustom;
 
 /** @internal */
-export type ResourceHeartbeatData$Outbound = {
+export type ResourceHeartbeatDataCustom$Outbound = {
   data: CustomHeartbeatData$Outbound;
   resourceType: string;
 };
 
 /** @internal */
-export const ResourceHeartbeatData$outboundSchema: z.ZodType<
-  ResourceHeartbeatData$Outbound,
-  ResourceHeartbeatData
+export const ResourceHeartbeatDataCustom$outboundSchema: z.ZodType<
+  ResourceHeartbeatDataCustom$Outbound,
+  ResourceHeartbeatDataCustom
 > = z.object({
   data: CustomHeartbeatData$outboundSchema,
   resourceType: z.string(),
 });
 
-export function resourceHeartbeatDataToJSON(
-  resourceHeartbeatData: ResourceHeartbeatData,
+export function resourceHeartbeatDataCustomToJSON(
+  resourceHeartbeatDataCustom: ResourceHeartbeatDataCustom,
 ): string {
   return JSON.stringify(
-    ResourceHeartbeatData$outboundSchema.parse(resourceHeartbeatData),
+    ResourceHeartbeatDataCustom$outboundSchema.parse(
+      resourceHeartbeatDataCustom,
+    ),
   );
 }
 
@@ -1180,7 +1182,7 @@ export function resourceHeartbeatDataStorageToJSON(
 }
 
 /** @internal */
-export type ResourceHeartbeatDataUnion$Outbound =
+export type ResourceHeartbeatData$Outbound =
   | ResourceHeartbeatDataStorage$Outbound
   | ResourceHeartbeatDataWorker$Outbound
   | ResourceHeartbeatDataContainer$Outbound
@@ -1205,12 +1207,12 @@ export type ResourceHeartbeatDataUnion$Outbound =
   | ResourceHeartbeatDataAi$Outbound
   | ResourceHeartbeatDataKey$Outbound
   | ResourceHeartbeatDataSandbox$Outbound
-  | ResourceHeartbeatData$Outbound;
+  | ResourceHeartbeatDataCustom$Outbound;
 
 /** @internal */
-export const ResourceHeartbeatDataUnion$outboundSchema: z.ZodType<
-  ResourceHeartbeatDataUnion$Outbound,
-  ResourceHeartbeatDataUnion
+export const ResourceHeartbeatData$outboundSchema: z.ZodType<
+  ResourceHeartbeatData$Outbound,
+  ResourceHeartbeatData
 > = z.union([
   z.lazy(() => ResourceHeartbeatDataStorage$outboundSchema),
   z.lazy(() => ResourceHeartbeatDataWorker$outboundSchema),
@@ -1238,13 +1240,13 @@ export const ResourceHeartbeatDataUnion$outboundSchema: z.ZodType<
   z.lazy(() => ResourceHeartbeatDataAi$outboundSchema),
   z.lazy(() => ResourceHeartbeatDataKey$outboundSchema),
   z.lazy(() => ResourceHeartbeatDataSandbox$outboundSchema),
-  z.lazy(() => ResourceHeartbeatData$outboundSchema),
+  z.lazy(() => ResourceHeartbeatDataCustom$outboundSchema),
 ]);
 
-export function resourceHeartbeatDataUnionToJSON(
-  resourceHeartbeatDataUnion: ResourceHeartbeatDataUnion,
+export function resourceHeartbeatDataToJSON(
+  resourceHeartbeatData: ResourceHeartbeatData,
 ): string {
   return JSON.stringify(
-    ResourceHeartbeatDataUnion$outboundSchema.parse(resourceHeartbeatDataUnion),
+    ResourceHeartbeatData$outboundSchema.parse(resourceHeartbeatData),
   );
 }

@@ -7,11 +7,18 @@ import { CustomHeartbeatData } from "@alienplatform/manager-api/models";
 
 let value: CustomHeartbeatData = {
   status: {
-    collectionIssues: [],
-    health: "unknown",
-    lifecycle: "failed",
+    collectionIssues: [
+      {
+        message: "<value>",
+        reason: "not-installed",
+        severity: "error",
+        source: "<value>",
+      },
+    ],
+    health: "unhealthy",
+    lifecycle: "deleting",
     partial: false,
-    stale: true,
+    stale: false,
   },
 };
 ```

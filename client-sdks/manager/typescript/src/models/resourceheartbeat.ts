@@ -14,10 +14,10 @@ import {
   RawHeartbeatSnippet$outboundSchema,
 } from "./rawheartbeatsnippet.js";
 import {
-  ResourceHeartbeatDataUnion,
-  ResourceHeartbeatDataUnion$Outbound,
-  ResourceHeartbeatDataUnion$outboundSchema,
-} from "./resourceheartbeatdataunion.js";
+  ResourceHeartbeatData,
+  ResourceHeartbeatData$Outbound,
+  ResourceHeartbeatData$outboundSchema,
+} from "./resourceheartbeatdata.js";
 
 export type ResourceHeartbeat = {
   backend: HeartbeatBackend;
@@ -25,7 +25,7 @@ export type ResourceHeartbeat = {
    * Represents the target cloud platform.
    */
   controllerPlatform: PlatformEnum;
-  data: ResourceHeartbeatDataUnion;
+  data: ResourceHeartbeatData;
   deploymentId?: string | null | undefined;
   observedAt: Date;
   raw: Array<RawHeartbeatSnippet>;
@@ -46,7 +46,7 @@ export type ResourceHeartbeat = {
 export type ResourceHeartbeat$Outbound = {
   backend: string;
   controllerPlatform: string;
-  data: ResourceHeartbeatDataUnion$Outbound;
+  data: ResourceHeartbeatData$Outbound;
   deploymentId?: string | null | undefined;
   observedAt: string;
   raw: Array<RawHeartbeatSnippet$Outbound>;
@@ -61,7 +61,7 @@ export const ResourceHeartbeat$outboundSchema: z.ZodType<
 > = z.object({
   backend: HeartbeatBackend$outboundSchema,
   controllerPlatform: PlatformEnum$outboundSchema,
-  data: ResourceHeartbeatDataUnion$outboundSchema,
+  data: ResourceHeartbeatData$outboundSchema,
   deploymentId: z.nullable(z.string()).optional(),
   observedAt: z.date().transform(v => v.toISOString()),
   raw: z.array(RawHeartbeatSnippet$outboundSchema),
