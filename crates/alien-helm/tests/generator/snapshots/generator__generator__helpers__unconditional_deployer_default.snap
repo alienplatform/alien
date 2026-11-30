@@ -248,6 +248,10 @@ airgapped:
   # Public key (ed25519:...) bundles must be signed with. Set by the first
   # `sync --trusted-key` of the deploy CLI, and checked on every later one.
   bundleSigningKey: ""
+  # The vendor's bundle key chain, once a bundle has carried it. Set and
+  # extended by the deploy CLI's `sync`; from then on it decides which keys
+  # bundles must be signed with.
+  bundleKeys: []
 
 clusterBootstrap:
   metricsServer:
@@ -427,6 +431,27 @@ postgres: {}
     "airgapped": {
       "additionalProperties": false,
       "properties": {
+        "bundleKeys": {
+          "items": {
+            "properties": {
+              "payload": {
+                "type": "string"
+              },
+              "signatures": {
+                "items": {
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "payload",
+              "signatures"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
         "bundleSigningKey": {
           "type": "string"
         },
