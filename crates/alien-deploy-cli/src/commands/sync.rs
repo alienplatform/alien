@@ -1204,9 +1204,12 @@ async fn download_update(
     let selection_hash = hex::encode(Sha256::digest(&selection));
     let pending = by_sequence(&folder.join(TO_SITE), Some(BUNDLE_EXTENSION))?;
     let mut already_carried = None;
+    // Whether the manager signs with a key chain, asked only when a pending
+    // bundle carries none.
+    let mut manager_has_chain = None;
     for (_, path) in &pending {
-        let manifest = match pending_manifest(path) {
-            Ok(manifest) => manifest,
+        let (manifest, carries_chain) = match pending_manifest(path) {
+            Ok(found) => found,
             Err(error) => {
                 eprintln!(
                     "Cannot reuse pending bundle {}: {error}. Downloading a replacement if needed.",
@@ -1226,6 +1229,27 @@ async fn download_update(
             // --full replaces a pending bundle that left layers out.
             && (!full || manifest.omitted_blobs.is_empty())
         {
+            if !carries_chain {
+                let has_chain = match manager_has_chain {
+                    Some(known) => known,
+                    None => {
+                        let info: serde_json::Value =
+                            manager_get(manager, &token.token, "/v1/manager").await?;
+                        let known = info["bundleKeyChain"].is_array();
+                        manager_has_chain = Some(known);
+                        known
+                    }
+                };
+                // An older alien-deploy made it: a site that trusts the
+                // manager's key chain would refuse it.
+                if has_chain {
+                    println!(
+                        "Replacing {}: it carries no bundle key chain.",
+                        path.display()
+                    );
+                    continue;
+                }
+            }
             already_carried = Some(path);
             break;
         }
@@ -1496,8 +1520,9 @@ fn signed_manifest_of(answer: &serde_json::Value, sent: Vec<u8>) -> Result<(Vec<
     Ok((returned, signature.to_string()))
 }
 
-/// Read metadata without extracting or scanning image blobs in the tar file.
-fn pending_manifest(path: &Path) -> Result<BundleManifest> {
+/// Read metadata without extracting or scanning image blobs in the tar file,
+/// and whether the manifest carries the manager's key chain.
+fn pending_manifest(path: &Path) -> Result<(BundleManifest, bool)> {
     let file = std::fs::File::open(path)
         .into_alien_error()
         .context(config_error("opening the pending bundle"))?;
@@ -1518,9 +1543,16 @@ fn pending_manifest(path: &Path) -> Result<BundleManifest> {
             .filter(|part| *part != std::path::Component::CurDir)
             .eq(Path::new(airgap::MANIFEST_FILE).components())
         {
-            return serde_json::from_reader(entry)
+            let value: serde_json::Value = serde_json::from_reader(entry)
                 .into_alien_error()
-                .context(config_error("parsing the pending manifest"));
+                .context(config_error("parsing the pending manifest"))?;
+            let carries_chain = value
+                .get(alien_core::bundle_signature::SIGNED_FIELD)
+                .is_some();
+            let manifest = serde_json::from_value(value)
+                .into_alien_error()
+                .context(config_error("parsing the pending manifest"))?;
+            return Ok((manifest, carries_chain));
         }
     }
     Err(AlienError::new(config_error(
@@ -8192,16 +8224,101 @@ stringData:
         ack: i64,
         omitted: &[&str],
     ) {
+        pending_test_bundle_with(path, target, ack, omitted, true);
+    }
+
+    /// A pending bundle; `chain` says whether the manager's key chain signed
+    /// it, as this build writes it, or not, as an older alien-deploy did.
+    fn pending_test_bundle_with(
+        path: &Path,
+        target: &serde_json::Value,
+        ack: i64,
+        omitted: &[&str],
+        chain: bool,
+    ) {
         let dir = tempfile::tempdir().unwrap();
-        let manifest = serde_json::json!({
+        let mut manifest = serde_json::json!({
             "formatVersion": 1, "deploymentId": "dep_1", "deploymentName": "site",
             "releaseId": target["releaseInfo"]["releaseId"], "sequence": 2,
             "createdAt": "now", "stackId": "app", "chart": "chart/app.tgz",
             "images": [], "chartImages": {}, "telemetryAck": ack, "omittedBlobs": omitted,
             "files": {"target.json": hex::encode(Sha256::digest(serde_json::to_vec_pretty(target).unwrap()))}
         });
+        if chain {
+            manifest[alien_core::bundle_signature::SIGNED_FIELD] = serde_json::json!({});
+        }
         std::fs::write(dir.path().join(airgap::MANIFEST_FILE), manifest.to_string()).unwrap();
         airgap::pack(dir.path(), path).unwrap();
+    }
+
+    /// A site that trusts the manager's key chain refuses a bundle an older
+    /// alien-deploy downloaded, and tells the admin to download it again with
+    /// a current one: that download must replace the pending bundle rather
+    /// than call it already in the folder.
+    #[tokio::test]
+    async fn a_pending_update_without_the_key_chain_is_replaced_when_the_manager_has_one() {
+        let target = serde_json::json!({
+            "releaseInfo": {"releaseId": "rel_new", "stack": {"id": "app"}}
+        });
+        for (bundle_chain, manager_chain, downloads) in [
+            (false, true, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let server = MockServer::start_async().await;
+            server
+                .mock_async(|when, then| {
+                    when.method(GET).path("/v1/deployments/dep_1/target");
+                    then.status(200).json_body(target.clone());
+                })
+                .await;
+            let info = server
+                .mock_async(|when, then| {
+                    when.method(GET).path("/v1/manager");
+                    then.status(200).json_body(if manager_chain {
+                        serde_json::json!({"bundleKeyChain": [{"payload": "", "signatures": []}]})
+                    } else {
+                        serde_json::json!({})
+                    });
+                })
+                .await;
+            let sources = server
+                .mock_async(|when, then| {
+                    when.method(GET)
+                        .path("/v1/deployments/dep_1/bundle-sources");
+                    then.status(503).body("download reached");
+                })
+                .await;
+            let folder = tempfile::tempdir().unwrap();
+            let pending = folder.path().join(TO_SITE).join("2-rel_new.bundle");
+            std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+            pending_test_bundle_with(&pending, &target, 0, &[], bundle_chain);
+            let mut site = SiteState {
+                deployment_id: "dep_1".into(),
+                ..Default::default()
+            };
+
+            let result = download_update(
+                folder.path(),
+                &mut site,
+                &access(&server),
+                false,
+                false,
+                &[],
+            )
+            .await;
+
+            let case = format!("bundle chain {bundle_chain}, manager chain {manager_chain}");
+            if downloads {
+                result.expect_err("the replacement download reaches bundle-sources");
+                sources.assert_hits_async(1).await;
+            } else {
+                result.unwrap_or_else(|error| panic!("{case}: reused, got {error:?}"));
+                sources.assert_hits_async(0).await;
+            }
+            // The manager is asked only about a bundle without the chain.
+            info.assert_hits_async(usize::from(!bundle_chain)).await;
+        }
     }
 
     /// `--full` is the recovery when a site registry lacks a layer an update

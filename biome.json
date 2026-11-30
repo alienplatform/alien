@@ -22,6 +22,7 @@
       "!crates/alien-infra/src/step_protocol/wasm/gcp_apis.json",
       "!crates/alien-stack-toml/tests/fixtures/*/expected.json",
       "!crates/alien-signing/tests/vectors",
+      "!crates/alien-manager/tests/fixtures/airgap",
       "!examples/custom-operations/metadata.json",
       "!**/shim.mjs",
       "!**/target",

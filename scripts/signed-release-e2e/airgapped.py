@@ -76,8 +76,8 @@ class AirgapSuite(connected.Suite):
         super().down()
         run(["docker", "buildx", "rm", "--force", BUILDER], check=False)
 
-    def cli_env(self):
-        return {**super().cli_env(), "BUILDX_BUILDER": BUILDER}
+    def cli_env(self, who="alice"):
+        return {**super().cli_env(who), "BUILDX_BUILDER": BUILDER}
 
     # ── The two machines ─────────────────────────────────────────────────
 
@@ -205,7 +205,8 @@ class AirgapSuite(connected.Suite):
         waits = self.releases
         self.releases = []
         try:
-            return super().release(message, signed)
+            # CI signs; a machine nobody trusts makes an unsigned release.
+            return super().release(message, who="ci" if signed else "stranger")
         finally:
             self.releases = waits + self.releases
 
