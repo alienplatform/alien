@@ -3355,131 +3355,6 @@
           }
         }
       },
-      "AmbientAiBinding": {
-        "oneOf": [
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/BedrockAiBinding",
-                "description": "AWS Bedrock, signed with the workload's AWS credential chain."
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "bedrock"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "AWS Bedrock, signed with the workload's AWS credential chain."
-          }
-        ],
-        "description": "A managed cloud AI service the workload reaches with its ambient identity. The installer owns\nthe identity and its permissions; Alien grants nothing for it."
-      },
-      "ArtifactRegistryBinding": {
-        "oneOf": [
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/EcrArtifactRegistryBinding",
-                "description": "AWS ECR (Elastic Container Registry)"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "ecr"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "AWS ECR (Elastic Container Registry)"
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/AcrArtifactRegistryBinding",
-                "description": "Azure Container Registry"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "acr"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Azure Container Registry"
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/GarArtifactRegistryBinding",
-                "description": "Google Artifact Registry"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "gar"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Google Artifact Registry"
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/LocalArtifactRegistryBinding",
-                "description": "Local container registry"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "local"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Local container registry"
-          }
-        ],
-        "description": "Service-type based artifact registry binding that supports multiple registry providers"
-      },
       "ArtifactRegistryHeartbeatData": {
         "oneOf": [
           {
@@ -9025,19 +8900,6 @@
           "tcp"
         ]
       },
-      "ExternalAi": {
-        "oneOf": [
-          {
-            "$ref": "#/components/schemas/AmbientAiBinding",
-            "description": "A managed cloud AI service reached with the workload's own identity."
-          },
-          {
-            "$ref": "#/components/schemas/ExternalAiBinding",
-            "description": "A provider reached with a key the installer supplies."
-          }
-        ],
-        "description": "What an installer supplies for an AI resource with an external binding.\n\nTwo inputs, told apart by whether the JSON carries a `service` tag (other than `external-ai`):\n- `{ \"provider\", \"apiKey\" }` — BYO key (the original input; stored deployments and Helm values\n  carry it, so it parses exactly as before). `{ \"service\": \"external-ai\", \"provider\",\n  \"apiKey\" }` also parses, as it did before the cloud-identity form existed.\n- `{ \"service\": \"bedrock\", \"region\" }` — the cloud's own AI service, called with the workload's\n  ambient identity (for example an EKS pod's IRSA role). No key, no Secret.\n\nThe cloud-identity form needs the pod to have its own AWS identity: on Kubernetes, an IRSA role\non the service account (or an EKS Pod Identity association) with `bedrock:InvokeModel` and\n`bedrock:InvokeModelWithResponseStream`. Without one the gateway refuses to sign and never uses\nthe node's role. The `region` must be a plain AWS region name such as `us-east-1`.\n\nAccess is not checked at install time (the setup credentials cannot speak for the pod's role):\nit is checked on the first call, and a model the role cannot use fails with\n`provider_access_unavailable`.\n\nUntagged, because the BYO-key input has no tag and must keep parsing unchanged. The two shapes\ncannot overlap: the ambient one requires `service`, the key one requires `provider` and `apiKey`.\n`Deserialize` is hand-written (see below) so a typo gets an error naming both accepted forms, and\nso an ambient input carrying an unused key such as `apiKey` is refused instead of dropped."
-      },
       "ExternalAiBinding": {
         "type": "object",
         "description": "External AI provider binding configuration (BYO-key).\n\nThe operator-supplied secret rides inside the binding via\n`BindingValue<String>`, so it is a literal on cloud platforms and gains\nKubernetes SecretRef resolution for free (`extract_binding_secrets` walks\nthe binding JSON for `secretRef`).",
@@ -9085,8 +8947,27 @@
           {
             "allOf": [
               {
-                "$ref": "#/components/schemas/StorageBinding",
-                "description": "External storage binding (S3-compatible, GCS, Blob Storage)"
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/S3StorageBinding",
+                    "description": "AWS S3"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "s3"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "AWS S3"
               },
               {
                 "type": "object",
@@ -9103,13 +8984,158 @@
                 }
               }
             ],
-            "description": "External storage binding (S3-compatible, GCS, Blob Storage)"
+            "description": "External storage binding (S3-compatible, GCS, Blob Storage): AWS S3"
           },
           {
             "allOf": [
               {
-                "$ref": "#/components/schemas/QueueBinding",
-                "description": "External queue binding (Kafka, SQS, etc.)"
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/BlobStorageBinding",
+                    "description": "Azure Blob Storage"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "blob"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Azure Blob Storage"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "storage"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External storage binding (S3-compatible, GCS, Blob Storage): Azure Blob Storage"
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/GcsStorageBinding",
+                    "description": "Google Cloud Storage"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "gcs"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Google Cloud Storage"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "storage"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External storage binding (S3-compatible, GCS, Blob Storage): Google Cloud Storage"
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/LocalStorageBinding",
+                    "description": "Local filesystem storage"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "local-storage"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Local filesystem storage"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "storage"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External storage binding (S3-compatible, GCS, Blob Storage): Local filesystem storage"
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/SqsQueueBinding",
+                    "description": "AWS SQS binding"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "sqs"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "AWS SQS binding"
               },
               {
                 "type": "object",
@@ -9126,13 +9152,200 @@
                 }
               }
             ],
-            "description": "External queue binding (Kafka, SQS, etc.)"
+            "description": "External queue binding (Kafka, SQS, etc.): AWS SQS binding"
           },
           {
             "allOf": [
               {
-                "$ref": "#/components/schemas/KvBinding",
-                "description": "External KV binding (Redis, etc.)"
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/PubSubQueueBinding",
+                    "description": "GCP Pub/Sub binding"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "pubsub"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "GCP Pub/Sub binding"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "queue"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External queue binding (Kafka, SQS, etc.): GCP Pub/Sub binding"
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/ServiceBusQueueBinding",
+                    "description": "Azure Service Bus binding"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "servicebus"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Azure Service Bus binding"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "queue"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External queue binding (Kafka, SQS, etc.): Azure Service Bus binding"
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/LocalQueueBinding",
+                    "description": "Local development queue binding"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "local-queue"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Local development queue binding"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "queue"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External queue binding (Kafka, SQS, etc.): Local development queue binding"
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/LocalHttpQueueBinding",
+                    "description": "Manager-owned local queue, accessed directly over HTTP."
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "local-queue-http"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Manager-owned local queue, accessed directly over HTTP."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "queue"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External queue binding (Kafka, SQS, etc.): Manager-owned local queue, accessed directly over HTTP."
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/DynamodbKvBinding",
+                    "description": "AWS DynamoDB binding"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "dynamodb"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "AWS DynamoDB binding"
               },
               {
                 "type": "object",
@@ -9149,13 +9362,200 @@
                 }
               }
             ],
-            "description": "External KV binding (Redis, etc.)"
+            "description": "External KV binding (Redis, etc.): AWS DynamoDB binding"
           },
           {
             "allOf": [
               {
-                "$ref": "#/components/schemas/ArtifactRegistryBinding",
-                "description": "External artifact registry binding (OCI registry)"
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/FirestoreKvBinding",
+                    "description": "GCP Firestore binding"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "firestore"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "GCP Firestore binding"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "kv"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External KV binding (Redis, etc.): GCP Firestore binding"
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/TableStorageKvBinding",
+                    "description": "Azure Table Storage binding"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "tablestorage"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Azure Table Storage binding"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "kv"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External KV binding (Redis, etc.): Azure Table Storage binding"
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/RedisKvBinding",
+                    "description": "Redis binding (for Kubernetes/local)"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "redis"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Redis binding (for Kubernetes/local)"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "kv"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External KV binding (Redis, etc.): Redis binding (for Kubernetes/local)"
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/LocalKvBinding",
+                    "description": "Local development KV (for testing)"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "local-kv"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Local development KV (for testing)"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "kv"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External KV binding (Redis, etc.): Local development KV (for testing)"
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/EcrArtifactRegistryBinding",
+                    "description": "AWS ECR (Elastic Container Registry)"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "ecr"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "AWS ECR (Elastic Container Registry)"
               },
               {
                 "type": "object",
@@ -9172,13 +9572,158 @@
                 }
               }
             ],
-            "description": "External artifact registry binding (OCI registry)"
+            "description": "External artifact registry binding (OCI registry): AWS ECR (Elastic Container Registry)"
           },
           {
             "allOf": [
               {
-                "$ref": "#/components/schemas/VaultBinding",
-                "description": "External vault binding (HashiCorp Vault, etc.)"
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/AcrArtifactRegistryBinding",
+                    "description": "Azure Container Registry"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "acr"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Azure Container Registry"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "artifact_registry"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External artifact registry binding (OCI registry): Azure Container Registry"
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/GarArtifactRegistryBinding",
+                    "description": "Google Artifact Registry"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "gar"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Google Artifact Registry"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "artifact_registry"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External artifact registry binding (OCI registry): Google Artifact Registry"
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/LocalArtifactRegistryBinding",
+                    "description": "Local container registry"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "local"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Local container registry"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "artifact_registry"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External artifact registry binding (OCI registry): Local container registry"
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/ParameterStoreVaultBinding",
+                    "description": "AWS SSM Parameter Store binding (SecureString)"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "parameter-store"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "AWS SSM Parameter Store binding (SecureString)"
               },
               {
                 "type": "object",
@@ -9195,7 +9740,175 @@
                 }
               }
             ],
-            "description": "External vault binding (HashiCorp Vault, etc.)"
+            "description": "External vault binding (HashiCorp Vault, etc.): AWS SSM Parameter Store binding (SecureString)"
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/SecretManagerVaultBinding",
+                    "description": "GCP Secret Manager binding"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "secret-manager"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "GCP Secret Manager binding"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "vault"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External vault binding (HashiCorp Vault, etc.): GCP Secret Manager binding"
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/KeyVaultBinding",
+                    "description": "Azure Key Vault binding"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "key-vault"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Azure Key Vault binding"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "vault"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External vault binding (HashiCorp Vault, etc.): Azure Key Vault binding"
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/KubernetesSecretVaultBinding",
+                    "description": "Kubernetes Secrets binding (native K8s secret storage)"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "kubernetes-secret"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Kubernetes Secrets binding (native K8s secret storage)"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "vault"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External vault binding (HashiCorp Vault, etc.): Kubernetes Secrets binding (native K8s secret storage)"
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/LocalVaultBinding",
+                    "description": "Local development vault"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "local-vault"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Local development vault"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "vault"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External vault binding (HashiCorp Vault, etc.): Local development vault"
           },
           {
             "allOf": [
@@ -9223,8 +9936,27 @@
           {
             "allOf": [
               {
-                "$ref": "#/components/schemas/PostgresBinding",
-                "description": "External Postgres binding (operator-provided / BYO database)"
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/AuroraPostgresBinding",
+                    "description": "AWS Aurora Serverless v2 (cluster endpoint + secret ARN)."
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "aurora"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "AWS Aurora Serverless v2 (cluster endpoint + secret ARN)."
               },
               {
                 "type": "object",
@@ -9241,13 +9973,242 @@
                 }
               }
             ],
-            "description": "External Postgres binding (operator-provided / BYO database)"
+            "description": "External Postgres binding (operator-provided / BYO database): AWS Aurora Serverless v2 (cluster endpoint + secret ARN)."
           },
           {
             "allOf": [
               {
-                "$ref": "#/components/schemas/RedisBinding",
-                "description": "External Redis binding (operator-provided Redis-compatible server)"
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/AuroraPostgresBinding",
+                    "description": "Aurora-managed JSON credentials. Separate tag makes older readers reject\nthis binding rather than treating the JSON document as a raw password."
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "aurora-managed"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Aurora-managed JSON credentials. Separate tag makes older readers reject\nthis binding rather than treating the JSON document as a raw password."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "postgres"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External Postgres binding (operator-provided / BYO database): Aurora-managed JSON credentials. Separate tag makes older readers reject\nthis binding rather than treating the JSON document as a raw password."
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/CloudSqlPostgresBinding",
+                    "description": "GCP Cloud SQL (host + secret name)."
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "cloud-sql"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "GCP Cloud SQL (host + secret name)."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "postgres"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External Postgres binding (operator-provided / BYO database): GCP Cloud SQL (host + secret name)."
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/FlexibleServerPostgresBinding",
+                    "description": "Azure Database for PostgreSQL — Flexible Server (host + secret URI)."
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "flexible-server"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Azure Database for PostgreSQL — Flexible Server (host + secret URI)."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "postgres"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External Postgres binding (operator-provided / BYO database): Azure Database for PostgreSQL — Flexible Server (host + secret URI)."
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/ExternalPostgresBinding",
+                    "description": "Operator-provided / BYO database (Kubernetes, on-prem, or cloud override)."
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "external"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Operator-provided / BYO database (Kubernetes, on-prem, or cloud override)."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "postgres"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External Postgres binding (operator-provided / BYO database): Operator-provided / BYO database (Kubernetes, on-prem, or cloud override)."
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/LocalPostgresBinding",
+                    "description": "Local embedded Postgres process."
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "local-postgres"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Local embedded Postgres process."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "postgres"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External Postgres binding (operator-provided / BYO database): Local embedded Postgres process."
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/ElastiCacheRedisBinding",
+                    "description": "AWS ElastiCache for Valkey (primary endpoint + AUTH token secret ARN)."
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "elasticache"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "AWS ElastiCache for Valkey (primary endpoint + AUTH token secret ARN)."
               },
               {
                 "type": "object",
@@ -9264,13 +10225,200 @@
                 }
               }
             ],
-            "description": "External Redis binding (operator-provided Redis-compatible server)"
+            "description": "External Redis binding (operator-provided Redis-compatible server): AWS ElastiCache for Valkey (primary endpoint + AUTH token secret ARN)."
           },
           {
             "allOf": [
               {
-                "$ref": "#/components/schemas/ExternalAi",
-                "description": "External AI binding: a BYO-key provider (OpenAI/Anthropic, etc.) or a cloud AI service\nreached with the workload's own identity (Bedrock)"
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/MemorystoreRedisBinding",
+                    "description": "GCP Memorystore for Valkey (PSC address + CA + secret name)."
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "memorystore"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "GCP Memorystore for Valkey (PSC address + CA + secret name)."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "redis"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External Redis binding (operator-provided Redis-compatible server): GCP Memorystore for Valkey (PSC address + CA + secret name)."
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/AzureManagedRedisBinding",
+                    "description": "Azure Managed Redis (private endpoint host + database resource ID)."
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "azure-managed-redis"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Azure Managed Redis (private endpoint host + database resource ID)."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "redis"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External Redis binding (operator-provided Redis-compatible server): Azure Managed Redis (private endpoint host + database resource ID)."
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/ExternalRedisBinding",
+                    "description": "Operator-provided server (Kubernetes, on-prem, or cloud override)."
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "external"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Operator-provided server (Kubernetes, on-prem, or cloud override)."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "redis"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External Redis binding (operator-provided Redis-compatible server): Operator-provided server (Kubernetes, on-prem, or cloud override)."
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/LocalRedisBinding",
+                    "description": "Local Valkey container."
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "local-redis"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "Local Valkey container."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "redis"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External Redis binding (operator-provided Redis-compatible server): Local Valkey container."
+          },
+          {
+            "allOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/BedrockAiBinding",
+                    "description": "AWS Bedrock, signed with the workload's AWS credential chain."
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "service"
+                    ],
+                    "properties": {
+                      "service": {
+                        "type": "string",
+                        "enum": [
+                          "bedrock"
+                        ]
+                      }
+                    }
+                  }
+                ],
+                "description": "AWS Bedrock, signed with the workload's AWS credential chain."
               },
               {
                 "type": "object",
@@ -9287,7 +10435,30 @@
                 }
               }
             ],
-            "description": "External AI binding: a BYO-key provider (OpenAI/Anthropic, etc.) or a cloud AI service\nreached with the workload's own identity (Bedrock)"
+            "description": "External AI binding: a BYO-key provider (OpenAI/Anthropic, etc.) or a cloud AI service reached with the workload's own identity (Bedrock): AWS Bedrock, signed with the workload's AWS credential chain."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ExternalAiBinding",
+                "description": "A provider reached with a key the installer supplies."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "ai"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "External AI binding: a BYO-key provider (OpenAI/Anthropic, etc.) or a cloud AI service reached with the workload's own identity (Bedrock): A provider reached with a key the installer supplies."
           },
           {
             "$ref": "#/components/schemas/CustomExternalBinding"
@@ -12674,126 +13845,6 @@
           }
         }
       },
-      "KvBinding": {
-        "oneOf": [
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/DynamodbKvBinding",
-                "description": "AWS DynamoDB binding"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "dynamodb"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "AWS DynamoDB binding"
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/FirestoreKvBinding",
-                "description": "GCP Firestore binding"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "firestore"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "GCP Firestore binding"
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/TableStorageKvBinding",
-                "description": "Azure Table Storage binding"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "tablestorage"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Azure Table Storage binding"
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/RedisKvBinding",
-                "description": "Redis binding (for Kubernetes/local)"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "redis"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Redis binding (for Kubernetes/local)"
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/LocalKvBinding",
-                "description": "Local development KV (for testing)"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "local-kv"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Local development KV (for testing)"
-          }
-        ],
-        "description": "Represents a KV binding for key-value storage across platforms"
-      },
       "KvHeartbeatData": {
         "oneOf": [
           {
@@ -13433,7 +14484,8 @@
             "$ref": "#/components/schemas/BindingValue_String"
           },
           "password": {
-            "type": "string"
+            "type": "string",
+            "example": "<password>"
           },
           "port": {
             "$ref": "#/components/schemas/BindingValue_u16"
@@ -13522,7 +14574,8 @@
             "$ref": "#/components/schemas/BindingValue_String"
           },
           "password": {
-            "type": "string"
+            "type": "string",
+            "example": "<password>"
           },
           "port": {
             "$ref": "#/components/schemas/BindingValue_u16"
@@ -15437,149 +16490,6 @@
           }
         }
       },
-      "PostgresBinding": {
-        "oneOf": [
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/AuroraPostgresBinding",
-                "description": "AWS Aurora Serverless v2 (cluster endpoint + secret ARN)."
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "aurora"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "AWS Aurora Serverless v2 (cluster endpoint + secret ARN)."
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/AuroraPostgresBinding",
-                "description": "Aurora-managed JSON credentials. Separate tag makes older readers reject\nthis binding rather than treating the JSON document as a raw password."
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "aurora-managed"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Aurora-managed JSON credentials. Separate tag makes older readers reject\nthis binding rather than treating the JSON document as a raw password."
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/CloudSqlPostgresBinding",
-                "description": "GCP Cloud SQL (host + secret name)."
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "cloud-sql"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "GCP Cloud SQL (host + secret name)."
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/FlexibleServerPostgresBinding",
-                "description": "Azure Database for PostgreSQL — Flexible Server (host + secret URI)."
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "flexible-server"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Azure Database for PostgreSQL — Flexible Server (host + secret URI)."
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ExternalPostgresBinding",
-                "description": "Operator-provided / BYO database (Kubernetes, on-prem, or cloud override)."
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "external"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Operator-provided / BYO database (Kubernetes, on-prem, or cloud override)."
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/LocalPostgresBinding",
-                "description": "Local embedded Postgres process."
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "local-postgres"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Local embedded Postgres process."
-          }
-        ],
-        "description": "Connection details for a Postgres database, one variant per backend."
-      },
       "PostgresHeartbeatData": {
         "oneOf": [
           {
@@ -16015,126 +16925,6 @@
           }
         }
       },
-      "QueueBinding": {
-        "oneOf": [
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/SqsQueueBinding",
-                "description": "AWS SQS binding"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "sqs"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "AWS SQS binding"
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/PubSubQueueBinding",
-                "description": "GCP Pub/Sub binding"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "pubsub"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "GCP Pub/Sub binding"
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ServiceBusQueueBinding",
-                "description": "Azure Service Bus binding"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "servicebus"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Azure Service Bus binding"
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/LocalQueueBinding",
-                "description": "Local development queue binding"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "local-queue"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Local development queue binding"
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/LocalHttpQueueBinding",
-                "description": "Manager-owned local queue, accessed directly over HTTP."
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "local-queue-http"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Manager-owned local queue, accessed directly over HTTP."
-          }
-        ],
-        "description": "Binding parameters for Queue at runtime or in templates."
-      },
       "QueueHeartbeatData": {
         "oneOf": [
           {
@@ -16413,126 +17203,6 @@
             "type": "boolean"
           }
         }
-      },
-      "RedisBinding": {
-        "oneOf": [
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ElastiCacheRedisBinding",
-                "description": "AWS ElastiCache for Valkey (primary endpoint + AUTH token secret ARN)."
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "elasticache"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "AWS ElastiCache for Valkey (primary endpoint + AUTH token secret ARN)."
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/MemorystoreRedisBinding",
-                "description": "GCP Memorystore for Valkey (PSC address + CA + secret name)."
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "memorystore"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "GCP Memorystore for Valkey (PSC address + CA + secret name)."
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/AzureManagedRedisBinding",
-                "description": "Azure Managed Redis (private endpoint host + database resource ID)."
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "azure-managed-redis"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Azure Managed Redis (private endpoint host + database resource ID)."
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ExternalRedisBinding",
-                "description": "Operator-provided server (Kubernetes, on-prem, or cloud override)."
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "external"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Operator-provided server (Kubernetes, on-prem, or cloud override)."
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/LocalRedisBinding",
-                "description": "Local Valkey container."
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "local-redis"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Local Valkey container."
-          }
-        ],
-        "description": "Connection details for a Redis-compatible server, one variant per backend.\n\nService tags are unique across all binding enums (serde dispatches on\n`service` alone), so the key-value store's `redis` tag is not reused."
       },
       "RedisHeartbeatData": {
         "oneOf": [
@@ -18744,6 +19414,7 @@
           },
           {
             "type": "object",
+            "title": "ResourceHeartbeatDataCustom",
             "description": "The heartbeat of a resource whose type an extension defines.",
             "required": [
               "data",
@@ -20156,103 +20827,6 @@
           }
         }
       },
-      "StorageBinding": {
-        "oneOf": [
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/S3StorageBinding",
-                "description": "AWS S3"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "s3"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "AWS S3"
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/BlobStorageBinding",
-                "description": "Azure Blob Storage"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "blob"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Azure Blob Storage"
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/GcsStorageBinding",
-                "description": "Google Cloud Storage"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "gcs"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Google Cloud Storage"
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/LocalStorageBinding",
-                "description": "Local filesystem storage"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "local-storage"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Local filesystem storage"
-          }
-        ],
-        "description": "Service-type based storage binding that supports multiple storage providers"
-      },
       "StorageHeartbeatData": {
         "oneOf": [
           {
@@ -20735,126 +21309,6 @@
             }
           }
         }
-      },
-      "VaultBinding": {
-        "oneOf": [
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ParameterStoreVaultBinding",
-                "description": "AWS SSM Parameter Store binding (SecureString)"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "parameter-store"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "AWS SSM Parameter Store binding (SecureString)"
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/SecretManagerVaultBinding",
-                "description": "GCP Secret Manager binding"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "secret-manager"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "GCP Secret Manager binding"
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/KeyVaultBinding",
-                "description": "Azure Key Vault binding"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "key-vault"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Azure Key Vault binding"
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/KubernetesSecretVaultBinding",
-                "description": "Kubernetes Secrets binding (native K8s secret storage)"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "kubernetes-secret"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Kubernetes Secrets binding (native K8s secret storage)"
-          },
-          {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/LocalVaultBinding",
-                "description": "Local development vault"
-              },
-              {
-                "type": "object",
-                "required": [
-                  "service"
-                ],
-                "properties": {
-                  "service": {
-                    "type": "string",
-                    "enum": [
-                      "local-vault"
-                    ]
-                  }
-                }
-              }
-            ],
-            "description": "Local development vault"
-          }
-        ],
-        "description": "Represents a vault binding for secure secret management"
       },
       "VaultHeartbeatData": {
         "oneOf": [

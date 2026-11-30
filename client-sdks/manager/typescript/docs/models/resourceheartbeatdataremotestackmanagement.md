@@ -23,7 +23,7 @@ let value: ResourceHeartbeatDataRemoteStackManagement = {
 
 ## Fields
 
-| Field                                       | Type                                        | Required                                    | Description                                 |
-| ------------------------------------------- | ------------------------------------------- | ------------------------------------------- | ------------------------------------------- |
-| `data`                                      | *models.RemoteStackManagementHeartbeatData* | :heavy_check_mark:                          | N/A                                         |
-| `resourceType`                              | *"remote-stack-management"*                 | :heavy_check_mark:                          | N/A                                         |
+| Field                                                                                      | Type                                                                                       | Required                                                                                   | Description                                                                                |
+| ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| `data`                                                                                     | *models.RemoteStackManagementHeartbeatData*                                                | :heavy_check_mark:                                                                         | N/A                                                                                        |
+| `resourceType`                                                                             | [models.ResourceTypeRemoteStackManagement](../models/resourcetyperemotestackmanagement.md) | :heavy_check_mark:                                                                         | N/A                                                                                        |

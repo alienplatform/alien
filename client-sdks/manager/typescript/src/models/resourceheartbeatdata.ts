@@ -3,6 +3,7 @@
  */
 
 import * as z from "zod/v4";
+import { ClosedEnum } from "../types/enums.js";
 import {
   AiHeartbeatData,
   AiHeartbeatData$Outbound,
@@ -48,6 +49,11 @@ import {
   ContainerHeartbeatData$Outbound,
   ContainerHeartbeatData$outboundSchema,
 } from "./containerheartbeatdata.js";
+import {
+  CustomHeartbeatData,
+  CustomHeartbeatData$Outbound,
+  CustomHeartbeatData$outboundSchema,
+} from "./customheartbeatdata.js";
 import {
   DaemonHeartbeatData,
   DaemonHeartbeatData$Outbound,
@@ -124,6 +130,22 @@ import {
   WorkerHeartbeatData$outboundSchema,
 } from "./workerheartbeatdata.js";
 
+/**
+ * The heartbeat of a resource whose type an extension defines.
+ */
+export type ResourceHeartbeatDataCustom = {
+  data: CustomHeartbeatData;
+  /**
+   * The type of a resource an extension defines, such as `acme/dns-zone`.
+   */
+  resourceType: string;
+};
+
+export const ResourceTypeSandbox = {
+  Sandbox: "sandbox",
+} as const;
+export type ResourceTypeSandbox = ClosedEnum<typeof ResourceTypeSandbox>;
+
 export type ResourceHeartbeatDataSandbox = {
   /**
    * Content-free telemetry about what a sandbox resource is running.
@@ -134,73 +156,159 @@ export type ResourceHeartbeatDataSandbox = {
    * and the whole point of the resource is that the control plane cannot see what runs in it.
    */
   data: SandboxHeartbeatData;
-  resourceType: "sandbox";
+  resourceType: ResourceTypeSandbox;
 };
+
+export const ResourceTypeKey = {
+  Key: "key",
+} as const;
+export type ResourceTypeKey = ClosedEnum<typeof ResourceTypeKey>;
 
 export type ResourceHeartbeatDataKey = {
   data: KeyHeartbeatData;
-  resourceType: "key";
+  resourceType: ResourceTypeKey;
 };
+
+export const ResourceTypeAi = {
+  Ai: "ai",
+} as const;
+export type ResourceTypeAi = ClosedEnum<typeof ResourceTypeAi>;
 
 export type ResourceHeartbeatDataAi = {
   data: AiHeartbeatData;
-  resourceType: "ai";
+  resourceType: ResourceTypeAi;
 };
+
+export const ResourceTypeAzureServiceBusNamespace = {
+  AzureServiceBusNamespace: "azure_service_bus_namespace",
+} as const;
+export type ResourceTypeAzureServiceBusNamespace = ClosedEnum<
+  typeof ResourceTypeAzureServiceBusNamespace
+>;
 
 export type ResourceHeartbeatDataAzureServiceBusNamespace = {
   data: AzureServiceBusNamespaceHeartbeatData;
-  resourceType: "azure_service_bus_namespace";
+  resourceType: ResourceTypeAzureServiceBusNamespace;
 };
+
+export const ResourceTypeAzureContainerAppsEnvironment = {
+  AzureContainerAppsEnvironment: "azure_container_apps_environment",
+} as const;
+export type ResourceTypeAzureContainerAppsEnvironment = ClosedEnum<
+  typeof ResourceTypeAzureContainerAppsEnvironment
+>;
 
 export type ResourceHeartbeatDataAzureContainerAppsEnvironment = {
   data: AzureContainerAppsEnvironmentHeartbeatData;
-  resourceType: "azure_container_apps_environment";
+  resourceType: ResourceTypeAzureContainerAppsEnvironment;
 };
+
+export const ResourceTypeAzureStorageAccount = {
+  AzureStorageAccount: "azure_storage_account",
+} as const;
+export type ResourceTypeAzureStorageAccount = ClosedEnum<
+  typeof ResourceTypeAzureStorageAccount
+>;
 
 export type ResourceHeartbeatDataAzureStorageAccount = {
   data: AzureStorageAccountHeartbeatData;
-  resourceType: "azure_storage_account";
+  resourceType: ResourceTypeAzureStorageAccount;
 };
+
+export const ResourceTypeAzureResourceGroup = {
+  AzureResourceGroup: "azure_resource_group",
+} as const;
+export type ResourceTypeAzureResourceGroup = ClosedEnum<
+  typeof ResourceTypeAzureResourceGroup
+>;
 
 export type ResourceHeartbeatDataAzureResourceGroup = {
   data: AzureResourceGroupHeartbeatData;
-  resourceType: "azure_resource_group";
+  resourceType: ResourceTypeAzureResourceGroup;
 };
+
+export const ResourceTypeServiceActivation = {
+  ServiceActivation: "service_activation",
+} as const;
+export type ResourceTypeServiceActivation = ClosedEnum<
+  typeof ResourceTypeServiceActivation
+>;
 
 export type ResourceHeartbeatDataServiceActivation = {
   data: ServiceActivationHeartbeatData;
-  resourceType: "service_activation";
+  resourceType: ResourceTypeServiceActivation;
 };
+
+export const ResourceTypeBuild = {
+  Build: "build",
+} as const;
+export type ResourceTypeBuild = ClosedEnum<typeof ResourceTypeBuild>;
 
 export type ResourceHeartbeatDataBuild = {
   data: BuildHeartbeatData;
-  resourceType: "build";
+  resourceType: ResourceTypeBuild;
 };
+
+export const ResourceTypeArtifactRegistry = {
+  ArtifactRegistry: "artifact-registry",
+} as const;
+export type ResourceTypeArtifactRegistry = ClosedEnum<
+  typeof ResourceTypeArtifactRegistry
+>;
 
 export type ResourceHeartbeatDataArtifactRegistry = {
   data: ArtifactRegistryHeartbeatData;
-  resourceType: "artifact-registry";
+  resourceType: ResourceTypeArtifactRegistry;
 };
+
+export const ResourceTypeRemoteStackManagement = {
+  RemoteStackManagement: "remote-stack-management",
+} as const;
+export type ResourceTypeRemoteStackManagement = ClosedEnum<
+  typeof ResourceTypeRemoteStackManagement
+>;
 
 export type ResourceHeartbeatDataRemoteStackManagement = {
   data: RemoteStackManagementHeartbeatData;
-  resourceType: "remote-stack-management";
+  resourceType: ResourceTypeRemoteStackManagement;
 };
+
+export const ResourceTypeNetwork = {
+  Network: "network",
+} as const;
+export type ResourceTypeNetwork = ClosedEnum<typeof ResourceTypeNetwork>;
 
 export type ResourceHeartbeatDataNetwork = {
   data: NetworkHeartbeatData;
-  resourceType: "network";
+  resourceType: ResourceTypeNetwork;
 };
+
+export const ResourceTypeServiceAccount = {
+  ServiceAccount: "service-account",
+} as const;
+export type ResourceTypeServiceAccount = ClosedEnum<
+  typeof ResourceTypeServiceAccount
+>;
 
 export type ResourceHeartbeatDataServiceAccount = {
   data: ServiceAccountHeartbeatData;
-  resourceType: "service-account";
+  resourceType: ResourceTypeServiceAccount;
 };
+
+export const ResourceTypeVault = {
+  Vault: "vault",
+} as const;
+export type ResourceTypeVault = ClosedEnum<typeof ResourceTypeVault>;
 
 export type ResourceHeartbeatDataVault = {
   data: VaultHeartbeatData;
-  resourceType: "vault";
+  resourceType: ResourceTypeVault;
 };
+
+export const ResourceTypeRedis = {
+  Redis: "redis",
+} as const;
+export type ResourceTypeRedis = ClosedEnum<typeof ResourceTypeRedis>;
 
 export type ResourceHeartbeatDataRedis = {
   /**
@@ -210,52 +318,101 @@ export type ResourceHeartbeatDataRedis = {
    * management and metrics APIs; the manager never opens a Redis connection.
    */
   data: RedisHeartbeatData;
-  resourceType: "redis";
+  resourceType: ResourceTypeRedis;
 };
+
+export const ResourceTypePostgres = {
+  Postgres: "postgres",
+} as const;
+export type ResourceTypePostgres = ClosedEnum<typeof ResourceTypePostgres>;
 
 export type ResourceHeartbeatDataPostgres = {
   data: PostgresHeartbeatData;
-  resourceType: "postgres";
+  resourceType: ResourceTypePostgres;
 };
+
+export const ResourceTypeKv = {
+  Kv: "kv",
+} as const;
+export type ResourceTypeKv = ClosedEnum<typeof ResourceTypeKv>;
 
 export type ResourceHeartbeatDataKv = {
   data: KvHeartbeatData;
-  resourceType: "kv";
+  resourceType: ResourceTypeKv;
 };
+
+export const ResourceTypeQueue = {
+  Queue: "queue",
+} as const;
+export type ResourceTypeQueue = ClosedEnum<typeof ResourceTypeQueue>;
 
 export type ResourceHeartbeatDataQueue = {
   data: QueueHeartbeatData;
-  resourceType: "queue";
+  resourceType: ResourceTypeQueue;
 };
+
+export const ResourceTypeKubernetesCluster = {
+  KubernetesCluster: "kubernetes-cluster",
+} as const;
+export type ResourceTypeKubernetesCluster = ClosedEnum<
+  typeof ResourceTypeKubernetesCluster
+>;
 
 export type ResourceHeartbeatDataKubernetesCluster = {
   data: KubernetesClusterHeartbeatData;
-  resourceType: "kubernetes-cluster";
+  resourceType: ResourceTypeKubernetesCluster;
 };
+
+export const ResourceTypeComputeCluster = {
+  ComputeCluster: "compute-cluster",
+} as const;
+export type ResourceTypeComputeCluster = ClosedEnum<
+  typeof ResourceTypeComputeCluster
+>;
 
 export type ResourceHeartbeatDataComputeCluster = {
   data: ComputeClusterHeartbeatData;
-  resourceType: "compute-cluster";
+  resourceType: ResourceTypeComputeCluster;
 };
+
+export const ResourceTypeDaemon = {
+  Daemon: "daemon",
+} as const;
+export type ResourceTypeDaemon = ClosedEnum<typeof ResourceTypeDaemon>;
 
 export type ResourceHeartbeatDataDaemon = {
   data: DaemonHeartbeatData;
-  resourceType: "daemon";
+  resourceType: ResourceTypeDaemon;
 };
+
+export const ResourceTypeContainer = {
+  Container: "container",
+} as const;
+export type ResourceTypeContainer = ClosedEnum<typeof ResourceTypeContainer>;
 
 export type ResourceHeartbeatDataContainer = {
   data: ContainerHeartbeatData;
-  resourceType: "container";
+  resourceType: ResourceTypeContainer;
 };
+
+export const ResourceTypeWorker = {
+  Worker: "worker",
+} as const;
+export type ResourceTypeWorker = ClosedEnum<typeof ResourceTypeWorker>;
 
 export type ResourceHeartbeatDataWorker = {
   data: WorkerHeartbeatData;
-  resourceType: "worker";
+  resourceType: ResourceTypeWorker;
 };
+
+export const ResourceTypeStorage = {
+  Storage: "storage",
+} as const;
+export type ResourceTypeStorage = ClosedEnum<typeof ResourceTypeStorage>;
 
 export type ResourceHeartbeatDataStorage = {
   data: StorageHeartbeatData;
-  resourceType: "storage";
+  resourceType: ResourceTypeStorage;
 };
 
 export type ResourceHeartbeatData =
@@ -282,12 +439,43 @@ export type ResourceHeartbeatData =
   | ResourceHeartbeatDataAzureServiceBusNamespace
   | ResourceHeartbeatDataAi
   | ResourceHeartbeatDataKey
-  | ResourceHeartbeatDataSandbox;
+  | ResourceHeartbeatDataSandbox
+  | ResourceHeartbeatDataCustom;
+
+/** @internal */
+export type ResourceHeartbeatDataCustom$Outbound = {
+  data: CustomHeartbeatData$Outbound;
+  resourceType: string;
+};
+
+/** @internal */
+export const ResourceHeartbeatDataCustom$outboundSchema: z.ZodType<
+  ResourceHeartbeatDataCustom$Outbound,
+  ResourceHeartbeatDataCustom
+> = z.object({
+  data: CustomHeartbeatData$outboundSchema,
+  resourceType: z.string(),
+});
+
+export function resourceHeartbeatDataCustomToJSON(
+  resourceHeartbeatDataCustom: ResourceHeartbeatDataCustom,
+): string {
+  return JSON.stringify(
+    ResourceHeartbeatDataCustom$outboundSchema.parse(
+      resourceHeartbeatDataCustom,
+    ),
+  );
+}
+
+/** @internal */
+export const ResourceTypeSandbox$outboundSchema: z.ZodEnum<
+  typeof ResourceTypeSandbox
+> = z.enum(ResourceTypeSandbox);
 
 /** @internal */
 export type ResourceHeartbeatDataSandbox$Outbound = {
   data: SandboxHeartbeatData$Outbound;
-  resourceType: "sandbox";
+  resourceType: string;
 };
 
 /** @internal */
@@ -296,7 +484,7 @@ export const ResourceHeartbeatDataSandbox$outboundSchema: z.ZodType<
   ResourceHeartbeatDataSandbox
 > = z.object({
   data: SandboxHeartbeatData$outboundSchema,
-  resourceType: z.literal("sandbox"),
+  resourceType: ResourceTypeSandbox$outboundSchema,
 });
 
 export function resourceHeartbeatDataSandboxToJSON(
@@ -310,9 +498,13 @@ export function resourceHeartbeatDataSandboxToJSON(
 }
 
 /** @internal */
+export const ResourceTypeKey$outboundSchema: z.ZodEnum<typeof ResourceTypeKey> =
+  z.enum(ResourceTypeKey);
+
+/** @internal */
 export type ResourceHeartbeatDataKey$Outbound = {
   data: KeyHeartbeatData$Outbound;
-  resourceType: "key";
+  resourceType: string;
 };
 
 /** @internal */
@@ -321,7 +513,7 @@ export const ResourceHeartbeatDataKey$outboundSchema: z.ZodType<
   ResourceHeartbeatDataKey
 > = z.object({
   data: KeyHeartbeatData$outboundSchema,
-  resourceType: z.literal("key"),
+  resourceType: ResourceTypeKey$outboundSchema,
 });
 
 export function resourceHeartbeatDataKeyToJSON(
@@ -333,9 +525,13 @@ export function resourceHeartbeatDataKeyToJSON(
 }
 
 /** @internal */
+export const ResourceTypeAi$outboundSchema: z.ZodEnum<typeof ResourceTypeAi> = z
+  .enum(ResourceTypeAi);
+
+/** @internal */
 export type ResourceHeartbeatDataAi$Outbound = {
   data: AiHeartbeatData$Outbound;
-  resourceType: "ai";
+  resourceType: string;
 };
 
 /** @internal */
@@ -344,7 +540,7 @@ export const ResourceHeartbeatDataAi$outboundSchema: z.ZodType<
   ResourceHeartbeatDataAi
 > = z.object({
   data: AiHeartbeatData$outboundSchema,
-  resourceType: z.literal("ai"),
+  resourceType: ResourceTypeAi$outboundSchema,
 });
 
 export function resourceHeartbeatDataAiToJSON(
@@ -356,9 +552,14 @@ export function resourceHeartbeatDataAiToJSON(
 }
 
 /** @internal */
+export const ResourceTypeAzureServiceBusNamespace$outboundSchema: z.ZodEnum<
+  typeof ResourceTypeAzureServiceBusNamespace
+> = z.enum(ResourceTypeAzureServiceBusNamespace);
+
+/** @internal */
 export type ResourceHeartbeatDataAzureServiceBusNamespace$Outbound = {
   data: AzureServiceBusNamespaceHeartbeatData$Outbound;
-  resourceType: "azure_service_bus_namespace";
+  resourceType: string;
 };
 
 /** @internal */
@@ -368,7 +569,7 @@ export const ResourceHeartbeatDataAzureServiceBusNamespace$outboundSchema:
     ResourceHeartbeatDataAzureServiceBusNamespace
   > = z.object({
     data: AzureServiceBusNamespaceHeartbeatData$outboundSchema,
-    resourceType: z.literal("azure_service_bus_namespace"),
+    resourceType: ResourceTypeAzureServiceBusNamespace$outboundSchema,
   });
 
 export function resourceHeartbeatDataAzureServiceBusNamespaceToJSON(
@@ -383,9 +584,15 @@ export function resourceHeartbeatDataAzureServiceBusNamespaceToJSON(
 }
 
 /** @internal */
+export const ResourceTypeAzureContainerAppsEnvironment$outboundSchema:
+  z.ZodEnum<typeof ResourceTypeAzureContainerAppsEnvironment> = z.enum(
+    ResourceTypeAzureContainerAppsEnvironment,
+  );
+
+/** @internal */
 export type ResourceHeartbeatDataAzureContainerAppsEnvironment$Outbound = {
   data: AzureContainerAppsEnvironmentHeartbeatData$Outbound;
-  resourceType: "azure_container_apps_environment";
+  resourceType: string;
 };
 
 /** @internal */
@@ -395,7 +602,7 @@ export const ResourceHeartbeatDataAzureContainerAppsEnvironment$outboundSchema:
     ResourceHeartbeatDataAzureContainerAppsEnvironment
   > = z.object({
     data: AzureContainerAppsEnvironmentHeartbeatData$outboundSchema,
-    resourceType: z.literal("azure_container_apps_environment"),
+    resourceType: ResourceTypeAzureContainerAppsEnvironment$outboundSchema,
   });
 
 export function resourceHeartbeatDataAzureContainerAppsEnvironmentToJSON(
@@ -410,9 +617,14 @@ export function resourceHeartbeatDataAzureContainerAppsEnvironmentToJSON(
 }
 
 /** @internal */
+export const ResourceTypeAzureStorageAccount$outboundSchema: z.ZodEnum<
+  typeof ResourceTypeAzureStorageAccount
+> = z.enum(ResourceTypeAzureStorageAccount);
+
+/** @internal */
 export type ResourceHeartbeatDataAzureStorageAccount$Outbound = {
   data: AzureStorageAccountHeartbeatData$Outbound;
-  resourceType: "azure_storage_account";
+  resourceType: string;
 };
 
 /** @internal */
@@ -421,7 +633,7 @@ export const ResourceHeartbeatDataAzureStorageAccount$outboundSchema: z.ZodType<
   ResourceHeartbeatDataAzureStorageAccount
 > = z.object({
   data: AzureStorageAccountHeartbeatData$outboundSchema,
-  resourceType: z.literal("azure_storage_account"),
+  resourceType: ResourceTypeAzureStorageAccount$outboundSchema,
 });
 
 export function resourceHeartbeatDataAzureStorageAccountToJSON(
@@ -436,9 +648,14 @@ export function resourceHeartbeatDataAzureStorageAccountToJSON(
 }
 
 /** @internal */
+export const ResourceTypeAzureResourceGroup$outboundSchema: z.ZodEnum<
+  typeof ResourceTypeAzureResourceGroup
+> = z.enum(ResourceTypeAzureResourceGroup);
+
+/** @internal */
 export type ResourceHeartbeatDataAzureResourceGroup$Outbound = {
   data: AzureResourceGroupHeartbeatData$Outbound;
-  resourceType: "azure_resource_group";
+  resourceType: string;
 };
 
 /** @internal */
@@ -447,7 +664,7 @@ export const ResourceHeartbeatDataAzureResourceGroup$outboundSchema: z.ZodType<
   ResourceHeartbeatDataAzureResourceGroup
 > = z.object({
   data: AzureResourceGroupHeartbeatData$outboundSchema,
-  resourceType: z.literal("azure_resource_group"),
+  resourceType: ResourceTypeAzureResourceGroup$outboundSchema,
 });
 
 export function resourceHeartbeatDataAzureResourceGroupToJSON(
@@ -462,9 +679,14 @@ export function resourceHeartbeatDataAzureResourceGroupToJSON(
 }
 
 /** @internal */
+export const ResourceTypeServiceActivation$outboundSchema: z.ZodEnum<
+  typeof ResourceTypeServiceActivation
+> = z.enum(ResourceTypeServiceActivation);
+
+/** @internal */
 export type ResourceHeartbeatDataServiceActivation$Outbound = {
   data: ServiceActivationHeartbeatData$Outbound;
-  resourceType: "service_activation";
+  resourceType: string;
 };
 
 /** @internal */
@@ -473,7 +695,7 @@ export const ResourceHeartbeatDataServiceActivation$outboundSchema: z.ZodType<
   ResourceHeartbeatDataServiceActivation
 > = z.object({
   data: ServiceActivationHeartbeatData$outboundSchema,
-  resourceType: z.literal("service_activation"),
+  resourceType: ResourceTypeServiceActivation$outboundSchema,
 });
 
 export function resourceHeartbeatDataServiceActivationToJSON(
@@ -488,9 +710,14 @@ export function resourceHeartbeatDataServiceActivationToJSON(
 }
 
 /** @internal */
+export const ResourceTypeBuild$outboundSchema: z.ZodEnum<
+  typeof ResourceTypeBuild
+> = z.enum(ResourceTypeBuild);
+
+/** @internal */
 export type ResourceHeartbeatDataBuild$Outbound = {
   data: BuildHeartbeatData$Outbound;
-  resourceType: "build";
+  resourceType: string;
 };
 
 /** @internal */
@@ -499,7 +726,7 @@ export const ResourceHeartbeatDataBuild$outboundSchema: z.ZodType<
   ResourceHeartbeatDataBuild
 > = z.object({
   data: BuildHeartbeatData$outboundSchema,
-  resourceType: z.literal("build"),
+  resourceType: ResourceTypeBuild$outboundSchema,
 });
 
 export function resourceHeartbeatDataBuildToJSON(
@@ -511,9 +738,14 @@ export function resourceHeartbeatDataBuildToJSON(
 }
 
 /** @internal */
+export const ResourceTypeArtifactRegistry$outboundSchema: z.ZodEnum<
+  typeof ResourceTypeArtifactRegistry
+> = z.enum(ResourceTypeArtifactRegistry);
+
+/** @internal */
 export type ResourceHeartbeatDataArtifactRegistry$Outbound = {
   data: ArtifactRegistryHeartbeatData$Outbound;
-  resourceType: "artifact-registry";
+  resourceType: string;
 };
 
 /** @internal */
@@ -522,7 +754,7 @@ export const ResourceHeartbeatDataArtifactRegistry$outboundSchema: z.ZodType<
   ResourceHeartbeatDataArtifactRegistry
 > = z.object({
   data: ArtifactRegistryHeartbeatData$outboundSchema,
-  resourceType: z.literal("artifact-registry"),
+  resourceType: ResourceTypeArtifactRegistry$outboundSchema,
 });
 
 export function resourceHeartbeatDataArtifactRegistryToJSON(
@@ -536,9 +768,14 @@ export function resourceHeartbeatDataArtifactRegistryToJSON(
 }
 
 /** @internal */
+export const ResourceTypeRemoteStackManagement$outboundSchema: z.ZodEnum<
+  typeof ResourceTypeRemoteStackManagement
+> = z.enum(ResourceTypeRemoteStackManagement);
+
+/** @internal */
 export type ResourceHeartbeatDataRemoteStackManagement$Outbound = {
   data: RemoteStackManagementHeartbeatData$Outbound;
-  resourceType: "remote-stack-management";
+  resourceType: string;
 };
 
 /** @internal */
@@ -548,7 +785,7 @@ export const ResourceHeartbeatDataRemoteStackManagement$outboundSchema:
     ResourceHeartbeatDataRemoteStackManagement
   > = z.object({
     data: RemoteStackManagementHeartbeatData$outboundSchema,
-    resourceType: z.literal("remote-stack-management"),
+    resourceType: ResourceTypeRemoteStackManagement$outboundSchema,
   });
 
 export function resourceHeartbeatDataRemoteStackManagementToJSON(
@@ -563,9 +800,14 @@ export function resourceHeartbeatDataRemoteStackManagementToJSON(
 }
 
 /** @internal */
+export const ResourceTypeNetwork$outboundSchema: z.ZodEnum<
+  typeof ResourceTypeNetwork
+> = z.enum(ResourceTypeNetwork);
+
+/** @internal */
 export type ResourceHeartbeatDataNetwork$Outbound = {
   data: NetworkHeartbeatData$Outbound;
-  resourceType: "network";
+  resourceType: string;
 };
 
 /** @internal */
@@ -574,7 +816,7 @@ export const ResourceHeartbeatDataNetwork$outboundSchema: z.ZodType<
   ResourceHeartbeatDataNetwork
 > = z.object({
   data: NetworkHeartbeatData$outboundSchema,
-  resourceType: z.literal("network"),
+  resourceType: ResourceTypeNetwork$outboundSchema,
 });
 
 export function resourceHeartbeatDataNetworkToJSON(
@@ -588,9 +830,14 @@ export function resourceHeartbeatDataNetworkToJSON(
 }
 
 /** @internal */
+export const ResourceTypeServiceAccount$outboundSchema: z.ZodEnum<
+  typeof ResourceTypeServiceAccount
+> = z.enum(ResourceTypeServiceAccount);
+
+/** @internal */
 export type ResourceHeartbeatDataServiceAccount$Outbound = {
   data: ServiceAccountHeartbeatData$Outbound;
-  resourceType: "service-account";
+  resourceType: string;
 };
 
 /** @internal */
@@ -599,7 +846,7 @@ export const ResourceHeartbeatDataServiceAccount$outboundSchema: z.ZodType<
   ResourceHeartbeatDataServiceAccount
 > = z.object({
   data: ServiceAccountHeartbeatData$outboundSchema,
-  resourceType: z.literal("service-account"),
+  resourceType: ResourceTypeServiceAccount$outboundSchema,
 });
 
 export function resourceHeartbeatDataServiceAccountToJSON(
@@ -613,9 +860,14 @@ export function resourceHeartbeatDataServiceAccountToJSON(
 }
 
 /** @internal */
+export const ResourceTypeVault$outboundSchema: z.ZodEnum<
+  typeof ResourceTypeVault
+> = z.enum(ResourceTypeVault);
+
+/** @internal */
 export type ResourceHeartbeatDataVault$Outbound = {
   data: VaultHeartbeatData$Outbound;
-  resourceType: "vault";
+  resourceType: string;
 };
 
 /** @internal */
@@ -624,7 +876,7 @@ export const ResourceHeartbeatDataVault$outboundSchema: z.ZodType<
   ResourceHeartbeatDataVault
 > = z.object({
   data: VaultHeartbeatData$outboundSchema,
-  resourceType: z.literal("vault"),
+  resourceType: ResourceTypeVault$outboundSchema,
 });
 
 export function resourceHeartbeatDataVaultToJSON(
@@ -636,9 +888,14 @@ export function resourceHeartbeatDataVaultToJSON(
 }
 
 /** @internal */
+export const ResourceTypeRedis$outboundSchema: z.ZodEnum<
+  typeof ResourceTypeRedis
+> = z.enum(ResourceTypeRedis);
+
+/** @internal */
 export type ResourceHeartbeatDataRedis$Outbound = {
   data: RedisHeartbeatData$Outbound;
-  resourceType: "redis";
+  resourceType: string;
 };
 
 /** @internal */
@@ -647,7 +904,7 @@ export const ResourceHeartbeatDataRedis$outboundSchema: z.ZodType<
   ResourceHeartbeatDataRedis
 > = z.object({
   data: RedisHeartbeatData$outboundSchema,
-  resourceType: z.literal("redis"),
+  resourceType: ResourceTypeRedis$outboundSchema,
 });
 
 export function resourceHeartbeatDataRedisToJSON(
@@ -659,9 +916,14 @@ export function resourceHeartbeatDataRedisToJSON(
 }
 
 /** @internal */
+export const ResourceTypePostgres$outboundSchema: z.ZodEnum<
+  typeof ResourceTypePostgres
+> = z.enum(ResourceTypePostgres);
+
+/** @internal */
 export type ResourceHeartbeatDataPostgres$Outbound = {
   data: PostgresHeartbeatData$Outbound;
-  resourceType: "postgres";
+  resourceType: string;
 };
 
 /** @internal */
@@ -670,7 +932,7 @@ export const ResourceHeartbeatDataPostgres$outboundSchema: z.ZodType<
   ResourceHeartbeatDataPostgres
 > = z.object({
   data: PostgresHeartbeatData$outboundSchema,
-  resourceType: z.literal("postgres"),
+  resourceType: ResourceTypePostgres$outboundSchema,
 });
 
 export function resourceHeartbeatDataPostgresToJSON(
@@ -684,9 +946,13 @@ export function resourceHeartbeatDataPostgresToJSON(
 }
 
 /** @internal */
+export const ResourceTypeKv$outboundSchema: z.ZodEnum<typeof ResourceTypeKv> = z
+  .enum(ResourceTypeKv);
+
+/** @internal */
 export type ResourceHeartbeatDataKv$Outbound = {
   data: KvHeartbeatData$Outbound;
-  resourceType: "kv";
+  resourceType: string;
 };
 
 /** @internal */
@@ -695,7 +961,7 @@ export const ResourceHeartbeatDataKv$outboundSchema: z.ZodType<
   ResourceHeartbeatDataKv
 > = z.object({
   data: KvHeartbeatData$outboundSchema,
-  resourceType: z.literal("kv"),
+  resourceType: ResourceTypeKv$outboundSchema,
 });
 
 export function resourceHeartbeatDataKvToJSON(
@@ -707,9 +973,14 @@ export function resourceHeartbeatDataKvToJSON(
 }
 
 /** @internal */
+export const ResourceTypeQueue$outboundSchema: z.ZodEnum<
+  typeof ResourceTypeQueue
+> = z.enum(ResourceTypeQueue);
+
+/** @internal */
 export type ResourceHeartbeatDataQueue$Outbound = {
   data: QueueHeartbeatData$Outbound;
-  resourceType: "queue";
+  resourceType: string;
 };
 
 /** @internal */
@@ -718,7 +989,7 @@ export const ResourceHeartbeatDataQueue$outboundSchema: z.ZodType<
   ResourceHeartbeatDataQueue
 > = z.object({
   data: QueueHeartbeatData$outboundSchema,
-  resourceType: z.literal("queue"),
+  resourceType: ResourceTypeQueue$outboundSchema,
 });
 
 export function resourceHeartbeatDataQueueToJSON(
@@ -730,9 +1001,14 @@ export function resourceHeartbeatDataQueueToJSON(
 }
 
 /** @internal */
+export const ResourceTypeKubernetesCluster$outboundSchema: z.ZodEnum<
+  typeof ResourceTypeKubernetesCluster
+> = z.enum(ResourceTypeKubernetesCluster);
+
+/** @internal */
 export type ResourceHeartbeatDataKubernetesCluster$Outbound = {
   data: KubernetesClusterHeartbeatData$Outbound;
-  resourceType: "kubernetes-cluster";
+  resourceType: string;
 };
 
 /** @internal */
@@ -741,7 +1017,7 @@ export const ResourceHeartbeatDataKubernetesCluster$outboundSchema: z.ZodType<
   ResourceHeartbeatDataKubernetesCluster
 > = z.object({
   data: KubernetesClusterHeartbeatData$outboundSchema,
-  resourceType: z.literal("kubernetes-cluster"),
+  resourceType: ResourceTypeKubernetesCluster$outboundSchema,
 });
 
 export function resourceHeartbeatDataKubernetesClusterToJSON(
@@ -756,9 +1032,14 @@ export function resourceHeartbeatDataKubernetesClusterToJSON(
 }
 
 /** @internal */
+export const ResourceTypeComputeCluster$outboundSchema: z.ZodEnum<
+  typeof ResourceTypeComputeCluster
+> = z.enum(ResourceTypeComputeCluster);
+
+/** @internal */
 export type ResourceHeartbeatDataComputeCluster$Outbound = {
   data: ComputeClusterHeartbeatData$Outbound;
-  resourceType: "compute-cluster";
+  resourceType: string;
 };
 
 /** @internal */
@@ -767,7 +1048,7 @@ export const ResourceHeartbeatDataComputeCluster$outboundSchema: z.ZodType<
   ResourceHeartbeatDataComputeCluster
 > = z.object({
   data: ComputeClusterHeartbeatData$outboundSchema,
-  resourceType: z.literal("compute-cluster"),
+  resourceType: ResourceTypeComputeCluster$outboundSchema,
 });
 
 export function resourceHeartbeatDataComputeClusterToJSON(
@@ -781,9 +1062,14 @@ export function resourceHeartbeatDataComputeClusterToJSON(
 }
 
 /** @internal */
+export const ResourceTypeDaemon$outboundSchema: z.ZodEnum<
+  typeof ResourceTypeDaemon
+> = z.enum(ResourceTypeDaemon);
+
+/** @internal */
 export type ResourceHeartbeatDataDaemon$Outbound = {
   data: DaemonHeartbeatData$Outbound;
-  resourceType: "daemon";
+  resourceType: string;
 };
 
 /** @internal */
@@ -792,7 +1078,7 @@ export const ResourceHeartbeatDataDaemon$outboundSchema: z.ZodType<
   ResourceHeartbeatDataDaemon
 > = z.object({
   data: DaemonHeartbeatData$outboundSchema,
-  resourceType: z.literal("daemon"),
+  resourceType: ResourceTypeDaemon$outboundSchema,
 });
 
 export function resourceHeartbeatDataDaemonToJSON(
@@ -806,9 +1092,14 @@ export function resourceHeartbeatDataDaemonToJSON(
 }
 
 /** @internal */
+export const ResourceTypeContainer$outboundSchema: z.ZodEnum<
+  typeof ResourceTypeContainer
+> = z.enum(ResourceTypeContainer);
+
+/** @internal */
 export type ResourceHeartbeatDataContainer$Outbound = {
   data: ContainerHeartbeatData$Outbound;
-  resourceType: "container";
+  resourceType: string;
 };
 
 /** @internal */
@@ -817,7 +1108,7 @@ export const ResourceHeartbeatDataContainer$outboundSchema: z.ZodType<
   ResourceHeartbeatDataContainer
 > = z.object({
   data: ContainerHeartbeatData$outboundSchema,
-  resourceType: z.literal("container"),
+  resourceType: ResourceTypeContainer$outboundSchema,
 });
 
 export function resourceHeartbeatDataContainerToJSON(
@@ -831,9 +1122,14 @@ export function resourceHeartbeatDataContainerToJSON(
 }
 
 /** @internal */
+export const ResourceTypeWorker$outboundSchema: z.ZodEnum<
+  typeof ResourceTypeWorker
+> = z.enum(ResourceTypeWorker);
+
+/** @internal */
 export type ResourceHeartbeatDataWorker$Outbound = {
   data: WorkerHeartbeatData$Outbound;
-  resourceType: "worker";
+  resourceType: string;
 };
 
 /** @internal */
@@ -842,7 +1138,7 @@ export const ResourceHeartbeatDataWorker$outboundSchema: z.ZodType<
   ResourceHeartbeatDataWorker
 > = z.object({
   data: WorkerHeartbeatData$outboundSchema,
-  resourceType: z.literal("worker"),
+  resourceType: ResourceTypeWorker$outboundSchema,
 });
 
 export function resourceHeartbeatDataWorkerToJSON(
@@ -856,9 +1152,14 @@ export function resourceHeartbeatDataWorkerToJSON(
 }
 
 /** @internal */
+export const ResourceTypeStorage$outboundSchema: z.ZodEnum<
+  typeof ResourceTypeStorage
+> = z.enum(ResourceTypeStorage);
+
+/** @internal */
 export type ResourceHeartbeatDataStorage$Outbound = {
   data: StorageHeartbeatData$Outbound;
-  resourceType: "storage";
+  resourceType: string;
 };
 
 /** @internal */
@@ -867,7 +1168,7 @@ export const ResourceHeartbeatDataStorage$outboundSchema: z.ZodType<
   ResourceHeartbeatDataStorage
 > = z.object({
   data: StorageHeartbeatData$outboundSchema,
-  resourceType: z.literal("storage"),
+  resourceType: ResourceTypeStorage$outboundSchema,
 });
 
 export function resourceHeartbeatDataStorageToJSON(
@@ -905,7 +1206,8 @@ export type ResourceHeartbeatData$Outbound =
   | ResourceHeartbeatDataAzureServiceBusNamespace$Outbound
   | ResourceHeartbeatDataAi$Outbound
   | ResourceHeartbeatDataKey$Outbound
-  | ResourceHeartbeatDataSandbox$Outbound;
+  | ResourceHeartbeatDataSandbox$Outbound
+  | ResourceHeartbeatDataCustom$Outbound;
 
 /** @internal */
 export const ResourceHeartbeatData$outboundSchema: z.ZodType<
@@ -938,6 +1240,7 @@ export const ResourceHeartbeatData$outboundSchema: z.ZodType<
   z.lazy(() => ResourceHeartbeatDataAi$outboundSchema),
   z.lazy(() => ResourceHeartbeatDataKey$outboundSchema),
   z.lazy(() => ResourceHeartbeatDataSandbox$outboundSchema),
+  z.lazy(() => ResourceHeartbeatDataCustom$outboundSchema),
 ]);
 
 export function resourceHeartbeatDataToJSON(

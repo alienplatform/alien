@@ -32,7 +32,7 @@ let value: ResourceHeartbeatDataVault = {
 
 ## Fields
 
-| Field                       | Type                        | Required                    | Description                 |
-| --------------------------- | --------------------------- | --------------------------- | --------------------------- |
-| `data`                      | *models.VaultHeartbeatData* | :heavy_check_mark:          | N/A                         |
-| `resourceType`              | *"vault"*                   | :heavy_check_mark:          | N/A                         |
+| Field                                                      | Type                                                       | Required                                                   | Description                                                |
+| ---------------------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------- |
+| `data`                                                     | *models.VaultHeartbeatData*                                | :heavy_check_mark:                                         | N/A                                                        |
+| `resourceType`                                             | [models.ResourceTypeVault](../models/resourcetypevault.md) | :heavy_check_mark:                                         | N/A                                                        |

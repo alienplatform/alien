@@ -8,6 +8,8 @@ import { computeSettingsFromJSON, computeSettingsToJSON } from "../typescript/es
 import { agentSyncRequestToJSON } from "../typescript/esm/models/agentsyncrequest.js"
 import { createCommandResponseFromJSON } from "../typescript/esm/models/createcommandresponse.js"
 import { healthResponseFromJSON } from "../typescript/esm/models/healthresponse.js"
+import { resourceHeartbeatToJSON } from "../typescript/esm/models/resourceheartbeat.js"
+import { resourceHeartbeatDataToJSON } from "../typescript/esm/models/resourceheartbeatdata.js"
 import { runtimeIdentityProofToJSON } from "../typescript/esm/models/runtimeidentityproof.js"
 import { stackImportRequestToJSON } from "../typescript/esm/models/stackimportrequest.js"
 import { stackSettingsFromJSON } from "../typescript/esm/models/stacksettings.js"
@@ -118,6 +120,66 @@ test("manager SDK sends the observed application with a sync request", () => {
   })
 })
 
+
+test("manager SDK keeps a built-in external binding's fields beside a custom binding", () => {
+  const storage = { type: "storage", service: "s3", bucketName: "example-bucket" }
+  const zone = { type: "acme/dns-zone", service: "route53", zoneId: "Z1" }
+  const request = JSON.parse(stackImportRequestToJSON({
+    deploymentGroupToken: "synthetic-token",
+    deploymentName: "example",
+    platform: "aws",
+    region: "us-east-1",
+    resourcePrefix: "example",
+    resources: [],
+    setupFingerprint: "synthetic-fingerprint",
+    setupFingerprintVersion: 1,
+    setupImportFormatVersion: 1,
+    setupTarget: "aws",
+    stackSettings: {
+      externalBindings: {
+        data: storage,
+        zone: { type: zone.type, service: zone.service, additionalProperties: { zoneId: zone.zoneId } },
+      },
+    },
+  }))
+  assert.deepEqual(request.stackSettings.externalBindings, { data: storage, zone })
+
+  const response = stackSettingsFromJSON(JSON.stringify({ externalBindings: { data: storage, zone } }))
+  assert.equal(response.ok, true)
+  if (response.ok) {
+    assert.deepEqual(response.value.externalBindings.data, storage)
+    assert.deepEqual(response.value.externalBindings.zone, {
+      type: zone.type,
+      service: zone.service,
+      additionalProperties: { zoneId: zone.zoneId },
+    })
+  }
+})
+
+test("manager SDK keeps a built-in heartbeat's fields beside a custom heartbeat", () => {
+  const status = { collectionIssues: [], health: "healthy", lifecycle: "running", partial: false, stale: false }
+  const storage = {
+    resourceType: "storage",
+    data: { backend: "local", path: "/var/lib/example", pathExists: true, status },
+  }
+  const zone = {
+    resourceType: "acme/dns-zone",
+    data: { details: { zoneId: "Z1" }, status },
+  }
+  for (const data of [storage, zone]) {
+    assert.deepEqual(JSON.parse(resourceHeartbeatDataToJSON(data)), data)
+    const heartbeat = JSON.parse(resourceHeartbeatToJSON({
+      backend: "local",
+      controllerPlatform: "local",
+      data,
+      observedAt: new Date("2026-11-30T10:00:00Z"),
+      raw: [],
+      resourceId: "example",
+      resourceType: data.resourceType,
+    }))
+    assert.deepEqual(heartbeat.data, data)
+  }
+})
 
 test("manager compute settings preserve selected per-replica resources on the wire", () => {
   const settings = { containers: { api: { cpu: 1, memory: "1Gi" } } }

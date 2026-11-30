@@ -666,3 +666,27 @@ const value: models.ResourceHeartbeatDataSandbox = {
   resourceType: "sandbox",
 };
 ```
+
+### `models.ResourceHeartbeatDataCustom`
+
+```typescript
+const value: models.ResourceHeartbeatDataCustom = {
+  data: {
+    status: {
+      collectionIssues: [
+        {
+          message: "<value>",
+          reason: "not-installed",
+          severity: "error",
+          source: "<value>",
+        },
+      ],
+      health: "unhealthy",
+      lifecycle: "deleting",
+      partial: false,
+      stale: false,
+    },
+  },
+  resourceType: "<value>",
+};
+```

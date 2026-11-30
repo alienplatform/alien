@@ -4,38 +4,191 @@
 */
 
 import * as z from "zod";
-import { ArtifactRegistryBindingSchema } from "./artifact-registry-binding-schema.js";
+import { AcrArtifactRegistryBindingSchema } from "./acr-artifact-registry-binding-schema.js";
+import { AuroraPostgresBindingSchema } from "./aurora-postgres-binding-schema.js";
+import { AzureManagedRedisBindingSchema } from "./azure-managed-redis-binding-schema.js";
+import { BedrockAiBindingSchema } from "./bedrock-ai-binding-schema.js";
+import { BlobStorageBindingSchema } from "./blob-storage-binding-schema.js";
+import { CloudSqlPostgresBindingSchema } from "./cloud-sql-postgres-binding-schema.js";
 import { ContainerAppsEnvironmentBindingSchema } from "./container-apps-environment-binding-schema.js";
 import { CustomExternalBindingSchema } from "./custom-external-binding-schema.js";
-import { ExternalAiSchema } from "./external-ai-schema.js";
-import { KvBindingSchema } from "./kv-binding-schema.js";
-import { PostgresBindingSchema } from "./postgres-binding-schema.js";
-import { QueueBindingSchema } from "./queue-binding-schema.js";
-import { RedisBindingSchema } from "./redis-binding-schema.js";
-import { StorageBindingSchema } from "./storage-binding-schema.js";
-import { VaultBindingSchema } from "./vault-binding-schema.js";
+import { DynamodbKvBindingSchema } from "./dynamodb-kv-binding-schema.js";
+import { EcrArtifactRegistryBindingSchema } from "./ecr-artifact-registry-binding-schema.js";
+import { ElastiCacheRedisBindingSchema } from "./elasti-cache-redis-binding-schema.js";
+import { ExternalAiBindingSchema } from "./external-ai-binding-schema.js";
+import { ExternalPostgresBindingSchema } from "./external-postgres-binding-schema.js";
+import { ExternalRedisBindingSchema } from "./external-redis-binding-schema.js";
+import { FirestoreKvBindingSchema } from "./firestore-kv-binding-schema.js";
+import { FlexibleServerPostgresBindingSchema } from "./flexible-server-postgres-binding-schema.js";
+import { GarArtifactRegistryBindingSchema } from "./gar-artifact-registry-binding-schema.js";
+import { GcsStorageBindingSchema } from "./gcs-storage-binding-schema.js";
+import { KeyVaultBindingSchema } from "./key-vault-binding-schema.js";
+import { KubernetesSecretVaultBindingSchema } from "./kubernetes-secret-vault-binding-schema.js";
+import { LocalArtifactRegistryBindingSchema } from "./local-artifact-registry-binding-schema.js";
+import { LocalHttpQueueBindingSchema } from "./local-http-queue-binding-schema.js";
+import { LocalKvBindingSchema } from "./local-kv-binding-schema.js";
+import { LocalPostgresBindingSchema } from "./local-postgres-binding-schema.js";
+import { LocalQueueBindingSchema } from "./local-queue-binding-schema.js";
+import { LocalRedisBindingSchema } from "./local-redis-binding-schema.js";
+import { LocalStorageBindingSchema } from "./local-storage-binding-schema.js";
+import { LocalVaultBindingSchema } from "./local-vault-binding-schema.js";
+import { MemorystoreRedisBindingSchema } from "./memorystore-redis-binding-schema.js";
+import { ParameterStoreVaultBindingSchema } from "./parameter-store-vault-binding-schema.js";
+import { PubSubQueueBindingSchema } from "./pub-sub-queue-binding-schema.js";
+import { RedisKvBindingSchema } from "./redis-kv-binding-schema.js";
+import { S3StorageBindingSchema } from "./s3-storage-binding-schema.js";
+import { SecretManagerVaultBindingSchema } from "./secret-manager-vault-binding-schema.js";
+import { ServiceBusQueueBindingSchema } from "./service-bus-queue-binding-schema.js";
+import { SqsQueueBindingSchema } from "./sqs-queue-binding-schema.js";
+import { TableStorageKvBindingSchema } from "./table-storage-kv-binding-schema.js";
 
 /**
  * @description Represents a binding to pre-existing infrastructure.\n\nThe binding type must match the resource type it\'s applied to.\nValidated at runtime by the executor.
  */
-export const ExternalBindingSchema = z.union([z.lazy(() => StorageBindingSchema).and(z.object({
+export const ExternalBindingSchema = z.union([z.lazy(() => S3StorageBindingSchema).and(z.object({
+    "service": z.enum(["s3"])
+    })).describe("S3 storage binding configuration.\n\nTargets AWS S3 by default. Setting `endpoint` targets any S3-compatible\nstore instead (MinIO, Ceph RGW, NetApp StorageGRID, Cloudflare R2, ...),\nwhich is how Kubernetes deployments outside a cloud account attach the\ncustomer's existing object storage.").and(z.object({
     "type": z.enum(["storage"])
-    })).describe("Service-type based storage binding that supports multiple storage providers"), z.lazy(() => QueueBindingSchema).and(z.object({
+    })).describe("AWS S3"), z.lazy(() => BlobStorageBindingSchema).and(z.object({
+    "service": z.enum(["blob"])
+    })).describe("Azure Blob Storage binding configuration").and(z.object({
+    "type": z.enum(["storage"])
+    })).describe("Azure Blob Storage"), z.lazy(() => GcsStorageBindingSchema).and(z.object({
+    "service": z.enum(["gcs"])
+    })).describe("Google Cloud Storage binding configuration").and(z.object({
+    "type": z.enum(["storage"])
+    })).describe("Google Cloud Storage"), z.lazy(() => LocalStorageBindingSchema).and(z.object({
+    "service": z.enum(["local-storage"])
+    })).describe("Local filesystem storage binding configuration").and(z.object({
+    "type": z.enum(["storage"])
+    })).describe("Local filesystem storage"), z.lazy(() => SqsQueueBindingSchema).and(z.object({
+    "service": z.enum(["sqs"])
+    })).describe("AWS SQS queue parameters").and(z.object({
     "type": z.enum(["queue"])
-    })).describe("Binding parameters for Queue at runtime or in templates."), z.lazy(() => KvBindingSchema).and(z.object({
+    })).describe("AWS SQS binding"), z.lazy(() => PubSubQueueBindingSchema).and(z.object({
+    "service": z.enum(["pubsub"])
+    })).describe("GCP Pub/Sub parameters").and(z.object({
+    "type": z.enum(["queue"])
+    })).describe("GCP Pub/Sub binding"), z.lazy(() => ServiceBusQueueBindingSchema).and(z.object({
+    "service": z.enum(["servicebus"])
+    })).describe("Azure Service Bus parameters").and(z.object({
+    "type": z.enum(["queue"])
+    })).describe("Azure Service Bus binding"), z.lazy(() => LocalQueueBindingSchema).and(z.object({
+    "service": z.enum(["local-queue"])
+    })).describe("Local queue parameters").and(z.object({
+    "type": z.enum(["queue"])
+    })).describe("Local development queue binding"), z.lazy(() => LocalHttpQueueBindingSchema).and(z.object({
+    "service": z.enum(["local-queue-http"])
+    })).describe("Connection to one manager-owned local queue. Old SDKs reject its distinct service tag.").and(z.object({
+    "type": z.enum(["queue"])
+    })).describe("Manager-owned local queue, accessed directly over HTTP."), z.lazy(() => DynamodbKvBindingSchema).and(z.object({
+    "service": z.enum(["dynamodb"])
+    })).describe("AWS DynamoDB KV binding configuration").and(z.object({
     "type": z.enum(["kv"])
-    })).describe("Represents a KV binding for key-value storage across platforms"), z.lazy(() => ArtifactRegistryBindingSchema).and(z.object({
+    })).describe("AWS DynamoDB binding"), z.lazy(() => FirestoreKvBindingSchema).and(z.object({
+    "service": z.enum(["firestore"])
+    })).describe("GCP Firestore KV binding configuration").and(z.object({
+    "type": z.enum(["kv"])
+    })).describe("GCP Firestore binding"), z.lazy(() => TableStorageKvBindingSchema).and(z.object({
+    "service": z.enum(["tablestorage"])
+    })).describe("Azure Table Storage KV binding configuration").and(z.object({
+    "type": z.enum(["kv"])
+    })).describe("Azure Table Storage binding"), z.lazy(() => RedisKvBindingSchema).and(z.object({
+    "service": z.enum(["redis"])
+    })).describe("Redis KV binding configuration").and(z.object({
+    "type": z.enum(["kv"])
+    })).describe("Redis binding (for Kubernetes/local)"), z.lazy(() => LocalKvBindingSchema).and(z.object({
+    "service": z.enum(["local-kv"])
+    })).describe("Local development KV binding configuration").and(z.object({
+    "type": z.enum(["kv"])
+    })).describe("Local development KV (for testing)"), z.lazy(() => EcrArtifactRegistryBindingSchema).and(z.object({
+    "service": z.enum(["ecr"])
+    })).describe("AWS ECR (Elastic Container Registry) binding configuration").and(z.object({
     "type": z.enum(["artifact_registry"])
-    })).describe("Service-type based artifact registry binding that supports multiple registry providers"), z.lazy(() => VaultBindingSchema).and(z.object({
+    })).describe("AWS ECR (Elastic Container Registry)"), z.lazy(() => AcrArtifactRegistryBindingSchema).and(z.object({
+    "service": z.enum(["acr"])
+    })).describe("Azure Container Registry binding configuration").and(z.object({
+    "type": z.enum(["artifact_registry"])
+    })).describe("Azure Container Registry"), z.lazy(() => GarArtifactRegistryBindingSchema).and(z.object({
+    "service": z.enum(["gar"])
+    })).describe("Google Artifact Registry binding configuration").and(z.object({
+    "type": z.enum(["artifact_registry"])
+    })).describe("Google Artifact Registry"), z.lazy(() => LocalArtifactRegistryBindingSchema).and(z.object({
+    "service": z.enum(["local"])
+    })).describe("Local container registry binding configuration.\n\nThe local registry runs on localhost only and does not require authentication.\nSecurity boundary is the OS process isolation on the customer's machine.\nExternal image access is secured by the manager's registry proxy (deployment tokens).").and(z.object({
+    "type": z.enum(["artifact_registry"])
+    })).describe("Local container registry"), z.lazy(() => ParameterStoreVaultBindingSchema).and(z.object({
+    "service": z.enum(["parameter-store"])
+    })).describe("AWS SSM Parameter Store vault binding configuration").and(z.object({
     "type": z.enum(["vault"])
-    })).describe("Represents a vault binding for secure secret management"), z.lazy(() => ContainerAppsEnvironmentBindingSchema).and(z.object({
+    })).describe("AWS SSM Parameter Store binding (SecureString)"), z.lazy(() => SecretManagerVaultBindingSchema).and(z.object({
+    "service": z.enum(["secret-manager"])
+    })).describe("GCP Secret Manager vault binding configuration").and(z.object({
+    "type": z.enum(["vault"])
+    })).describe("GCP Secret Manager binding"), z.lazy(() => KeyVaultBindingSchema).and(z.object({
+    "service": z.enum(["key-vault"])
+    })).describe("Azure Key Vault binding configuration").and(z.object({
+    "type": z.enum(["vault"])
+    })).describe("Azure Key Vault binding"), z.lazy(() => KubernetesSecretVaultBindingSchema).and(z.object({
+    "service": z.enum(["kubernetes-secret"])
+    })).describe("Kubernetes Secrets vault binding configuration").and(z.object({
+    "type": z.enum(["vault"])
+    })).describe("Kubernetes Secrets binding (native K8s secret storage)"), z.lazy(() => LocalVaultBindingSchema).and(z.object({
+    "service": z.enum(["local-vault"])
+    })).describe("Local development vault binding (for testing/development)").and(z.object({
+    "type": z.enum(["vault"])
+    })).describe("Local development vault"), z.lazy(() => ContainerAppsEnvironmentBindingSchema).and(z.object({
     "type": z.enum(["container_apps_environment"])
-    })).describe("Binding configuration for a pre-existing Azure Container Apps Environment.\n\nUsed when deploying to an existing environment instead of having Alien provision one.\nThis is useful for shared environments (e.g., test infrastructure) or enterprise\nsetups where environments are managed by a separate team."), z.lazy(() => PostgresBindingSchema).and(z.object({
+    })).describe("Binding configuration for a pre-existing Azure Container Apps Environment.\n\nUsed when deploying to an existing environment instead of having Alien provision one.\nThis is useful for shared environments (e.g., test infrastructure) or enterprise\nsetups where environments are managed by a separate team."), z.lazy(() => AuroraPostgresBindingSchema).and(z.object({
+    "service": z.enum(["aurora"])
+    })).describe("AWS Aurora Serverless v2 binding.").and(z.object({
     "type": z.enum(["postgres"])
-    })).describe("Connection details for a Postgres database, one variant per backend."), z.lazy(() => RedisBindingSchema).and(z.object({
+    })).describe("AWS Aurora Serverless v2 (cluster endpoint + secret ARN)."), z.lazy(() => AuroraPostgresBindingSchema).and(z.object({
+    "service": z.enum(["aurora-managed"])
+    })).describe("AWS Aurora Serverless v2 binding.").and(z.object({
+    "type": z.enum(["postgres"])
+    })).describe("Aurora-managed JSON credentials. Separate tag makes older readers reject\nthis binding rather than treating the JSON document as a raw password."), z.lazy(() => CloudSqlPostgresBindingSchema).and(z.object({
+    "service": z.enum(["cloud-sql"])
+    })).describe("GCP Cloud SQL binding.").and(z.object({
+    "type": z.enum(["postgres"])
+    })).describe("GCP Cloud SQL (host + secret name)."), z.lazy(() => FlexibleServerPostgresBindingSchema).and(z.object({
+    "service": z.enum(["flexible-server"])
+    })).describe("Azure Flexible Server binding.").and(z.object({
+    "type": z.enum(["postgres"])
+    })).describe("Azure Database for PostgreSQL — Flexible Server (host + secret URI)."), z.lazy(() => ExternalPostgresBindingSchema).and(z.object({
+    "service": z.enum(["external"])
+    })).describe("Operator-provided / BYO database binding.").and(z.object({
+    "type": z.enum(["postgres"])
+    })).describe("Operator-provided / BYO database (Kubernetes, on-prem, or cloud override)."), z.lazy(() => LocalPostgresBindingSchema).and(z.object({
+    "service": z.enum(["local-postgres"])
+    })).describe("Local embedded Postgres binding.").and(z.object({
+    "type": z.enum(["postgres"])
+    })).describe("Local embedded Postgres process."), z.lazy(() => ElastiCacheRedisBindingSchema).and(z.object({
+    "service": z.enum(["elasticache"])
+    })).describe("AWS ElastiCache binding.").and(z.object({
     "type": z.enum(["redis"])
-    })).describe("Connection details for a Redis-compatible server, one variant per backend.\n\nService tags are unique across all binding enums (serde dispatches on\n`service` alone), so the key-value store's `redis` tag is not reused."), z.lazy(() => ExternalAiSchema).and(z.object({
+    })).describe("AWS ElastiCache for Valkey (primary endpoint + AUTH token secret ARN)."), z.lazy(() => MemorystoreRedisBindingSchema).and(z.object({
+    "service": z.enum(["memorystore"])
+    })).describe("GCP Memorystore binding.").and(z.object({
+    "type": z.enum(["redis"])
+    })).describe("GCP Memorystore for Valkey (PSC address + CA + secret name)."), z.lazy(() => AzureManagedRedisBindingSchema).and(z.object({
+    "service": z.enum(["azure-managed-redis"])
+    })).describe("Azure Managed Redis binding.").and(z.object({
+    "type": z.enum(["redis"])
+    })).describe("Azure Managed Redis (private endpoint host + database resource ID)."), z.lazy(() => ExternalRedisBindingSchema).and(z.object({
+    "service": z.enum(["external"])
+    })).describe("Operator-provided server binding.").and(z.object({
+    "type": z.enum(["redis"])
+    })).describe("Operator-provided server (Kubernetes, on-prem, or cloud override)."), z.lazy(() => LocalRedisBindingSchema).and(z.object({
+    "service": z.enum(["local-redis"])
+    })).describe("Local Valkey binding.").and(z.object({
+    "type": z.enum(["redis"])
+    })).describe("Local Valkey container."), z.lazy(() => BedrockAiBindingSchema).and(z.object({
+    "service": z.enum(["bedrock"])
+    })).describe("AWS Bedrock AI binding configuration").and(z.object({
     "type": z.enum(["ai"])
-    })).describe("What an installer supplies for an AI resource with an external binding.\n\nTwo inputs, told apart by whether the JSON carries a `service` tag (other than `external-ai`):\n- `{ \"provider\", \"apiKey\" }` — BYO key (the original input; stored deployments and Helm values\n  carry it, so it parses exactly as before). `{ \"service\": \"external-ai\", \"provider\",\n  \"apiKey\" }` also parses, as it did before the cloud-identity form existed.\n- `{ \"service\": \"bedrock\", \"region\" }` — the cloud's own AI service, called with the workload's\n  ambient identity (for example an EKS pod's IRSA role). No key, no Secret.\n\nThe cloud-identity form needs the pod to have its own AWS identity: on Kubernetes, an IRSA role\non the service account (or an EKS Pod Identity association) with `bedrock:InvokeModel` and\n`bedrock:InvokeModelWithResponseStream`. Without one the gateway refuses to sign and never uses\nthe node's role. The `region` must be a plain AWS region name such as `us-east-1`.\n\nAccess is not checked at install time (the setup credentials cannot speak for the pod's role):\nit is checked on the first call, and a model the role cannot use fails with\n`provider_access_unavailable`.\n\nUntagged, because the BYO-key input has no tag and must keep parsing unchanged. The two shapes\ncannot overlap: the ambient one requires `service`, the key one requires `provider` and `apiKey`.\n`Deserialize` is hand-written (see below) so a typo gets an error naming both accepted forms, and\nso an ambient input carrying an unused key such as `apiKey` is refused instead of dropped."), z.lazy(() => CustomExternalBindingSchema)]).describe("Represents a binding to pre-existing infrastructure.\n\nThe binding type must match the resource type it's applied to.\nValidated at runtime by the executor.")
+    })).describe("AWS Bedrock, signed with the workload's AWS credential chain."), z.lazy(() => ExternalAiBindingSchema).and(z.object({
+    "type": z.enum(["ai"])
+    })).describe("External AI provider binding configuration (BYO-key).\n\nThe operator-supplied secret rides inside the binding via\n`BindingValue<String>`, so it is a literal on cloud platforms and gains\nKubernetes SecretRef resolution for free (`extract_binding_secrets` walks\nthe binding JSON for `secretRef`)."), z.lazy(() => CustomExternalBindingSchema)]).describe("Represents a binding to pre-existing infrastructure.\n\nThe binding type must match the resource type it's applied to.\nValidated at runtime by the executor.")
 
 export type ExternalBinding = z.infer<typeof ExternalBindingSchema>

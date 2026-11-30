@@ -9,7 +9,29 @@ import { StackImportResponse } from "@alienplatform/manager-api/models";
 
 let value: StackImportResponse = {
   deploymentId: "<id>",
-  stackSettings: {},
+  stackSettings: {
+    externalBindings: {
+      "key": {
+        host: "miserable-metal.org",
+        instanceName: "<value>",
+        port: {
+          secretRef: {
+            key: "<key>",
+            name: "<value>",
+          },
+        },
+        serverCaCertificates: {
+          secretRef: {
+            key: "<key>",
+            name: "<value>",
+          },
+        },
+        username: "Joesph32",
+        service: "memorystore",
+        type: "redis",
+      },
+    },
+  },
   stackState: {
     platform: "azure",
     resourcePrefix: "<value>",

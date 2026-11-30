@@ -36,7 +36,7 @@ let value: ResourceHeartbeatDataArtifactRegistry = {
 
 ## Fields
 
-| Field                                  | Type                                   | Required                               | Description                            |
-| -------------------------------------- | -------------------------------------- | -------------------------------------- | -------------------------------------- |
-| `data`                                 | *models.ArtifactRegistryHeartbeatData* | :heavy_check_mark:                     | N/A                                    |
-| `resourceType`                         | *"artifact-registry"*                  | :heavy_check_mark:                     | N/A                                    |
+| Field                                                                            | Type                                                                             | Required                                                                         | Description                                                                      |
+| -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `data`                                                                           | *models.ArtifactRegistryHeartbeatData*                                           | :heavy_check_mark:                                                               | N/A                                                                              |
+| `resourceType`                                                                   | [models.ResourceTypeArtifactRegistry](../models/resourcetypeartifactregistry.md) | :heavy_check_mark:                                                               | N/A                                                                              |

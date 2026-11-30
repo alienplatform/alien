@@ -44,6 +44,14 @@ export type InitializeRequest = {
   resourcePrefix?: string | null | undefined;
   scope?: string | null | undefined;
   /**
+   * What the client's setup run can do, such as `create-keys`. A standalone manager
+   *
+   * @remarks
+   * accepts and ignores it; embedded managers forward it to their control plane.
+   * Older clients omit it.
+   */
+  setupCapabilities?: Array<string> | undefined;
+  /**
    * Customer setup item selected from the deployment-group contract.
    */
   setupItem?: string | null | undefined;
@@ -69,6 +77,7 @@ export type InitializeRequest$Outbound = {
   publicSubdomain?: string | null | undefined;
   resourcePrefix?: string | null | undefined;
   scope?: string | null | undefined;
+  setupCapabilities?: Array<string> | undefined;
   setupItem?: string | null | undefined;
   setupMethod?: string | null | undefined;
   stackSettings?: StackSettings$Outbound | null | undefined;
@@ -89,6 +98,7 @@ export const InitializeRequest$outboundSchema: z.ZodType<
   publicSubdomain: z.nullable(z.string()).optional(),
   resourcePrefix: z.nullable(z.string()).optional(),
   scope: z.nullable(z.string()).optional(),
+  setupCapabilities: z.array(z.string()).optional(),
   setupItem: z.nullable(z.string()).optional(),
   setupMethod: z.nullable(z.string()).optional(),
   stackSettings: z.nullable(StackSettings$outboundSchema).optional(),

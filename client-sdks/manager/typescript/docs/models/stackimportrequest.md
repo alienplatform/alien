@@ -24,7 +24,29 @@ let value: StackImportRequest = {
   setupFingerprintVersion: 284982,
   setupImportFormatVersion: 761418,
   setupTarget: "<value>",
-  stackSettings: {},
+  stackSettings: {
+    externalBindings: {
+      "key": {
+        host: "miserable-metal.org",
+        instanceName: "<value>",
+        port: {
+          secretRef: {
+            key: "<key>",
+            name: "<value>",
+          },
+        },
+        serverCaCertificates: {
+          secretRef: {
+            key: "<key>",
+            name: "<value>",
+          },
+        },
+        username: "Joesph32",
+        service: "memorystore",
+        type: "redis",
+      },
+    },
+  },
 };
 ```
 

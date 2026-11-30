@@ -116,6 +116,16 @@ async function run() {
   const result = await alienManager.deployments.createDeployment({
     name: "<value>",
     platform: "azure",
+    stackSettings: {
+      externalBindings: {
+        "key": {
+          accountName: "<value>",
+          containerName: "<value>",
+          service: "blob",
+          type: "storage",
+        },
+      },
+    },
   });
 
   console.log(result);
@@ -143,6 +153,16 @@ async function run() {
   const res = await deploymentsCreateDeployment(alienManager, {
     name: "<value>",
     platform: "azure",
+    stackSettings: {
+      externalBindings: {
+        "key": {
+          accountName: "<value>",
+          containerName: "<value>",
+          service: "blob",
+          type: "storage",
+        },
+      },
+    },
   });
   if (res.ok) {
     const { value: result } = res;

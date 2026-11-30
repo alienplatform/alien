@@ -32,7 +32,7 @@ let value: ResourceHeartbeatDataBuild = {
 
 ## Fields
 
-| Field                       | Type                        | Required                    | Description                 |
-| --------------------------- | --------------------------- | --------------------------- | --------------------------- |
-| `data`                      | *models.BuildHeartbeatData* | :heavy_check_mark:          | N/A                         |
-| `resourceType`              | *"build"*                   | :heavy_check_mark:          | N/A                         |
+| Field                                                      | Type                                                       | Required                                                   | Description                                                |
+| ---------------------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------- |
+| `data`                                                     | *models.BuildHeartbeatData*                                | :heavy_check_mark:                                         | N/A                                                        |
+| `resourceType`                                             | [models.ResourceTypeBuild](../models/resourcetypebuild.md) | :heavy_check_mark:                                         | N/A                                                        |

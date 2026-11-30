@@ -7,6 +7,29 @@ import { InitializeRequest } from "@alienplatform/manager-api/models";
 
 let value: InitializeRequest = {
   initialDesiredRelease: "active",
+  stackSettings: {
+    externalBindings: {
+      "key": {
+        host: "miserable-metal.org",
+        instanceName: "<value>",
+        port: {
+          secretRef: {
+            key: "<key>",
+            name: "<value>",
+          },
+        },
+        serverCaCertificates: {
+          secretRef: {
+            key: "<key>",
+            name: "<value>",
+          },
+        },
+        username: "Joesph32",
+        service: "memorystore",
+        type: "redis",
+      },
+    },
+  },
 };
 ```
 
@@ -24,6 +47,7 @@ let value: InitializeRequest = {
 | `publicSubdomain`                                                                                                                                                                                             | *string*                                                                                                                                                                                                      | :heavy_minus_sign:                                                                                                                                                                                            | Subdomain to request under the generated domain, used by stores that assign one.                                                                                                                              |
 | `resourcePrefix`                                                                                                                                                                                              | *string*                                                                                                                                                                                                      | :heavy_minus_sign:                                                                                                                                                                                            | Stable prefix for resources owned by this deployment.                                                                                                                                                         |
 | `scope`                                                                                                                                                                                                       | *string*                                                                                                                                                                                                      | :heavy_minus_sign:                                                                                                                                                                                            | N/A                                                                                                                                                                                                           |
+| `setupCapabilities`                                                                                                                                                                                           | *string*[]                                                                                                                                                                                                    | :heavy_minus_sign:                                                                                                                                                                                            | What the client's setup run can do, such as `create-keys`. A standalone manager<br/>accepts and ignores it; embedded managers forward it to their control plane.<br/>Older clients omit it.                   |
 | `setupItem`                                                                                                                                                                                                   | *string*                                                                                                                                                                                                      | :heavy_minus_sign:                                                                                                                                                                                            | Customer setup item selected from the deployment-group contract.                                                                                                                                              |
 | `setupMethod`                                                                                                                                                                                                 | *string*                                                                                                                                                                                                      | :heavy_minus_sign:                                                                                                                                                                                            | Setup method that is registering this deployment, such as `manual` for<br/>rendered Operator manifests or `helm` for generated Helm installs.                                                                 |
 | `stackSettings`                                                                                                                                                                                               | [models.StackSettings](../models/stacksettings.md)                                                                                                                                                            | :heavy_minus_sign:                                                                                                                                                                                            | N/A                                                                                                                                                                                                           |

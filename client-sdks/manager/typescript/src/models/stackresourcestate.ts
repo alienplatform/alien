@@ -48,6 +48,15 @@ export type StackResourceState = {
    * This preserves the full dependency information from the stack definition.
    */
   dependencies?: Array<ResourceRef> | undefined;
+  /**
+   * Whether this resource owes an update because a dependency is changing, though its own
+   *
+   * @remarks
+   * config is not. The update waits until the dependency has rolled to the release being
+   * applied, so the owed update must survive between plans and restarts. Cleared when the
+   * update starts. State written before this field existed reads as not owing one.
+   */
+  dependencyUpdatePending?: boolean | undefined;
   description?: string | null | undefined;
   /**
    * Presentation metadata from the effective resource entry, outside runtime configuration.
@@ -88,6 +97,17 @@ export type StackResourceState = {
    */
   remoteBindingParams?: any | undefined;
   /**
+   * The rollout in which an update ran because the controller asked for one while the
+   *
+   * @remarks
+   * config was unchanged. While the controller keeps asking in that same rollout, its
+   * dependents no longer wait for it, so a check that never settles cannot hold them back
+   * for good. A later rollout is a new request and is waited for again. Cleared once the
+   * controller stops asking. State written before this field existed (it was a flag then)
+   * reads as none.
+   */
+  requestedUpdateRan?: string | null | undefined;
+  /**
    * Tracks consecutive retry attempts for the current state transition.
    */
   retryAttempt?: number | undefined;
@@ -110,6 +130,7 @@ export const StackResourceState$inboundSchema: z.ZodType<
   config: BaseResource$inboundSchema,
   controllerPlatform: z.nullable(PlatformEnum$inboundSchema).optional(),
   dependencies: z.array(ResourceRef$inboundSchema).optional(),
+  dependencyUpdatePending: z.boolean().optional(),
   description: z.nullable(z.string()).optional(),
   displayName: z.nullable(z.string()).optional(),
   error: z.nullable(AlienError$inboundSchema).optional(),
@@ -120,6 +141,7 @@ export const StackResourceState$inboundSchema: z.ZodType<
   previousConfig: z.nullable(BaseResource$inboundSchema).optional(),
   progress: z.nullable(z.string()).optional(),
   remoteBindingParams: z.any().optional(),
+  requestedUpdateRan: z.nullable(z.string()).optional(),
   retryAttempt: z.int().optional(),
   status: ResourceStatus$inboundSchema,
   type: z.string(),

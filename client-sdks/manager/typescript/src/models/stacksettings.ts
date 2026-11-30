@@ -29,11 +29,11 @@ import {
 } from "./endpointaccess.js";
 import { SDKValidationError } from "./errors/sdkvalidationerror.js";
 import {
-  ExternalBindingUnion,
-  ExternalBindingUnion$inboundSchema,
-  ExternalBindingUnion$Outbound,
-  ExternalBindingUnion$outboundSchema,
-} from "./externalbindingunion.js";
+  ExternalBinding,
+  ExternalBinding$inboundSchema,
+  ExternalBinding$Outbound,
+  ExternalBinding$outboundSchema,
+} from "./externalbinding.js";
 import {
   HeartbeatsMode,
   HeartbeatsMode$inboundSchema,
@@ -103,7 +103,16 @@ export type StackSettings = {
    * Reachability of the deployment's public endpoints, fixed at setup.
    */
   endpointAccess?: EndpointAccess | undefined;
-  externalBindings?: { [k: string]: ExternalBindingUnion } | null | undefined;
+  /**
+   * Source address ranges (IPv4 or IPv6 CIDR, in canonical network form) allowed to reach
+   *
+   * @remarks
+   * the deployment's public endpoints, for example the ranges of a proxy in front of it.
+   * Empty means anyone can connect. At most 25 entries; needs `endpoint_access: internet`.
+   * Unlike `endpoint_access`, this can change on a running deployment.
+   */
+  endpointSourceRanges?: Array<string> | undefined;
+  externalBindings?: { [k: string]: ExternalBinding } | null | undefined;
   /**
    * How heartbeat health checks are handled.
    */
@@ -151,8 +160,9 @@ export const StackSettings$inboundSchema: z.ZodType<StackSettings, unknown> = z
     deploymentModel: DeploymentModel$inboundSchema.optional(),
     domains: z.nullable(DomainSettings$inboundSchema).optional(),
     endpointAccess: EndpointAccess$inboundSchema.optional(),
+    endpointSourceRanges: z.array(z.string()).optional(),
     externalBindings: z.nullable(
-      z.record(z.string(), ExternalBindingUnion$inboundSchema),
+      z.record(z.string(), ExternalBinding$inboundSchema),
     ).optional(),
     heartbeats: HeartbeatsMode$inboundSchema.optional(),
     kubernetes: z.nullable(KubernetesSettings$inboundSchema).optional(),
@@ -173,8 +183,9 @@ export type StackSettings$Outbound = {
   deploymentModel?: string | undefined;
   domains?: DomainSettings$Outbound | null | undefined;
   endpointAccess?: string | undefined;
+  endpointSourceRanges?: Array<string> | undefined;
   externalBindings?:
-    | { [k: string]: ExternalBindingUnion$Outbound }
+    | { [k: string]: ExternalBinding$Outbound }
     | null
     | undefined;
   heartbeats?: string | undefined;
@@ -198,8 +209,9 @@ export const StackSettings$outboundSchema: z.ZodType<
   deploymentModel: DeploymentModel$outboundSchema.optional(),
   domains: z.nullable(DomainSettings$outboundSchema).optional(),
   endpointAccess: EndpointAccess$outboundSchema.optional(),
+  endpointSourceRanges: z.array(z.string()).optional(),
   externalBindings: z.nullable(
-    z.record(z.string(), ExternalBindingUnion$outboundSchema),
+    z.record(z.string(), ExternalBinding$outboundSchema),
   ).optional(),
   heartbeats: HeartbeatsMode$outboundSchema.optional(),
   kubernetes: z.nullable(KubernetesSettings$outboundSchema).optional(),

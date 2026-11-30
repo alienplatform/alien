@@ -265,7 +265,9 @@ bearer. `caller: &Subject` is threaded into `DeploymentStore::reconcile`.
 
 * [listValues](docs/sdks/values/README.md#listvalues)
 * [putValues](docs/sdks/values/README.md#putvalues) - Stores the values, replacing any held in the same slots. With the header `If-None-Match: *` the request must carry exactly one value, and it is written only when its slot is empty, atomically: of several concurrent conditional writes to one slot exactly one succeeds. A manager that serves values (`capabilities.values` = 1) honours this header.
+* [deleteScope](docs/sdks/values/README.md#deletescope) - Removes every value of a setup link or registration scope, for when the link is revoked or the registration expires. A deployment scope is refused: its values go with the deployment.
 * [exportValues](docs/sdks/values/README.md#exportvalues) - Sends the stored values of the named slots to another manager, which writes them with the token given. The values go from this manager to the target; the response carries only the target's metadata. The caller's token must be an export token naming the target URL, and the request may name no other.
+* [moveValues](docs/sdks/values/README.md#movevalues) - Copies a setup link's values, or moves a registration's values, into the deployment created from it. Needs a signed claim that names the source and the deployment; nothing in the request body or path chooses the destination. Repeating a finished move changes nothing.
 * [verifyValues](docs/sdks/values/README.md#verifyvalues)
 * [deleteValue](docs/sdks/values/README.md#deletevalue)
 
@@ -378,9 +380,11 @@ bearer. `caller: &Subject` is threaded into `DeploymentStore::reconcile`.
 - [`syncRenew`](docs/sdks/sync/README.md#renew) - Renew an acquired deployment lease without writing deployment state.
 - [`tokensDeleteToken`](docs/sdks/tokens/README.md#deletetoken)
 - [`tokensListTokens`](docs/sdks/tokens/README.md#listtokens)
+- [`valuesDeleteScope`](docs/sdks/values/README.md#deletescope) - Removes every value of a setup link or registration scope, for when the link is revoked or the registration expires. A deployment scope is refused: its values go with the deployment.
 - [`valuesDeleteValue`](docs/sdks/values/README.md#deletevalue)
 - [`valuesExportValues`](docs/sdks/values/README.md#exportvalues) - Sends the stored values of the named slots to another manager, which writes them with the token given. The values go from this manager to the target; the response carries only the target's metadata. The caller's token must be an export token naming the target URL, and the request may name no other.
 - [`valuesListValues`](docs/sdks/values/README.md#listvalues)
+- [`valuesMoveValues`](docs/sdks/values/README.md#movevalues) - Copies a setup link's values, or moves a registration's values, into the deployment created from it. Needs a signed claim that names the source and the deployment; nothing in the request body or path chooses the destination. Repeating a finished move changes nothing.
 - [`valuesPutValues`](docs/sdks/values/README.md#putvalues) - Stores the values, replacing any held in the same slots. With the header `If-None-Match: *` the request must carry exactly one value, and it is written only when its slot is empty, atomically: of several concurrent conditional writes to one slot exactly one succeeds. A manager that serves values (`capabilities.values` = 1) honours this header.
 - [`valuesVerifyValues`](docs/sdks/values/README.md#verifyvalues)
 - [`vaultDeleteSecret`](docs/sdks/vault/README.md#deletesecret)
@@ -528,8 +532,8 @@ run();
 
 
 **Inherit from [`AlienManagerError`](./src/models/errors/alienmanagererror.ts)**:
-* [`ErrorResponse`](./src/models/errors/errorresponse.ts): Error response wrapper for API endpoints. Applicable to 8 of 72 methods.*
-* [`AlienError`](./src/models/errors/alienerror.ts): Canonical error container that provides a structured way to represent errors with rich metadata including error codes, human-readable messages, context, and chaining capabilities for error propagation.  This struct is designed to be both machine-readable and user-friendly, supporting serialization for API responses and detailed error reporting in distributed systems. Applicable to 3 of 72 methods.*
+* [`ErrorResponse`](./src/models/errors/errorresponse.ts): Error response wrapper for API endpoints. Applicable to 8 of 74 methods.*
+* [`AlienError`](./src/models/errors/alienerror.ts): Canonical error container that provides a structured way to represent errors with rich metadata including error codes, human-readable messages, context, and chaining capabilities for error propagation.  This struct is designed to be both machine-readable and user-friendly, supporting serialization for API responses and detailed error reporting in distributed systems. Applicable to 3 of 74 methods.*
 * [`ResponseValidationError`](./src/models/errors/responsevalidationerror.ts): Type mismatch between the data returned from the server and the structure expected by the SDK. See `error.rawValue` for the raw value and `error.pretty()` for a nicely formatted multi-line string.
 
 </details>
