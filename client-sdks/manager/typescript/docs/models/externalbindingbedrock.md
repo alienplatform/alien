@@ -1,0 +1,23 @@
+# ExternalBindingBedrock
+
+External AI binding: a BYO-key provider (OpenAI/Anthropic, etc.) or a cloud AI service reached with the workload's own identity (Bedrock): AWS Bedrock, signed with the workload's AWS credential chain.
+
+## Example Usage
+
+```typescript
+import { ExternalBindingBedrock } from "@alienplatform/manager-api/models";
+
+let value: ExternalBindingBedrock = {
+  region: "<value>",
+  service: "bedrock",
+  type: "ai",
+};
+```
+
+## Fields
+
+| Field                                                                                                                                                                                                             | Type                                                                                                                                                                                                              | Required                                                                                                                                                                                                          | Description                                                                                                                                                                                                       |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `region`                                                                                                                                                                                                          | *string*                                                                                                                                                                                                          | :heavy_check_mark:                                                                                                                                                                                                | The AWS region where Bedrock is accessed (for example `us-east-1`). The gateway builds<br/>`https://bedrock-runtime.<region>.amazonaws.com` from it, so parsing refuses anything<br/>that is not a plain AWS region name. |
+| `service`                                                                                                                                                                                                         | [models.ServiceBedrockEnum](../models/servicebedrockenum.md)                                                                                                                                                      | :heavy_check_mark:                                                                                                                                                                                                | N/A                                                                                                                                                                                                               |
+| `type`                                                                                                                                                                                                            | [models.TypeAi1](../models/typeai1.md)                                                                                                                                                                            | :heavy_check_mark:                                                                                                                                                                                                | N/A                                                                                                                                                                                                               |

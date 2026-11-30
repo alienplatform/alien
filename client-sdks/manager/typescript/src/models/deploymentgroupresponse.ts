@@ -8,8 +8,23 @@ import { Result as SafeParseResult } from "../types/fp.js";
 import { SDKValidationError } from "./errors/sdkvalidationerror.js";
 
 export type DeploymentGroupResponse = {
+  /**
+   * Required by the platform-SDK DeploymentGroup schema, which allows
+   *
+   * @remarks
+   * only `customer` or `team`. `customer` is the schema's default for
+   * every group; standalone has no approval workflow that reads it.
+   */
+  accessApprover: string;
   createdAt: string;
   deploymentCount: number;
+  /**
+   * Required (nullable) by the platform-SDK DeploymentGroup schema.
+   *
+   * @remarks
+   * Standalone groups have no integrating-application identifier.
+   */
+  externalId?: string | null | undefined;
   id: string;
   maxDeployments: number;
   name: string;
@@ -32,8 +47,10 @@ export const DeploymentGroupResponse$inboundSchema: z.ZodType<
   DeploymentGroupResponse,
   unknown
 > = z.object({
+  accessApprover: z.string(),
   createdAt: z.string(),
   deploymentCount: z.int(),
+  externalId: z.nullable(z.string()).optional(),
   id: z.string(),
   maxDeployments: z.int(),
   name: z.string(),

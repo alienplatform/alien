@@ -45,6 +45,17 @@ const alienManager = new AlienManager({
 async function run() {
   const result = await alienManager.sync.initialize({
     initialDesiredRelease: "none",
+    stackSettings: {
+      externalBindings: {
+        "key": {
+          accountName: "<value>",
+          resourceGroupName: "<value>",
+          tableName: "<value>",
+          service: "tablestorage",
+          type: "kv",
+        },
+      },
+    },
   });
 
   console.log(result);
@@ -71,6 +82,17 @@ const alienManager = new AlienManagerCore({
 async function run() {
   const res = await syncInitialize(alienManager, {
     initialDesiredRelease: "none",
+    stackSettings: {
+      externalBindings: {
+        "key": {
+          accountName: "<value>",
+          resourceGroupName: "<value>",
+          tableName: "<value>",
+          service: "tablestorage",
+          type: "kv",
+        },
+      },
+    },
   });
   if (res.ok) {
     const { value: result } = res;

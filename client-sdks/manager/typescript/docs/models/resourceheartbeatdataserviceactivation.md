@@ -25,7 +25,7 @@ let value: ResourceHeartbeatDataServiceActivation = {
 
 ## Fields
 
-| Field                                   | Type                                    | Required                                | Description                             |
-| --------------------------------------- | --------------------------------------- | --------------------------------------- | --------------------------------------- |
-| `data`                                  | *models.ServiceActivationHeartbeatData* | :heavy_check_mark:                      | N/A                                     |
-| `resourceType`                          | *"service_activation"*                  | :heavy_check_mark:                      | N/A                                     |
+| Field                                                                              | Type                                                                               | Required                                                                           | Description                                                                        |
+| ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `data`                                                                             | *models.ServiceActivationHeartbeatData*                                            | :heavy_check_mark:                                                                 | N/A                                                                                |
+| `resourceType`                                                                     | [models.ResourceTypeServiceActivation](../models/resourcetypeserviceactivation.md) | :heavy_check_mark:                                                                 | N/A                                                                                |

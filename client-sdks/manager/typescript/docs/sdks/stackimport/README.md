@@ -40,7 +40,22 @@ async function run() {
     setupFingerprintVersion: 325467,
     setupImportFormatVersion: 325467,
     setupTarget: "<value>",
-    stackSettings: {},
+    stackSettings: {
+      externalBindings: {
+        "key": {
+          accountName: "<value>",
+          resourceGroupName: {
+            secretRef: {
+              key: "<key>",
+              name: "<value>",
+            },
+          },
+          tableName: "<value>",
+          service: "tablestorage",
+          type: "kv",
+        },
+      },
+    },
   });
 
   console.log(result);
@@ -76,7 +91,22 @@ async function run() {
     setupFingerprintVersion: 325467,
     setupImportFormatVersion: 325467,
     setupTarget: "<value>",
-    stackSettings: {},
+    stackSettings: {
+      externalBindings: {
+        "key": {
+          accountName: "<value>",
+          resourceGroupName: {
+            secretRef: {
+              key: "<key>",
+              name: "<value>",
+            },
+          },
+          tableName: "<value>",
+          service: "tablestorage",
+          type: "kv",
+        },
+      },
+    },
   });
   if (res.ok) {
     const { value: result } = res;

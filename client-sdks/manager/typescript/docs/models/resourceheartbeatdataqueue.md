@@ -36,7 +36,7 @@ let value: ResourceHeartbeatDataQueue = {
 
 ## Fields
 
-| Field                       | Type                        | Required                    | Description                 |
-| --------------------------- | --------------------------- | --------------------------- | --------------------------- |
-| `data`                      | *models.QueueHeartbeatData* | :heavy_check_mark:          | N/A                         |
-| `resourceType`              | *"queue"*                   | :heavy_check_mark:          | N/A                         |
+| Field                                                      | Type                                                       | Required                                                   | Description                                                |
+| ---------------------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------- |
+| `data`                                                     | *models.QueueHeartbeatData*                                | :heavy_check_mark:                                         | N/A                                                        |
+| `resourceType`                                             | [models.ResourceTypeQueue](../models/resourcetypequeue.md) | :heavy_check_mark:                                         | N/A                                                        |

@@ -30,7 +30,7 @@ let value: ResourceHeartbeatDataWorker = {
 
 ## Fields
 
-| Field                        | Type                         | Required                     | Description                  |
-| ---------------------------- | ---------------------------- | ---------------------------- | ---------------------------- |
-| `data`                       | *models.WorkerHeartbeatData* | :heavy_check_mark:           | N/A                          |
-| `resourceType`               | *"worker"*                   | :heavy_check_mark:           | N/A                          |
+| Field                                                        | Type                                                         | Required                                                     | Description                                                  |
+| ------------------------------------------------------------ | ------------------------------------------------------------ | ------------------------------------------------------------ | ------------------------------------------------------------ |
+| `data`                                                       | *models.WorkerHeartbeatData*                                 | :heavy_check_mark:                                           | N/A                                                          |
+| `resourceType`                                               | [models.ResourceTypeWorker](../models/resourcetypeworker.md) | :heavy_check_mark:                                           | N/A                                                          |

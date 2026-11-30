@@ -45,7 +45,7 @@ let value: ResourceHeartbeatDataServiceAccount = {
 
 ## Fields
 
-| Field                                | Type                                 | Required                             | Description                          |
-| ------------------------------------ | ------------------------------------ | ------------------------------------ | ------------------------------------ |
-| `data`                               | *models.ServiceAccountHeartbeatData* | :heavy_check_mark:                   | N/A                                  |
-| `resourceType`                       | *"service-account"*                  | :heavy_check_mark:                   | N/A                                  |
+| Field                                                                        | Type                                                                         | Required                                                                     | Description                                                                  |
+| ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `data`                                                                       | *models.ServiceAccountHeartbeatData*                                         | :heavy_check_mark:                                                           | N/A                                                                          |
+| `resourceType`                                                               | [models.ResourceTypeServiceAccount](../models/resourcetypeserviceaccount.md) | :heavy_check_mark:                                                           | N/A                                                                          |

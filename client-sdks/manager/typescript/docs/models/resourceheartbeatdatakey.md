@@ -26,7 +26,7 @@ let value: ResourceHeartbeatDataKey = {
 
 ## Fields
 
-| Field                     | Type                      | Required                  | Description               |
-| ------------------------- | ------------------------- | ------------------------- | ------------------------- |
-| `data`                    | *models.KeyHeartbeatData* | :heavy_check_mark:        | N/A                       |
-| `resourceType`            | *"key"*                   | :heavy_check_mark:        | N/A                       |
+| Field                                                  | Type                                                   | Required                                               | Description                                            |
+| ------------------------------------------------------ | ------------------------------------------------------ | ------------------------------------------------------ | ------------------------------------------------------ |
+| `data`                                                 | *models.KeyHeartbeatData*                              | :heavy_check_mark:                                     | N/A                                                    |
+| `resourceType`                                         | [models.ResourceTypeKey](../models/resourcetypekey.md) | :heavy_check_mark:                                     | N/A                                                    |

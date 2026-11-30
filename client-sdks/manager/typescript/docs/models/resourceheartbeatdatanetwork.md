@@ -23,7 +23,7 @@ let value: ResourceHeartbeatDataNetwork = {
 
 ## Fields
 
-| Field                         | Type                          | Required                      | Description                   |
-| ----------------------------- | ----------------------------- | ----------------------------- | ----------------------------- |
-| `data`                        | *models.NetworkHeartbeatData* | :heavy_check_mark:            | N/A                           |
-| `resourceType`                | *"network"*                   | :heavy_check_mark:            | N/A                           |
+| Field                                                          | Type                                                           | Required                                                       | Description                                                    |
+| -------------------------------------------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------- |
+| `data`                                                         | *models.NetworkHeartbeatData*                                  | :heavy_check_mark:                                             | N/A                                                            |
+| `resourceType`                                                 | [models.ResourceTypeNetwork](../models/resourcetypenetwork.md) | :heavy_check_mark:                                             | N/A                                                            |

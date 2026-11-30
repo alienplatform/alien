@@ -37,20 +37,17 @@ let value: AgentSyncRequest = {
       controllerPlatform: "local",
       data: {
         data: {
-          data: {
-            enabled: false,
-            keyArn: "<value>",
-            keySpec: "<value>",
-            keyState: "<value>",
-            keyUsage: "<value>",
-            status: {
-              health: "unknown",
-              lifecycle: "deleted",
-            },
+          sandboxGroup: "<value>",
+          status: {
+            collectionIssues: [],
+            health: "unhealthy",
+            lifecycle: "unknown",
+            partial: true,
+            stale: false,
           },
-          provider: "aws-kms",
+          backend: "azureSandboxGroup",
         },
-        resourceType: "key",
+        resourceType: "sandbox",
       },
       observedAt: new Date("2024-11-09T03:49:51.293Z"),
       raw: [],

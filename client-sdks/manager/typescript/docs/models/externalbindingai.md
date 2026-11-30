@@ -1,6 +1,6 @@
 # ExternalBindingAi
 
-External AI provider binding (BYO-key OpenAI/Anthropic, etc.)
+External AI binding: a BYO-key provider (OpenAI/Anthropic, etc.) or a cloud AI service reached with the workload's own identity (Bedrock): A provider reached with a key the installer supplies.
 
 ## Example Usage
 
@@ -20,4 +20,4 @@ let value: ExternalBindingAi = {
 | -------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
 | `apiKey`                                                                                                             | *models.BindingValueStringUnion*                                                                                     | :heavy_check_mark:                                                                                                   | Represents a value that can be either a concrete value, a template expression,<br/>or a reference to a Kubernetes Secret |
 | `provider`                                                                                                           | *string*                                                                                                             | :heavy_check_mark:                                                                                                   | The external AI provider name (e.g., "openai", "anthropic")                                                          |
-| `type`                                                                                                               | [models.TypeAi](../models/typeai.md)                                                                                 | :heavy_check_mark:                                                                                                   | N/A                                                                                                                  |
+| `type`                                                                                                               | [models.TypeAi2](../models/typeai2.md)                                                                               | :heavy_check_mark:                                                                                                   | N/A                                                                                                                  |

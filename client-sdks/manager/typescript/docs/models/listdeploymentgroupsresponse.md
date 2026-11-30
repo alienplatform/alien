@@ -8,6 +8,7 @@ import { ListDeploymentGroupsResponse } from "@alienplatform/manager-api/models"
 let value: ListDeploymentGroupsResponse = {
   items: [
     {
+      accessApprover: "<value>",
       createdAt: "1719218365065",
       deploymentCount: 193894,
       id: "<id>",

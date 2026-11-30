@@ -46,7 +46,7 @@ let value: ResourceHeartbeatDataDaemon = {
 
 ## Fields
 
-| Field                        | Type                         | Required                     | Description                  |
-| ---------------------------- | ---------------------------- | ---------------------------- | ---------------------------- |
-| `data`                       | *models.DaemonHeartbeatData* | :heavy_check_mark:           | N/A                          |
-| `resourceType`               | *"daemon"*                   | :heavy_check_mark:           | N/A                          |
+| Field                                                        | Type                                                         | Required                                                     | Description                                                  |
+| ------------------------------------------------------------ | ------------------------------------------------------------ | ------------------------------------------------------------ | ------------------------------------------------------------ |
+| `data`                                                       | *models.DaemonHeartbeatData*                                 | :heavy_check_mark:                                           | N/A                                                          |
+| `resourceType`                                               | [models.ResourceTypeDaemon](../models/resourcetypedaemon.md) | :heavy_check_mark:                                           | N/A                                                          |

@@ -36,6 +36,12 @@ import {
   BindingValueVecStringUnion$Outbound,
   BindingValueVecStringUnion$outboundSchema,
 } from "./bindingvaluevecstringunion.js";
+import {
+  CustomExternalBinding,
+  CustomExternalBinding$inboundSchema,
+  CustomExternalBinding$Outbound,
+  CustomExternalBinding$outboundSchema,
+} from "./customexternalbinding.js";
 import { SDKValidationError } from "./errors/sdkvalidationerror.js";
 import {
   ExternalPasswordSecretKeyRef,
@@ -55,13 +61,13 @@ import {
   ExternalPostgresSslMode$outboundSchema,
 } from "./externalpostgressslmode.js";
 
-export const TypeAi = {
+export const TypeAi2 = {
   Ai: "ai",
 } as const;
-export type TypeAi = ClosedEnum<typeof TypeAi>;
+export type TypeAi2 = ClosedEnum<typeof TypeAi2>;
 
 /**
- * External AI provider binding (BYO-key OpenAI/Anthropic, etc.)
+ * External AI binding: a BYO-key provider (OpenAI/Anthropic, etc.) or a cloud AI service reached with the workload's own identity (Bedrock): A provider reached with a key the installer supplies.
  */
 export type ExternalBindingAi = {
   /**
@@ -75,8 +81,39 @@ export type ExternalBindingAi = {
    * The external AI provider name (e.g., "openai", "anthropic")
    */
   provider: string;
-  type: TypeAi;
+  type: TypeAi2;
 };
+
+export const ServiceBedrockEnum = {
+  Bedrock: "bedrock",
+} as const;
+export type ServiceBedrockEnum = ClosedEnum<typeof ServiceBedrockEnum>;
+
+export const TypeAi1 = {
+  Ai: "ai",
+} as const;
+export type TypeAi1 = ClosedEnum<typeof TypeAi1>;
+
+/**
+ * External AI binding: a BYO-key provider (OpenAI/Anthropic, etc.) or a cloud AI service reached with the workload's own identity (Bedrock): AWS Bedrock, signed with the workload's AWS credential chain.
+ */
+export type ExternalBindingBedrock = {
+  /**
+   * The AWS region where Bedrock is accessed (for example `us-east-1`). The gateway builds
+   *
+   * @remarks
+   * `https://bedrock-runtime.<region>.amazonaws.com` from it, so parsing refuses anything
+   * that is not a plain AWS region name.
+   */
+  region: string;
+  service: ServiceBedrockEnum;
+  type: TypeAi1;
+};
+
+export const ServiceLocalRedis = {
+  LocalRedis: "local-redis",
+} as const;
+export type ServiceLocalRedis = ClosedEnum<typeof ServiceLocalRedis>;
 
 export const TypeRedis5 = {
   Redis: "redis",
@@ -84,7 +121,7 @@ export const TypeRedis5 = {
 export type TypeRedis5 = ClosedEnum<typeof TypeRedis5>;
 
 /**
- * Local Valkey container.
+ * External Redis binding (operator-provided Redis-compatible server): Local Valkey container.
  */
 export type ExternalBindingLocalRedis = {
   /**
@@ -109,7 +146,7 @@ export type ExternalBindingLocalRedis = {
    * or a reference to a Kubernetes Secret
    */
   username: BindingValueStringUnion;
-  service: "local-redis";
+  service: ServiceLocalRedis;
   type: TypeRedis5;
 };
 
@@ -124,13 +161,18 @@ export type Password3 = ExternalPasswordSecretKeyRef | string;
  */
 export type Password4 = ExternalPasswordSecretKeyRef | string;
 
+export const ServiceExternal2 = {
+  External: "external",
+} as const;
+export type ServiceExternal2 = ClosedEnum<typeof ServiceExternal2>;
+
 export const TypeRedis4 = {
   Redis: "redis",
 } as const;
 export type TypeRedis4 = ClosedEnum<typeof TypeRedis4>;
 
 /**
- * Operator-provided server (Kubernetes, on-prem, or cloud override).
+ * External Redis binding (operator-provided Redis-compatible server): Operator-provided server (Kubernetes, on-prem, or cloud override).
  */
 export type ExternalBindingExternalRedis = {
   /**
@@ -166,9 +208,16 @@ export type ExternalBindingExternalRedis = {
    * or a reference to a Kubernetes Secret
    */
   username: BindingValueStringUnion;
-  service: "external";
+  service: ServiceExternal2;
   type: TypeRedis4;
 };
+
+export const ServiceAzureManagedRedis = {
+  AzureManagedRedis: "azure-managed-redis",
+} as const;
+export type ServiceAzureManagedRedis = ClosedEnum<
+  typeof ServiceAzureManagedRedis
+>;
 
 export const TypeRedis3 = {
   Redis: "redis",
@@ -176,7 +225,7 @@ export const TypeRedis3 = {
 export type TypeRedis3 = ClosedEnum<typeof TypeRedis3>;
 
 /**
- * Azure Managed Redis (private endpoint host + database resource ID).
+ * External Redis binding (operator-provided Redis-compatible server): Azure Managed Redis (private endpoint host + database resource ID).
  */
 export type ExternalBindingAzureManagedRedis = {
   /**
@@ -207,9 +256,14 @@ export type ExternalBindingAzureManagedRedis = {
    * or a reference to a Kubernetes Secret
    */
   username: BindingValueStringUnion;
-  service: "azure-managed-redis";
+  service: ServiceAzureManagedRedis;
   type: TypeRedis3;
 };
+
+export const ServiceMemorystore = {
+  Memorystore: "memorystore",
+} as const;
+export type ServiceMemorystore = ClosedEnum<typeof ServiceMemorystore>;
 
 export const TypeRedis2 = {
   Redis: "redis",
@@ -217,7 +271,7 @@ export const TypeRedis2 = {
 export type TypeRedis2 = ClosedEnum<typeof TypeRedis2>;
 
 /**
- * GCP Memorystore for Valkey (PSC address + CA + secret name).
+ * External Redis binding (operator-provided Redis-compatible server): GCP Memorystore for Valkey (PSC address + CA + secret name).
  */
 export type ExternalBindingMemorystore = {
   /**
@@ -255,9 +309,14 @@ export type ExternalBindingMemorystore = {
    * or a reference to a Kubernetes Secret
    */
   username: BindingValueStringUnion;
-  service: "memorystore";
+  service: ServiceMemorystore;
   type: TypeRedis2;
 };
+
+export const ServiceElasticache = {
+  Elasticache: "elasticache",
+} as const;
+export type ServiceElasticache = ClosedEnum<typeof ServiceElasticache>;
 
 export const TypeRedis1 = {
   Redis: "redis",
@@ -265,7 +324,7 @@ export const TypeRedis1 = {
 export type TypeRedis1 = ClosedEnum<typeof TypeRedis1>;
 
 /**
- * AWS ElastiCache for Valkey (primary endpoint + AUTH token secret ARN).
+ * External Redis binding (operator-provided Redis-compatible server): AWS ElastiCache for Valkey (primary endpoint + AUTH token secret ARN).
  */
 export type ExternalBindingElasticache = {
   /**
@@ -296,19 +355,14 @@ export type ExternalBindingElasticache = {
    * or a reference to a Kubernetes Secret
    */
   username: BindingValueStringUnion;
-  service: "elasticache";
+  service: ServiceElasticache;
   type: TypeRedis1;
 };
 
-/**
- * External Redis binding (operator-provided Redis-compatible server)
- */
-export type ExternalBindingUnion7 =
-  | ExternalBindingElasticache
-  | ExternalBindingMemorystore
-  | ExternalBindingAzureManagedRedis
-  | ExternalBindingExternalRedis
-  | ExternalBindingLocalRedis;
+export const ServiceLocalPostgres = {
+  LocalPostgres: "local-postgres",
+} as const;
+export type ServiceLocalPostgres = ClosedEnum<typeof ServiceLocalPostgres>;
 
 export const TypePostgres6 = {
   Postgres: "postgres",
@@ -316,7 +370,7 @@ export const TypePostgres6 = {
 export type TypePostgres6 = ClosedEnum<typeof TypePostgres6>;
 
 /**
- * Local embedded Postgres process.
+ * External Postgres binding (operator-provided / BYO database): Local embedded Postgres process.
  */
 export type ExternalBindingLocalPostgres = {
   /**
@@ -348,7 +402,7 @@ export type ExternalBindingLocalPostgres = {
    * or a reference to a Kubernetes Secret
    */
   username: BindingValueStringUnion;
-  service: "local-postgres";
+  service: ServiceLocalPostgres;
   type: TypePostgres6;
 };
 
@@ -368,13 +422,18 @@ export type Password2 =
   | ExternalPasswordSecretKeyRef
   | string;
 
+export const ServiceExternal1 = {
+  External: "external",
+} as const;
+export type ServiceExternal1 = ClosedEnum<typeof ServiceExternal1>;
+
 export const TypePostgres5 = {
   Postgres: "postgres",
 } as const;
 export type TypePostgres5 = ClosedEnum<typeof TypePostgres5>;
 
 /**
- * Operator-provided / BYO database (Kubernetes, on-prem, or cloud override).
+ * External Postgres binding (operator-provided / BYO database): Operator-provided / BYO database (Kubernetes, on-prem, or cloud override).
  */
 export type ExternalBindingExternalPostgres = {
   /**
@@ -421,9 +480,14 @@ export type ExternalBindingExternalPostgres = {
    * or a reference to a Kubernetes Secret
    */
   username: BindingValueStringUnion;
-  service: "external";
+  service: ServiceExternal1;
   type: TypePostgres5;
 };
+
+export const ServiceFlexibleServer = {
+  FlexibleServer: "flexible-server",
+} as const;
+export type ServiceFlexibleServer = ClosedEnum<typeof ServiceFlexibleServer>;
 
 export const TypePostgres4 = {
   Postgres: "postgres",
@@ -431,7 +495,7 @@ export const TypePostgres4 = {
 export type TypePostgres4 = ClosedEnum<typeof TypePostgres4>;
 
 /**
- * Azure Database for PostgreSQL — Flexible Server (host + secret URI).
+ * External Postgres binding (operator-provided / BYO database): Azure Database for PostgreSQL — Flexible Server (host + secret URI).
  */
 export type ExternalBindingFlexibleServer = {
   /**
@@ -469,9 +533,14 @@ export type ExternalBindingFlexibleServer = {
    * or a reference to a Kubernetes Secret
    */
   username: BindingValueStringUnion;
-  service: "flexible-server";
+  service: ServiceFlexibleServer;
   type: TypePostgres4;
 };
+
+export const ServiceCloudSQL = {
+  CloudSql: "cloud-sql",
+} as const;
+export type ServiceCloudSQL = ClosedEnum<typeof ServiceCloudSQL>;
 
 export const TypePostgres3 = {
   Postgres: "postgres",
@@ -479,7 +548,7 @@ export const TypePostgres3 = {
 export type TypePostgres3 = ClosedEnum<typeof TypePostgres3>;
 
 /**
- * GCP Cloud SQL (host + secret name).
+ * External Postgres binding (operator-provided / BYO database): GCP Cloud SQL (host + secret name).
  */
 export type ExternalBindingCloudSQL = {
   /**
@@ -524,9 +593,14 @@ export type ExternalBindingCloudSQL = {
    * or a reference to a Kubernetes Secret
    */
   username: BindingValueStringUnion;
-  service: "cloud-sql";
+  service: ServiceCloudSQL;
   type: TypePostgres3;
 };
+
+export const ServiceAuroraManaged = {
+  AuroraManaged: "aurora-managed",
+} as const;
+export type ServiceAuroraManaged = ClosedEnum<typeof ServiceAuroraManaged>;
 
 export const TypePostgres2 = {
   Postgres: "postgres",
@@ -534,7 +608,7 @@ export const TypePostgres2 = {
 export type TypePostgres2 = ClosedEnum<typeof TypePostgres2>;
 
 /**
- * Aurora-managed JSON credentials. Separate tag makes older readers reject
+ * External Postgres binding (operator-provided / BYO database): Aurora-managed JSON credentials. Separate tag makes older readers reject
  *
  * @remarks
  * this binding rather than treating the JSON document as a raw password.
@@ -575,9 +649,14 @@ export type ExternalBindingAuroraManaged = {
    * or a reference to a Kubernetes Secret
    */
   username: BindingValueStringUnion;
-  service: "aurora-managed";
+  service: ServiceAuroraManaged;
   type: TypePostgres2;
 };
+
+export const ServiceAurora = {
+  Aurora: "aurora",
+} as const;
+export type ServiceAurora = ClosedEnum<typeof ServiceAurora>;
 
 export const TypePostgres1 = {
   Postgres: "postgres",
@@ -585,7 +664,7 @@ export const TypePostgres1 = {
 export type TypePostgres1 = ClosedEnum<typeof TypePostgres1>;
 
 /**
- * AWS Aurora Serverless v2 (cluster endpoint + secret ARN).
+ * External Postgres binding (operator-provided / BYO database): AWS Aurora Serverless v2 (cluster endpoint + secret ARN).
  */
 export type ExternalBindingAurora = {
   /**
@@ -623,20 +702,9 @@ export type ExternalBindingAurora = {
    * or a reference to a Kubernetes Secret
    */
   username: BindingValueStringUnion;
-  service: "aurora";
+  service: ServiceAurora;
   type: TypePostgres1;
 };
-
-/**
- * External Postgres binding (operator-provided / BYO database)
- */
-export type ExternalBindingUnion6 =
-  | ExternalBindingAurora
-  | ExternalBindingAuroraManaged
-  | ExternalBindingCloudSQL
-  | ExternalBindingFlexibleServer
-  | ExternalBindingExternalPostgres
-  | ExternalBindingLocalPostgres;
 
 export const TypeContainerAppsEnvironment = {
   ContainerAppsEnvironment: "container_apps_environment",
@@ -681,13 +749,18 @@ export type ExternalBindingContainerAppsEnvironment = {
   type: TypeContainerAppsEnvironment;
 };
 
+export const ServiceLocalVault = {
+  LocalVault: "local-vault",
+} as const;
+export type ServiceLocalVault = ClosedEnum<typeof ServiceLocalVault>;
+
 export const TypeVault5 = {
   Vault: "vault",
 } as const;
 export type TypeVault5 = ClosedEnum<typeof TypeVault5>;
 
 /**
- * Local development vault
+ * External vault binding (HashiCorp Vault, etc.): Local development vault
  */
 export type ExternalBindingLocalVault = {
   /**
@@ -701,9 +774,16 @@ export type ExternalBindingLocalVault = {
    * The vault name for local storage
    */
   vaultName: string;
-  service: "local-vault";
+  service: ServiceLocalVault;
   type: TypeVault5;
 };
+
+export const ServiceKubernetesSecret = {
+  KubernetesSecret: "kubernetes-secret",
+} as const;
+export type ServiceKubernetesSecret = ClosedEnum<
+  typeof ServiceKubernetesSecret
+>;
 
 export const TypeVault4 = {
   Vault: "vault",
@@ -711,7 +791,7 @@ export const TypeVault4 = {
 export type TypeVault4 = ClosedEnum<typeof TypeVault4>;
 
 /**
- * Kubernetes Secrets binding (native K8s secret storage)
+ * External vault binding (HashiCorp Vault, etc.): Kubernetes Secrets binding (native K8s secret storage)
  */
 export type ExternalBindingKubernetesSecret = {
   /**
@@ -728,9 +808,14 @@ export type ExternalBindingKubernetesSecret = {
    * or a reference to a Kubernetes Secret
    */
   vaultPrefix: BindingValueStringUnion;
-  service: "kubernetes-secret";
+  service: ServiceKubernetesSecret;
   type: TypeVault4;
 };
+
+export const ServiceKeyVault = {
+  KeyVault: "key-vault",
+} as const;
+export type ServiceKeyVault = ClosedEnum<typeof ServiceKeyVault>;
 
 export const TypeVault3 = {
   Vault: "vault",
@@ -738,7 +823,7 @@ export const TypeVault3 = {
 export type TypeVault3 = ClosedEnum<typeof TypeVault3>;
 
 /**
- * Azure Key Vault binding
+ * External vault binding (HashiCorp Vault, etc.): Azure Key Vault binding
  */
 export type ExternalBindingKeyVault = {
   /**
@@ -748,9 +833,14 @@ export type ExternalBindingKeyVault = {
    * or a reference to a Kubernetes Secret
    */
   vaultName: BindingValueStringUnion;
-  service: "key-vault";
+  service: ServiceKeyVault;
   type: TypeVault3;
 };
+
+export const ServiceSecretManager = {
+  SecretManager: "secret-manager",
+} as const;
+export type ServiceSecretManager = ClosedEnum<typeof ServiceSecretManager>;
 
 export const TypeVault2 = {
   Vault: "vault",
@@ -758,7 +848,7 @@ export const TypeVault2 = {
 export type TypeVault2 = ClosedEnum<typeof TypeVault2>;
 
 /**
- * GCP Secret Manager binding
+ * External vault binding (HashiCorp Vault, etc.): GCP Secret Manager binding
  */
 export type ExternalBindingSecretManager = {
   /**
@@ -768,9 +858,14 @@ export type ExternalBindingSecretManager = {
    * or a reference to a Kubernetes Secret
    */
   vaultPrefix: BindingValueStringUnion;
-  service: "secret-manager";
+  service: ServiceSecretManager;
   type: TypeVault2;
 };
+
+export const ServiceParameterStore = {
+  ParameterStore: "parameter-store",
+} as const;
+export type ServiceParameterStore = ClosedEnum<typeof ServiceParameterStore>;
 
 export const TypeVault1 = {
   Vault: "vault",
@@ -778,7 +873,7 @@ export const TypeVault1 = {
 export type TypeVault1 = ClosedEnum<typeof TypeVault1>;
 
 /**
- * AWS SSM Parameter Store binding (SecureString)
+ * External vault binding (HashiCorp Vault, etc.): AWS SSM Parameter Store binding (SecureString)
  */
 export type ExternalBindingParameterStore = {
   /**
@@ -788,19 +883,14 @@ export type ExternalBindingParameterStore = {
    * or a reference to a Kubernetes Secret
    */
   vaultPrefix: BindingValueStringUnion;
-  service: "parameter-store";
+  service: ServiceParameterStore;
   type: TypeVault1;
 };
 
-/**
- * External vault binding (HashiCorp Vault, etc.)
- */
-export type ExternalBindingUnion5 =
-  | ExternalBindingParameterStore
-  | ExternalBindingSecretManager
-  | ExternalBindingKeyVault
-  | ExternalBindingKubernetesSecret
-  | ExternalBindingLocalVault;
+export const ServiceLocal = {
+  Local: "local",
+} as const;
+export type ServiceLocal = ClosedEnum<typeof ServiceLocal>;
 
 export const TypeArtifactRegistry4 = {
   ArtifactRegistry: "artifact_registry",
@@ -808,7 +898,7 @@ export const TypeArtifactRegistry4 = {
 export type TypeArtifactRegistry4 = ClosedEnum<typeof TypeArtifactRegistry4>;
 
 /**
- * Local container registry
+ * External artifact registry binding (OCI registry): Local container registry
  */
 export type ExternalBindingLocal = {
   /**
@@ -825,9 +915,14 @@ export type ExternalBindingLocal = {
    * or a reference to a Kubernetes Secret
    */
   registryUrl: BindingValueStringUnion;
-  service: "local";
+  service: ServiceLocal;
   type: TypeArtifactRegistry4;
 };
+
+export const ServiceGar = {
+  Gar: "gar",
+} as const;
+export type ServiceGar = ClosedEnum<typeof ServiceGar>;
 
 export const TypeArtifactRegistry3 = {
   ArtifactRegistry: "artifact_registry",
@@ -835,7 +930,7 @@ export const TypeArtifactRegistry3 = {
 export type TypeArtifactRegistry3 = ClosedEnum<typeof TypeArtifactRegistry3>;
 
 /**
- * Google Artifact Registry
+ * External artifact registry binding (OCI registry): Google Artifact Registry
  */
 export type ExternalBindingGar = {
   pullServiceAccountEmail?: BindingValueStringUnion | null | undefined;
@@ -847,9 +942,14 @@ export type ExternalBindingGar = {
    * or a reference to a Kubernetes Secret
    */
   repositoryName: BindingValueStringUnion;
-  service: "gar";
+  service: ServiceGar;
   type: TypeArtifactRegistry3;
 };
+
+export const ServiceAcr = {
+  Acr: "acr",
+} as const;
+export type ServiceAcr = ClosedEnum<typeof ServiceAcr>;
 
 export const TypeArtifactRegistry2 = {
   ArtifactRegistry: "artifact_registry",
@@ -857,7 +957,7 @@ export const TypeArtifactRegistry2 = {
 export type TypeArtifactRegistry2 = ClosedEnum<typeof TypeArtifactRegistry2>;
 
 /**
- * Azure Container Registry
+ * External artifact registry binding (OCI registry): Azure Container Registry
  */
 export type ExternalBindingAcr = {
   /**
@@ -875,9 +975,14 @@ export type ExternalBindingAcr = {
    * or a reference to a Kubernetes Secret
    */
   resourceGroupName: BindingValueStringUnion;
-  service: "acr";
+  service: ServiceAcr;
   type: TypeArtifactRegistry2;
 };
+
+export const ServiceEcr = {
+  Ecr: "ecr",
+} as const;
+export type ServiceEcr = ClosedEnum<typeof ServiceEcr>;
 
 export const TypeArtifactRegistry1 = {
   ArtifactRegistry: "artifact_registry",
@@ -885,7 +990,7 @@ export const TypeArtifactRegistry1 = {
 export type TypeArtifactRegistry1 = ClosedEnum<typeof TypeArtifactRegistry1>;
 
 /**
- * AWS ECR (Elastic Container Registry)
+ * External artifact registry binding (OCI registry): AWS ECR (Elastic Container Registry)
  */
 export type ExternalBindingEcr = {
   /**
@@ -909,18 +1014,14 @@ export type ExternalBindingEcr = {
    */
   repositoryPrefix: BindingValueStringUnion;
   sandboxRepositoryPrefix?: BindingValueStringUnion | null | undefined;
-  service: "ecr";
+  service: ServiceEcr;
   type: TypeArtifactRegistry1;
 };
 
-/**
- * External artifact registry binding (OCI registry)
- */
-export type ExternalBindingUnion4 =
-  | ExternalBindingEcr
-  | ExternalBindingAcr
-  | ExternalBindingGar
-  | ExternalBindingLocal;
+export const ServiceLocalKv = {
+  LocalKv: "local-kv",
+} as const;
+export type ServiceLocalKv = ClosedEnum<typeof ServiceLocalKv>;
 
 export const TypeKv5 = {
   Kv: "kv",
@@ -928,7 +1029,7 @@ export const TypeKv5 = {
 export type TypeKv5 = ClosedEnum<typeof TypeKv5>;
 
 /**
- * Local development KV (for testing)
+ * External KV binding (Redis, etc.): Local development KV (for testing)
  */
 export type ExternalBindingLocalKv = {
   /**
@@ -939,9 +1040,14 @@ export type ExternalBindingLocalKv = {
    */
   dataDir: BindingValueStringUnion;
   keyPrefix?: BindingValueStringUnion | null | undefined;
-  service: "local-kv";
+  service: ServiceLocalKv;
   type: TypeKv5;
 };
+
+export const ServiceRedis = {
+  Redis: "redis",
+} as const;
+export type ServiceRedis = ClosedEnum<typeof ServiceRedis>;
 
 export const TypeKv4 = {
   Kv: "kv",
@@ -949,7 +1055,7 @@ export const TypeKv4 = {
 export type TypeKv4 = ClosedEnum<typeof TypeKv4>;
 
 /**
- * Redis binding (for Kubernetes/local)
+ * External KV binding (Redis, etc.): Redis binding (for Kubernetes/local)
  */
 export type ExternalBindingRedisKv = {
   /**
@@ -961,9 +1067,16 @@ export type ExternalBindingRedisKv = {
   connectionUrl: BindingValueStringUnion;
   database?: BindingValueU8Union | null | undefined;
   keyPrefix?: BindingValueStringUnion | null | undefined;
-  service: "redis";
+  service: ServiceRedis;
   type: TypeKv4;
 };
+
+export const ServiceTablestorageEnum = {
+  Tablestorage: "tablestorage",
+} as const;
+export type ServiceTablestorageEnum = ClosedEnum<
+  typeof ServiceTablestorageEnum
+>;
 
 export const TypeKv3 = {
   Kv: "kv",
@@ -971,7 +1084,7 @@ export const TypeKv3 = {
 export type TypeKv3 = ClosedEnum<typeof TypeKv3>;
 
 /**
- * Azure Table Storage binding
+ * External KV binding (Redis, etc.): Azure Table Storage binding
  */
 export type ExternalBindingTablestorage = {
   /**
@@ -995,9 +1108,14 @@ export type ExternalBindingTablestorage = {
    * or a reference to a Kubernetes Secret
    */
   tableName: BindingValueStringUnion;
-  service: "tablestorage";
+  service: ServiceTablestorageEnum;
   type: TypeKv3;
 };
+
+export const ServiceFirestoreEnum = {
+  Firestore: "firestore",
+} as const;
+export type ServiceFirestoreEnum = ClosedEnum<typeof ServiceFirestoreEnum>;
 
 export const TypeKv2 = {
   Kv: "kv",
@@ -1005,7 +1123,7 @@ export const TypeKv2 = {
 export type TypeKv2 = ClosedEnum<typeof TypeKv2>;
 
 /**
- * GCP Firestore binding
+ * External KV binding (Redis, etc.): GCP Firestore binding
  */
 export type ExternalBindingFirestore = {
   /**
@@ -1029,9 +1147,14 @@ export type ExternalBindingFirestore = {
    * or a reference to a Kubernetes Secret
    */
   projectId: BindingValueStringUnion;
-  service: "firestore";
+  service: ServiceFirestoreEnum;
   type: TypeKv2;
 };
+
+export const ServiceDynamodbEnum = {
+  Dynamodb: "dynamodb",
+} as const;
+export type ServiceDynamodbEnum = ClosedEnum<typeof ServiceDynamodbEnum>;
 
 export const TypeKv1 = {
   Kv: "kv",
@@ -1039,7 +1162,7 @@ export const TypeKv1 = {
 export type TypeKv1 = ClosedEnum<typeof TypeKv1>;
 
 /**
- * AWS DynamoDB binding
+ * External KV binding (Redis, etc.): AWS DynamoDB binding
  */
 export type ExternalBindingDynamodb = {
   endpointUrl?: BindingValueStringUnion | null | undefined;
@@ -1057,19 +1180,14 @@ export type ExternalBindingDynamodb = {
    * or a reference to a Kubernetes Secret
    */
   tableName: BindingValueStringUnion;
-  service: "dynamodb";
+  service: ServiceDynamodbEnum;
   type: TypeKv1;
 };
 
-/**
- * External KV binding (Redis, etc.)
- */
-export type ExternalBindingUnion3 =
-  | ExternalBindingDynamodb
-  | ExternalBindingFirestore
-  | ExternalBindingTablestorage
-  | ExternalBindingRedisKv
-  | ExternalBindingLocalKv;
+export const ServiceLocalQueueHTTP = {
+  LocalQueueHttp: "local-queue-http",
+} as const;
+export type ServiceLocalQueueHTTP = ClosedEnum<typeof ServiceLocalQueueHTTP>;
 
 export const TypeQueue5 = {
   Queue: "queue",
@@ -1077,7 +1195,7 @@ export const TypeQueue5 = {
 export type TypeQueue5 = ClosedEnum<typeof TypeQueue5>;
 
 /**
- * Manager-owned local queue, accessed directly over HTTP.
+ * External queue binding (Kafka, SQS, etc.): Manager-owned local queue, accessed directly over HTTP.
  */
 export type ExternalBindingLocalQueueHTTP = {
   /**
@@ -1091,9 +1209,14 @@ export type ExternalBindingLocalQueueHTTP = {
    * Queue-scoped credential, injected at process start rather than persisted in stack state.
    */
   token?: string | null | undefined;
-  service: "local-queue-http";
+  service: ServiceLocalQueueHTTP;
   type: TypeQueue5;
 };
+
+export const ServiceLocalQueue = {
+  LocalQueue: "local-queue",
+} as const;
+export type ServiceLocalQueue = ClosedEnum<typeof ServiceLocalQueue>;
 
 export const TypeQueue4 = {
   Queue: "queue",
@@ -1101,7 +1224,7 @@ export const TypeQueue4 = {
 export type TypeQueue4 = ClosedEnum<typeof TypeQueue4>;
 
 /**
- * Local development queue binding
+ * External queue binding (Kafka, SQS, etc.): Local development queue binding
  */
 export type ExternalBindingLocalQueue = {
   /**
@@ -1111,9 +1234,14 @@ export type ExternalBindingLocalQueue = {
    * or a reference to a Kubernetes Secret
    */
   queuePath: BindingValueStringUnion;
-  service: "local-queue";
+  service: ServiceLocalQueue;
   type: TypeQueue4;
 };
+
+export const ServiceServicebusEnum = {
+  Servicebus: "servicebus",
+} as const;
+export type ServiceServicebusEnum = ClosedEnum<typeof ServiceServicebusEnum>;
 
 export const TypeQueue3 = {
   Queue: "queue",
@@ -1121,7 +1249,7 @@ export const TypeQueue3 = {
 export type TypeQueue3 = ClosedEnum<typeof TypeQueue3>;
 
 /**
- * Azure Service Bus binding
+ * External queue binding (Kafka, SQS, etc.): Azure Service Bus binding
  */
 export type ExternalBindingServicebus = {
   /**
@@ -1138,9 +1266,14 @@ export type ExternalBindingServicebus = {
    * or a reference to a Kubernetes Secret
    */
   queueName: BindingValueStringUnion;
-  service: "servicebus";
+  service: ServiceServicebusEnum;
   type: TypeQueue3;
 };
+
+export const ServicePubsubEnum = {
+  Pubsub: "pubsub",
+} as const;
+export type ServicePubsubEnum = ClosedEnum<typeof ServicePubsubEnum>;
 
 export const TypeQueue2 = {
   Queue: "queue",
@@ -1148,7 +1281,7 @@ export const TypeQueue2 = {
 export type TypeQueue2 = ClosedEnum<typeof TypeQueue2>;
 
 /**
- * GCP Pub/Sub binding
+ * External queue binding (Kafka, SQS, etc.): GCP Pub/Sub binding
  */
 export type ExternalBindingPubsub = {
   /**
@@ -1165,9 +1298,14 @@ export type ExternalBindingPubsub = {
    * or a reference to a Kubernetes Secret
    */
   topic: BindingValueStringUnion;
-  service: "pubsub";
+  service: ServicePubsubEnum;
   type: TypeQueue2;
 };
+
+export const ServiceSqsEnum = {
+  Sqs: "sqs",
+} as const;
+export type ServiceSqsEnum = ClosedEnum<typeof ServiceSqsEnum>;
 
 export const TypeQueue1 = {
   Queue: "queue",
@@ -1175,7 +1313,7 @@ export const TypeQueue1 = {
 export type TypeQueue1 = ClosedEnum<typeof TypeQueue1>;
 
 /**
- * AWS SQS binding
+ * External queue binding (Kafka, SQS, etc.): AWS SQS binding
  */
 export type ExternalBindingSqs = {
   /**
@@ -1185,19 +1323,14 @@ export type ExternalBindingSqs = {
    * or a reference to a Kubernetes Secret
    */
   queueUrl: BindingValueStringUnion;
-  service: "sqs";
+  service: ServiceSqsEnum;
   type: TypeQueue1;
 };
 
-/**
- * External queue binding (Kafka, SQS, etc.)
- */
-export type ExternalBindingUnion2 =
-  | ExternalBindingSqs
-  | ExternalBindingPubsub
-  | ExternalBindingServicebus
-  | ExternalBindingLocalQueue
-  | ExternalBindingLocalQueueHTTP;
+export const ServiceLocalStorage = {
+  LocalStorage: "local-storage",
+} as const;
+export type ServiceLocalStorage = ClosedEnum<typeof ServiceLocalStorage>;
 
 export const TypeStorage4 = {
   Storage: "storage",
@@ -1205,7 +1338,7 @@ export const TypeStorage4 = {
 export type TypeStorage4 = ClosedEnum<typeof TypeStorage4>;
 
 /**
- * Local filesystem storage
+ * External storage binding (S3-compatible, GCS, Blob Storage): Local filesystem storage
  */
 export type ExternalBindingLocalStorage = {
   /**
@@ -1215,9 +1348,14 @@ export type ExternalBindingLocalStorage = {
    * or a reference to a Kubernetes Secret
    */
   storagePath: BindingValueStringUnion;
-  service: "local-storage";
+  service: ServiceLocalStorage;
   type: TypeStorage4;
 };
+
+export const ServiceGcsEnum = {
+  Gcs: "gcs",
+} as const;
+export type ServiceGcsEnum = ClosedEnum<typeof ServiceGcsEnum>;
 
 export const TypeStorage3 = {
   Storage: "storage",
@@ -1225,7 +1363,7 @@ export const TypeStorage3 = {
 export type TypeStorage3 = ClosedEnum<typeof TypeStorage3>;
 
 /**
- * Google Cloud Storage
+ * External storage binding (S3-compatible, GCS, Blob Storage): Google Cloud Storage
  */
 export type ExternalBindingGcs = {
   /**
@@ -1235,9 +1373,14 @@ export type ExternalBindingGcs = {
    * or a reference to a Kubernetes Secret
    */
   bucketName: BindingValueStringUnion;
-  service: "gcs";
+  service: ServiceGcsEnum;
   type: TypeStorage3;
 };
+
+export const ServiceBlobEnum = {
+  Blob: "blob",
+} as const;
+export type ServiceBlobEnum = ClosedEnum<typeof ServiceBlobEnum>;
 
 export const TypeStorage2 = {
   Storage: "storage",
@@ -1245,7 +1388,7 @@ export const TypeStorage2 = {
 export type TypeStorage2 = ClosedEnum<typeof TypeStorage2>;
 
 /**
- * Azure Blob Storage
+ * External storage binding (S3-compatible, GCS, Blob Storage): Azure Blob Storage
  */
 export type ExternalBindingBlob = {
   /**
@@ -1262,9 +1405,14 @@ export type ExternalBindingBlob = {
    * or a reference to a Kubernetes Secret
    */
   containerName: BindingValueStringUnion;
-  service: "blob";
+  service: ServiceBlobEnum;
   type: TypeStorage2;
 };
+
+export const ServiceS3Enum = {
+  S3: "s3",
+} as const;
+export type ServiceS3Enum = ClosedEnum<typeof ServiceS3Enum>;
 
 export const TypeStorage1 = {
   Storage: "storage",
@@ -1272,7 +1420,7 @@ export const TypeStorage1 = {
 export type TypeStorage1 = ClosedEnum<typeof TypeStorage1>;
 
 /**
- * AWS S3
+ * External storage binding (S3-compatible, GCS, Blob Storage): AWS S3
  */
 export type ExternalBindingS3 = {
   accessKeyId?: BindingValueStringUnion | null | undefined;
@@ -1294,18 +1442,9 @@ export type ExternalBindingS3 = {
   forcePathStyle?: boolean | null | undefined;
   region?: BindingValueStringUnion | null | undefined;
   secretAccessKey?: BindingValueStringUnion | null | undefined;
-  service: "s3";
+  service: ServiceS3Enum;
   type: TypeStorage1;
 };
-
-/**
- * External storage binding (S3-compatible, GCS, Blob Storage)
- */
-export type ExternalBindingUnion1 =
-  | ExternalBindingS3
-  | ExternalBindingBlob
-  | ExternalBindingGcs
-  | ExternalBindingLocalStorage;
 
 /**
  * Represents a binding to pre-existing infrastructure.
@@ -1315,49 +1454,51 @@ export type ExternalBindingUnion1 =
  * The binding type must match the resource type it's applied to.
  * Validated at runtime by the executor.
  */
-export type ExternalBindingUnion =
-  | ExternalBindingContainerAppsEnvironment
-  | ExternalBindingAi
-  | ExternalBindingS3
-  | ExternalBindingBlob
-  | ExternalBindingGcs
-  | ExternalBindingLocalStorage
-  | ExternalBindingSqs
-  | ExternalBindingPubsub
-  | ExternalBindingServicebus
-  | ExternalBindingLocalQueue
-  | ExternalBindingLocalQueueHTTP
-  | ExternalBindingDynamodb
-  | ExternalBindingFirestore
-  | ExternalBindingTablestorage
-  | ExternalBindingRedisKv
-  | ExternalBindingLocalKv
-  | ExternalBindingEcr
-  | ExternalBindingAcr
-  | ExternalBindingGar
-  | ExternalBindingLocal
-  | ExternalBindingParameterStore
-  | ExternalBindingSecretManager
-  | ExternalBindingKeyVault
-  | ExternalBindingKubernetesSecret
-  | ExternalBindingLocalVault
+export type ExternalBinding =
+  | ExternalBindingCloudSQL
   | ExternalBindingAurora
   | ExternalBindingAuroraManaged
-  | ExternalBindingCloudSQL
   | ExternalBindingFlexibleServer
   | ExternalBindingExternalPostgres
   | ExternalBindingLocalPostgres
-  | ExternalBindingElasticache
   | ExternalBindingMemorystore
+  | ExternalBindingElasticache
   | ExternalBindingAzureManagedRedis
   | ExternalBindingExternalRedis
-  | ExternalBindingLocalRedis;
+  | ExternalBindingLocalRedis
+  | ExternalBindingFirestore
+  | ExternalBindingTablestorage
+  | ExternalBindingContainerAppsEnvironment
+  | ExternalBindingBlob
+  | ExternalBindingPubsub
+  | ExternalBindingServicebus
+  | ExternalBindingDynamodb
+  | ExternalBindingAcr
+  | ExternalBindingLocal
+  | ExternalBindingKubernetesSecret
+  | ExternalBindingLocalVault
+  | ExternalBindingS3
+  | ExternalBindingGcs
+  | ExternalBindingLocalStorage
+  | ExternalBindingSqs
+  | ExternalBindingLocalQueue
+  | ExternalBindingLocalQueueHTTP
+  | ExternalBindingRedisKv
+  | ExternalBindingLocalKv
+  | ExternalBindingEcr
+  | ExternalBindingGar
+  | ExternalBindingParameterStore
+  | ExternalBindingSecretManager
+  | ExternalBindingKeyVault
+  | ExternalBindingBedrock
+  | ExternalBindingAi
+  | CustomExternalBinding;
 
 /** @internal */
-export const TypeAi$inboundSchema: z.ZodEnum<typeof TypeAi> = z.enum(TypeAi);
+export const TypeAi2$inboundSchema: z.ZodEnum<typeof TypeAi2> = z.enum(TypeAi2);
 /** @internal */
-export const TypeAi$outboundSchema: z.ZodEnum<typeof TypeAi> =
-  TypeAi$inboundSchema;
+export const TypeAi2$outboundSchema: z.ZodEnum<typeof TypeAi2> =
+  TypeAi2$inboundSchema;
 
 /** @internal */
 export const ExternalBindingAi$inboundSchema: z.ZodType<
@@ -1366,7 +1507,7 @@ export const ExternalBindingAi$inboundSchema: z.ZodType<
 > = z.object({
   apiKey: BindingValueStringUnion$inboundSchema,
   provider: z.string(),
-  type: TypeAi$inboundSchema,
+  type: TypeAi2$inboundSchema,
 });
 /** @internal */
 export type ExternalBindingAi$Outbound = {
@@ -1382,7 +1523,7 @@ export const ExternalBindingAi$outboundSchema: z.ZodType<
 > = z.object({
   apiKey: BindingValueStringUnion$outboundSchema,
   provider: z.string(),
-  type: TypeAi$outboundSchema,
+  type: TypeAi2$outboundSchema,
 });
 
 export function externalBindingAiToJSON(
@@ -1403,6 +1544,73 @@ export function externalBindingAiFromJSON(
 }
 
 /** @internal */
+export const ServiceBedrockEnum$inboundSchema: z.ZodEnum<
+  typeof ServiceBedrockEnum
+> = z.enum(ServiceBedrockEnum);
+/** @internal */
+export const ServiceBedrockEnum$outboundSchema: z.ZodEnum<
+  typeof ServiceBedrockEnum
+> = ServiceBedrockEnum$inboundSchema;
+
+/** @internal */
+export const TypeAi1$inboundSchema: z.ZodEnum<typeof TypeAi1> = z.enum(TypeAi1);
+/** @internal */
+export const TypeAi1$outboundSchema: z.ZodEnum<typeof TypeAi1> =
+  TypeAi1$inboundSchema;
+
+/** @internal */
+export const ExternalBindingBedrock$inboundSchema: z.ZodType<
+  ExternalBindingBedrock,
+  unknown
+> = z.object({
+  region: z.string(),
+  service: ServiceBedrockEnum$inboundSchema,
+  type: TypeAi1$inboundSchema,
+});
+/** @internal */
+export type ExternalBindingBedrock$Outbound = {
+  region: string;
+  service: string;
+  type: string;
+};
+
+/** @internal */
+export const ExternalBindingBedrock$outboundSchema: z.ZodType<
+  ExternalBindingBedrock$Outbound,
+  ExternalBindingBedrock
+> = z.object({
+  region: z.string(),
+  service: ServiceBedrockEnum$outboundSchema,
+  type: TypeAi1$outboundSchema,
+});
+
+export function externalBindingBedrockToJSON(
+  externalBindingBedrock: ExternalBindingBedrock,
+): string {
+  return JSON.stringify(
+    ExternalBindingBedrock$outboundSchema.parse(externalBindingBedrock),
+  );
+}
+export function externalBindingBedrockFromJSON(
+  jsonString: string,
+): SafeParseResult<ExternalBindingBedrock, SDKValidationError> {
+  return safeParse(
+    jsonString,
+    (x) => ExternalBindingBedrock$inboundSchema.parse(JSON.parse(x)),
+    `Failed to parse 'ExternalBindingBedrock' from JSON`,
+  );
+}
+
+/** @internal */
+export const ServiceLocalRedis$inboundSchema: z.ZodEnum<
+  typeof ServiceLocalRedis
+> = z.enum(ServiceLocalRedis);
+/** @internal */
+export const ServiceLocalRedis$outboundSchema: z.ZodEnum<
+  typeof ServiceLocalRedis
+> = ServiceLocalRedis$inboundSchema;
+
+/** @internal */
 export const TypeRedis5$inboundSchema: z.ZodEnum<typeof TypeRedis5> = z.enum(
   TypeRedis5,
 );
@@ -1419,7 +1627,7 @@ export const ExternalBindingLocalRedis$inboundSchema: z.ZodType<
   password: z.string(),
   port: BindingValueU16Union$inboundSchema,
   username: BindingValueStringUnion$inboundSchema,
-  service: z.literal("local-redis"),
+  service: ServiceLocalRedis$inboundSchema,
   type: TypeRedis5$inboundSchema,
 });
 /** @internal */
@@ -1428,7 +1636,7 @@ export type ExternalBindingLocalRedis$Outbound = {
   password: string;
   port: BindingValueU16Union$Outbound;
   username: BindingValueStringUnion$Outbound;
-  service: "local-redis";
+  service: string;
   type: string;
 };
 
@@ -1441,7 +1649,7 @@ export const ExternalBindingLocalRedis$outboundSchema: z.ZodType<
   password: z.string(),
   port: BindingValueU16Union$outboundSchema,
   username: BindingValueStringUnion$outboundSchema,
-  service: z.literal("local-redis"),
+  service: ServiceLocalRedis$outboundSchema,
   type: TypeRedis5$outboundSchema,
 });
 
@@ -1517,6 +1725,15 @@ export function password4FromJSON(
 }
 
 /** @internal */
+export const ServiceExternal2$inboundSchema: z.ZodEnum<
+  typeof ServiceExternal2
+> = z.enum(ServiceExternal2);
+/** @internal */
+export const ServiceExternal2$outboundSchema: z.ZodEnum<
+  typeof ServiceExternal2
+> = ServiceExternal2$inboundSchema;
+
+/** @internal */
 export const TypeRedis4$inboundSchema: z.ZodEnum<typeof TypeRedis4> = z.enum(
   TypeRedis4,
 );
@@ -1534,7 +1751,7 @@ export const ExternalBindingExternalRedis$inboundSchema: z.ZodType<
   port: BindingValueU16Union$inboundSchema,
   tls: z.boolean().optional(),
   username: BindingValueStringUnion$inboundSchema,
-  service: z.literal("external"),
+  service: ServiceExternal2$inboundSchema,
   type: TypeRedis4$inboundSchema,
 });
 /** @internal */
@@ -1544,7 +1761,7 @@ export type ExternalBindingExternalRedis$Outbound = {
   port: BindingValueU16Union$Outbound;
   tls?: boolean | undefined;
   username: BindingValueStringUnion$Outbound;
-  service: "external";
+  service: string;
   type: string;
 };
 
@@ -1558,7 +1775,7 @@ export const ExternalBindingExternalRedis$outboundSchema: z.ZodType<
   port: BindingValueU16Union$outboundSchema,
   tls: z.boolean().optional(),
   username: BindingValueStringUnion$outboundSchema,
-  service: z.literal("external"),
+  service: ServiceExternal2$outboundSchema,
   type: TypeRedis4$outboundSchema,
 });
 
@@ -1582,6 +1799,15 @@ export function externalBindingExternalRedisFromJSON(
 }
 
 /** @internal */
+export const ServiceAzureManagedRedis$inboundSchema: z.ZodEnum<
+  typeof ServiceAzureManagedRedis
+> = z.enum(ServiceAzureManagedRedis);
+/** @internal */
+export const ServiceAzureManagedRedis$outboundSchema: z.ZodEnum<
+  typeof ServiceAzureManagedRedis
+> = ServiceAzureManagedRedis$inboundSchema;
+
+/** @internal */
 export const TypeRedis3$inboundSchema: z.ZodEnum<typeof TypeRedis3> = z.enum(
   TypeRedis3,
 );
@@ -1598,7 +1824,7 @@ export const ExternalBindingAzureManagedRedis$inboundSchema: z.ZodType<
   host: BindingValueStringUnion$inboundSchema,
   port: BindingValueU16Union$inboundSchema,
   username: BindingValueStringUnion$inboundSchema,
-  service: z.literal("azure-managed-redis"),
+  service: ServiceAzureManagedRedis$inboundSchema,
   type: TypeRedis3$inboundSchema,
 });
 /** @internal */
@@ -1607,7 +1833,7 @@ export type ExternalBindingAzureManagedRedis$Outbound = {
   host: BindingValueStringUnion$Outbound;
   port: BindingValueU16Union$Outbound;
   username: BindingValueStringUnion$Outbound;
-  service: "azure-managed-redis";
+  service: string;
   type: string;
 };
 
@@ -1620,7 +1846,7 @@ export const ExternalBindingAzureManagedRedis$outboundSchema: z.ZodType<
   host: BindingValueStringUnion$outboundSchema,
   port: BindingValueU16Union$outboundSchema,
   username: BindingValueStringUnion$outboundSchema,
-  service: z.literal("azure-managed-redis"),
+  service: ServiceAzureManagedRedis$outboundSchema,
   type: TypeRedis3$outboundSchema,
 });
 
@@ -1644,6 +1870,15 @@ export function externalBindingAzureManagedRedisFromJSON(
 }
 
 /** @internal */
+export const ServiceMemorystore$inboundSchema: z.ZodEnum<
+  typeof ServiceMemorystore
+> = z.enum(ServiceMemorystore);
+/** @internal */
+export const ServiceMemorystore$outboundSchema: z.ZodEnum<
+  typeof ServiceMemorystore
+> = ServiceMemorystore$inboundSchema;
+
+/** @internal */
 export const TypeRedis2$inboundSchema: z.ZodEnum<typeof TypeRedis2> = z.enum(
   TypeRedis2,
 );
@@ -1661,7 +1896,7 @@ export const ExternalBindingMemorystore$inboundSchema: z.ZodType<
   port: BindingValueU16Union$inboundSchema,
   serverCaCertificates: BindingValueVecStringUnion$inboundSchema,
   username: BindingValueStringUnion$inboundSchema,
-  service: z.literal("memorystore"),
+  service: ServiceMemorystore$inboundSchema,
   type: TypeRedis2$inboundSchema,
 });
 /** @internal */
@@ -1671,7 +1906,7 @@ export type ExternalBindingMemorystore$Outbound = {
   port: BindingValueU16Union$Outbound;
   serverCaCertificates: BindingValueVecStringUnion$Outbound;
   username: BindingValueStringUnion$Outbound;
-  service: "memorystore";
+  service: string;
   type: string;
 };
 
@@ -1685,7 +1920,7 @@ export const ExternalBindingMemorystore$outboundSchema: z.ZodType<
   port: BindingValueU16Union$outboundSchema,
   serverCaCertificates: BindingValueVecStringUnion$outboundSchema,
   username: BindingValueStringUnion$outboundSchema,
-  service: z.literal("memorystore"),
+  service: ServiceMemorystore$outboundSchema,
   type: TypeRedis2$outboundSchema,
 });
 
@@ -1707,6 +1942,15 @@ export function externalBindingMemorystoreFromJSON(
 }
 
 /** @internal */
+export const ServiceElasticache$inboundSchema: z.ZodEnum<
+  typeof ServiceElasticache
+> = z.enum(ServiceElasticache);
+/** @internal */
+export const ServiceElasticache$outboundSchema: z.ZodEnum<
+  typeof ServiceElasticache
+> = ServiceElasticache$inboundSchema;
+
+/** @internal */
 export const TypeRedis1$inboundSchema: z.ZodEnum<typeof TypeRedis1> = z.enum(
   TypeRedis1,
 );
@@ -1723,7 +1967,7 @@ export const ExternalBindingElasticache$inboundSchema: z.ZodType<
   passwordSecretArn: BindingValueStringUnion$inboundSchema,
   port: BindingValueU16Union$inboundSchema,
   username: BindingValueStringUnion$inboundSchema,
-  service: z.literal("elasticache"),
+  service: ServiceElasticache$inboundSchema,
   type: TypeRedis1$inboundSchema,
 });
 /** @internal */
@@ -1732,7 +1976,7 @@ export type ExternalBindingElasticache$Outbound = {
   passwordSecretArn: BindingValueStringUnion$Outbound;
   port: BindingValueU16Union$Outbound;
   username: BindingValueStringUnion$Outbound;
-  service: "elasticache";
+  service: string;
   type: string;
 };
 
@@ -1745,7 +1989,7 @@ export const ExternalBindingElasticache$outboundSchema: z.ZodType<
   passwordSecretArn: BindingValueStringUnion$outboundSchema,
   port: BindingValueU16Union$outboundSchema,
   username: BindingValueStringUnion$outboundSchema,
-  service: z.literal("elasticache"),
+  service: ServiceElasticache$outboundSchema,
   type: TypeRedis1$outboundSchema,
 });
 
@@ -1767,52 +2011,13 @@ export function externalBindingElasticacheFromJSON(
 }
 
 /** @internal */
-export const ExternalBindingUnion7$inboundSchema: z.ZodType<
-  ExternalBindingUnion7,
-  unknown
-> = z.union([
-  z.lazy(() => ExternalBindingElasticache$inboundSchema),
-  z.lazy(() => ExternalBindingMemorystore$inboundSchema),
-  z.lazy(() => ExternalBindingAzureManagedRedis$inboundSchema),
-  z.lazy(() => ExternalBindingExternalRedis$inboundSchema),
-  z.lazy(() => ExternalBindingLocalRedis$inboundSchema),
-]);
+export const ServiceLocalPostgres$inboundSchema: z.ZodEnum<
+  typeof ServiceLocalPostgres
+> = z.enum(ServiceLocalPostgres);
 /** @internal */
-export type ExternalBindingUnion7$Outbound =
-  | ExternalBindingElasticache$Outbound
-  | ExternalBindingMemorystore$Outbound
-  | ExternalBindingAzureManagedRedis$Outbound
-  | ExternalBindingExternalRedis$Outbound
-  | ExternalBindingLocalRedis$Outbound;
-
-/** @internal */
-export const ExternalBindingUnion7$outboundSchema: z.ZodType<
-  ExternalBindingUnion7$Outbound,
-  ExternalBindingUnion7
-> = z.union([
-  z.lazy(() => ExternalBindingElasticache$outboundSchema),
-  z.lazy(() => ExternalBindingMemorystore$outboundSchema),
-  z.lazy(() => ExternalBindingAzureManagedRedis$outboundSchema),
-  z.lazy(() => ExternalBindingExternalRedis$outboundSchema),
-  z.lazy(() => ExternalBindingLocalRedis$outboundSchema),
-]);
-
-export function externalBindingUnion7ToJSON(
-  externalBindingUnion7: ExternalBindingUnion7,
-): string {
-  return JSON.stringify(
-    ExternalBindingUnion7$outboundSchema.parse(externalBindingUnion7),
-  );
-}
-export function externalBindingUnion7FromJSON(
-  jsonString: string,
-): SafeParseResult<ExternalBindingUnion7, SDKValidationError> {
-  return safeParse(
-    jsonString,
-    (x) => ExternalBindingUnion7$inboundSchema.parse(JSON.parse(x)),
-    `Failed to parse 'ExternalBindingUnion7' from JSON`,
-  );
-}
+export const ServiceLocalPostgres$outboundSchema: z.ZodEnum<
+  typeof ServiceLocalPostgres
+> = ServiceLocalPostgres$inboundSchema;
 
 /** @internal */
 export const TypePostgres6$inboundSchema: z.ZodEnum<typeof TypePostgres6> = z
@@ -1831,7 +2036,7 @@ export const ExternalBindingLocalPostgres$inboundSchema: z.ZodType<
   password: z.string(),
   port: BindingValueU16Union$inboundSchema,
   username: BindingValueStringUnion$inboundSchema,
-  service: z.literal("local-postgres"),
+  service: ServiceLocalPostgres$inboundSchema,
   type: TypePostgres6$inboundSchema,
 });
 /** @internal */
@@ -1841,7 +2046,7 @@ export type ExternalBindingLocalPostgres$Outbound = {
   password: string;
   port: BindingValueU16Union$Outbound;
   username: BindingValueStringUnion$Outbound;
-  service: "local-postgres";
+  service: string;
   type: string;
 };
 
@@ -1855,7 +2060,7 @@ export const ExternalBindingLocalPostgres$outboundSchema: z.ZodType<
   password: z.string(),
   port: BindingValueU16Union$outboundSchema,
   username: BindingValueStringUnion$outboundSchema,
-  service: z.literal("local-postgres"),
+  service: ServiceLocalPostgres$outboundSchema,
   type: TypePostgres6$outboundSchema,
 });
 
@@ -1949,6 +2154,15 @@ export function password2FromJSON(
 }
 
 /** @internal */
+export const ServiceExternal1$inboundSchema: z.ZodEnum<
+  typeof ServiceExternal1
+> = z.enum(ServiceExternal1);
+/** @internal */
+export const ServiceExternal1$outboundSchema: z.ZodEnum<
+  typeof ServiceExternal1
+> = ServiceExternal1$inboundSchema;
+
+/** @internal */
 export const TypePostgres5$inboundSchema: z.ZodEnum<typeof TypePostgres5> = z
   .enum(TypePostgres5);
 /** @internal */
@@ -1970,7 +2184,7 @@ export const ExternalBindingExternalPostgres$inboundSchema: z.ZodType<
   port: BindingValueU16Union$inboundSchema,
   sslMode: ExternalPostgresSslMode$inboundSchema.optional(),
   username: BindingValueStringUnion$inboundSchema,
-  service: z.literal("external"),
+  service: ServiceExternal1$inboundSchema,
   type: TypePostgres5$inboundSchema,
 });
 /** @internal */
@@ -1984,7 +2198,7 @@ export type ExternalBindingExternalPostgres$Outbound = {
   port: BindingValueU16Union$Outbound;
   sslMode?: string | undefined;
   username: BindingValueStringUnion$Outbound;
-  service: "external";
+  service: string;
   type: string;
 };
 
@@ -2003,7 +2217,7 @@ export const ExternalBindingExternalPostgres$outboundSchema: z.ZodType<
   port: BindingValueU16Union$outboundSchema,
   sslMode: ExternalPostgresSslMode$outboundSchema.optional(),
   username: BindingValueStringUnion$outboundSchema,
-  service: z.literal("external"),
+  service: ServiceExternal1$outboundSchema,
   type: TypePostgres5$outboundSchema,
 });
 
@@ -2027,6 +2241,15 @@ export function externalBindingExternalPostgresFromJSON(
 }
 
 /** @internal */
+export const ServiceFlexibleServer$inboundSchema: z.ZodEnum<
+  typeof ServiceFlexibleServer
+> = z.enum(ServiceFlexibleServer);
+/** @internal */
+export const ServiceFlexibleServer$outboundSchema: z.ZodEnum<
+  typeof ServiceFlexibleServer
+> = ServiceFlexibleServer$inboundSchema;
+
+/** @internal */
 export const TypePostgres4$inboundSchema: z.ZodEnum<typeof TypePostgres4> = z
   .enum(TypePostgres4);
 /** @internal */
@@ -2043,7 +2266,7 @@ export const ExternalBindingFlexibleServer$inboundSchema: z.ZodType<
   passwordSecretUri: BindingValueStringUnion$inboundSchema,
   port: BindingValueU16Union$inboundSchema,
   username: BindingValueStringUnion$inboundSchema,
-  service: z.literal("flexible-server"),
+  service: ServiceFlexibleServer$inboundSchema,
   type: TypePostgres4$inboundSchema,
 });
 /** @internal */
@@ -2053,7 +2276,7 @@ export type ExternalBindingFlexibleServer$Outbound = {
   passwordSecretUri: BindingValueStringUnion$Outbound;
   port: BindingValueU16Union$Outbound;
   username: BindingValueStringUnion$Outbound;
-  service: "flexible-server";
+  service: string;
   type: string;
 };
 
@@ -2067,7 +2290,7 @@ export const ExternalBindingFlexibleServer$outboundSchema: z.ZodType<
   passwordSecretUri: BindingValueStringUnion$outboundSchema,
   port: BindingValueU16Union$outboundSchema,
   username: BindingValueStringUnion$outboundSchema,
-  service: z.literal("flexible-server"),
+  service: ServiceFlexibleServer$outboundSchema,
   type: TypePostgres4$outboundSchema,
 });
 
@@ -2091,6 +2314,13 @@ export function externalBindingFlexibleServerFromJSON(
 }
 
 /** @internal */
+export const ServiceCloudSQL$inboundSchema: z.ZodEnum<typeof ServiceCloudSQL> =
+  z.enum(ServiceCloudSQL);
+/** @internal */
+export const ServiceCloudSQL$outboundSchema: z.ZodEnum<typeof ServiceCloudSQL> =
+  ServiceCloudSQL$inboundSchema;
+
+/** @internal */
 export const TypePostgres3$inboundSchema: z.ZodEnum<typeof TypePostgres3> = z
   .enum(TypePostgres3);
 /** @internal */
@@ -2108,7 +2338,7 @@ export const ExternalBindingCloudSQL$inboundSchema: z.ZodType<
   port: BindingValueU16Union$inboundSchema,
   serverCaCertificates: BindingValueVecStringUnion$inboundSchema,
   username: BindingValueStringUnion$inboundSchema,
-  service: z.literal("cloud-sql"),
+  service: ServiceCloudSQL$inboundSchema,
   type: TypePostgres3$inboundSchema,
 });
 /** @internal */
@@ -2119,7 +2349,7 @@ export type ExternalBindingCloudSQL$Outbound = {
   port: BindingValueU16Union$Outbound;
   serverCaCertificates: BindingValueVecStringUnion$Outbound;
   username: BindingValueStringUnion$Outbound;
-  service: "cloud-sql";
+  service: string;
   type: string;
 };
 
@@ -2134,7 +2364,7 @@ export const ExternalBindingCloudSQL$outboundSchema: z.ZodType<
   port: BindingValueU16Union$outboundSchema,
   serverCaCertificates: BindingValueVecStringUnion$outboundSchema,
   username: BindingValueStringUnion$outboundSchema,
-  service: z.literal("cloud-sql"),
+  service: ServiceCloudSQL$outboundSchema,
   type: TypePostgres3$outboundSchema,
 });
 
@@ -2156,6 +2386,15 @@ export function externalBindingCloudSQLFromJSON(
 }
 
 /** @internal */
+export const ServiceAuroraManaged$inboundSchema: z.ZodEnum<
+  typeof ServiceAuroraManaged
+> = z.enum(ServiceAuroraManaged);
+/** @internal */
+export const ServiceAuroraManaged$outboundSchema: z.ZodEnum<
+  typeof ServiceAuroraManaged
+> = ServiceAuroraManaged$inboundSchema;
+
+/** @internal */
 export const TypePostgres2$inboundSchema: z.ZodEnum<typeof TypePostgres2> = z
   .enum(TypePostgres2);
 /** @internal */
@@ -2172,7 +2411,7 @@ export const ExternalBindingAuroraManaged$inboundSchema: z.ZodType<
   passwordSecretArn: BindingValueStringUnion$inboundSchema,
   port: BindingValueU16Union$inboundSchema,
   username: BindingValueStringUnion$inboundSchema,
-  service: z.literal("aurora-managed"),
+  service: ServiceAuroraManaged$inboundSchema,
   type: TypePostgres2$inboundSchema,
 });
 /** @internal */
@@ -2182,7 +2421,7 @@ export type ExternalBindingAuroraManaged$Outbound = {
   passwordSecretArn: BindingValueStringUnion$Outbound;
   port: BindingValueU16Union$Outbound;
   username: BindingValueStringUnion$Outbound;
-  service: "aurora-managed";
+  service: string;
   type: string;
 };
 
@@ -2196,7 +2435,7 @@ export const ExternalBindingAuroraManaged$outboundSchema: z.ZodType<
   passwordSecretArn: BindingValueStringUnion$outboundSchema,
   port: BindingValueU16Union$outboundSchema,
   username: BindingValueStringUnion$outboundSchema,
-  service: z.literal("aurora-managed"),
+  service: ServiceAuroraManaged$outboundSchema,
   type: TypePostgres2$outboundSchema,
 });
 
@@ -2220,6 +2459,13 @@ export function externalBindingAuroraManagedFromJSON(
 }
 
 /** @internal */
+export const ServiceAurora$inboundSchema: z.ZodEnum<typeof ServiceAurora> = z
+  .enum(ServiceAurora);
+/** @internal */
+export const ServiceAurora$outboundSchema: z.ZodEnum<typeof ServiceAurora> =
+  ServiceAurora$inboundSchema;
+
+/** @internal */
 export const TypePostgres1$inboundSchema: z.ZodEnum<typeof TypePostgres1> = z
   .enum(TypePostgres1);
 /** @internal */
@@ -2236,7 +2482,7 @@ export const ExternalBindingAurora$inboundSchema: z.ZodType<
   passwordSecretArn: BindingValueStringUnion$inboundSchema,
   port: BindingValueU16Union$inboundSchema,
   username: BindingValueStringUnion$inboundSchema,
-  service: z.literal("aurora"),
+  service: ServiceAurora$inboundSchema,
   type: TypePostgres1$inboundSchema,
 });
 /** @internal */
@@ -2246,7 +2492,7 @@ export type ExternalBindingAurora$Outbound = {
   passwordSecretArn: BindingValueStringUnion$Outbound;
   port: BindingValueU16Union$Outbound;
   username: BindingValueStringUnion$Outbound;
-  service: "aurora";
+  service: string;
   type: string;
 };
 
@@ -2260,7 +2506,7 @@ export const ExternalBindingAurora$outboundSchema: z.ZodType<
   passwordSecretArn: BindingValueStringUnion$outboundSchema,
   port: BindingValueU16Union$outboundSchema,
   username: BindingValueStringUnion$outboundSchema,
-  service: z.literal("aurora"),
+  service: ServiceAurora$outboundSchema,
   type: TypePostgres1$outboundSchema,
 });
 
@@ -2278,57 +2524,6 @@ export function externalBindingAuroraFromJSON(
     jsonString,
     (x) => ExternalBindingAurora$inboundSchema.parse(JSON.parse(x)),
     `Failed to parse 'ExternalBindingAurora' from JSON`,
-  );
-}
-
-/** @internal */
-export const ExternalBindingUnion6$inboundSchema: z.ZodType<
-  ExternalBindingUnion6,
-  unknown
-> = z.union([
-  z.lazy(() => ExternalBindingAurora$inboundSchema),
-  z.lazy(() => ExternalBindingAuroraManaged$inboundSchema),
-  z.lazy(() => ExternalBindingCloudSQL$inboundSchema),
-  z.lazy(() => ExternalBindingFlexibleServer$inboundSchema),
-  z.lazy(() => ExternalBindingExternalPostgres$inboundSchema),
-  z.lazy(() => ExternalBindingLocalPostgres$inboundSchema),
-]);
-/** @internal */
-export type ExternalBindingUnion6$Outbound =
-  | ExternalBindingAurora$Outbound
-  | ExternalBindingAuroraManaged$Outbound
-  | ExternalBindingCloudSQL$Outbound
-  | ExternalBindingFlexibleServer$Outbound
-  | ExternalBindingExternalPostgres$Outbound
-  | ExternalBindingLocalPostgres$Outbound;
-
-/** @internal */
-export const ExternalBindingUnion6$outboundSchema: z.ZodType<
-  ExternalBindingUnion6$Outbound,
-  ExternalBindingUnion6
-> = z.union([
-  z.lazy(() => ExternalBindingAurora$outboundSchema),
-  z.lazy(() => ExternalBindingAuroraManaged$outboundSchema),
-  z.lazy(() => ExternalBindingCloudSQL$outboundSchema),
-  z.lazy(() => ExternalBindingFlexibleServer$outboundSchema),
-  z.lazy(() => ExternalBindingExternalPostgres$outboundSchema),
-  z.lazy(() => ExternalBindingLocalPostgres$outboundSchema),
-]);
-
-export function externalBindingUnion6ToJSON(
-  externalBindingUnion6: ExternalBindingUnion6,
-): string {
-  return JSON.stringify(
-    ExternalBindingUnion6$outboundSchema.parse(externalBindingUnion6),
-  );
-}
-export function externalBindingUnion6FromJSON(
-  jsonString: string,
-): SafeParseResult<ExternalBindingUnion6, SDKValidationError> {
-  return safeParse(
-    jsonString,
-    (x) => ExternalBindingUnion6$inboundSchema.parse(JSON.parse(x)),
-    `Failed to parse 'ExternalBindingUnion6' from JSON`,
   );
 }
 
@@ -2403,6 +2598,15 @@ export function externalBindingContainerAppsEnvironmentFromJSON(
 }
 
 /** @internal */
+export const ServiceLocalVault$inboundSchema: z.ZodEnum<
+  typeof ServiceLocalVault
+> = z.enum(ServiceLocalVault);
+/** @internal */
+export const ServiceLocalVault$outboundSchema: z.ZodEnum<
+  typeof ServiceLocalVault
+> = ServiceLocalVault$inboundSchema;
+
+/** @internal */
 export const TypeVault5$inboundSchema: z.ZodEnum<typeof TypeVault5> = z.enum(
   TypeVault5,
 );
@@ -2417,14 +2621,14 @@ export const ExternalBindingLocalVault$inboundSchema: z.ZodType<
 > = z.object({
   dataDir: BindingValueStringUnion$inboundSchema,
   vaultName: z.string(),
-  service: z.literal("local-vault"),
+  service: ServiceLocalVault$inboundSchema,
   type: TypeVault5$inboundSchema,
 });
 /** @internal */
 export type ExternalBindingLocalVault$Outbound = {
   dataDir: BindingValueStringUnion$Outbound;
   vaultName: string;
-  service: "local-vault";
+  service: string;
   type: string;
 };
 
@@ -2435,7 +2639,7 @@ export const ExternalBindingLocalVault$outboundSchema: z.ZodType<
 > = z.object({
   dataDir: BindingValueStringUnion$outboundSchema,
   vaultName: z.string(),
-  service: z.literal("local-vault"),
+  service: ServiceLocalVault$outboundSchema,
   type: TypeVault5$outboundSchema,
 });
 
@@ -2457,6 +2661,15 @@ export function externalBindingLocalVaultFromJSON(
 }
 
 /** @internal */
+export const ServiceKubernetesSecret$inboundSchema: z.ZodEnum<
+  typeof ServiceKubernetesSecret
+> = z.enum(ServiceKubernetesSecret);
+/** @internal */
+export const ServiceKubernetesSecret$outboundSchema: z.ZodEnum<
+  typeof ServiceKubernetesSecret
+> = ServiceKubernetesSecret$inboundSchema;
+
+/** @internal */
 export const TypeVault4$inboundSchema: z.ZodEnum<typeof TypeVault4> = z.enum(
   TypeVault4,
 );
@@ -2471,14 +2684,14 @@ export const ExternalBindingKubernetesSecret$inboundSchema: z.ZodType<
 > = z.object({
   namespace: BindingValueStringUnion$inboundSchema,
   vaultPrefix: BindingValueStringUnion$inboundSchema,
-  service: z.literal("kubernetes-secret"),
+  service: ServiceKubernetesSecret$inboundSchema,
   type: TypeVault4$inboundSchema,
 });
 /** @internal */
 export type ExternalBindingKubernetesSecret$Outbound = {
   namespace: BindingValueStringUnion$Outbound;
   vaultPrefix: BindingValueStringUnion$Outbound;
-  service: "kubernetes-secret";
+  service: string;
   type: string;
 };
 
@@ -2489,7 +2702,7 @@ export const ExternalBindingKubernetesSecret$outboundSchema: z.ZodType<
 > = z.object({
   namespace: BindingValueStringUnion$outboundSchema,
   vaultPrefix: BindingValueStringUnion$outboundSchema,
-  service: z.literal("kubernetes-secret"),
+  service: ServiceKubernetesSecret$outboundSchema,
   type: TypeVault4$outboundSchema,
 });
 
@@ -2513,6 +2726,13 @@ export function externalBindingKubernetesSecretFromJSON(
 }
 
 /** @internal */
+export const ServiceKeyVault$inboundSchema: z.ZodEnum<typeof ServiceKeyVault> =
+  z.enum(ServiceKeyVault);
+/** @internal */
+export const ServiceKeyVault$outboundSchema: z.ZodEnum<typeof ServiceKeyVault> =
+  ServiceKeyVault$inboundSchema;
+
+/** @internal */
 export const TypeVault3$inboundSchema: z.ZodEnum<typeof TypeVault3> = z.enum(
   TypeVault3,
 );
@@ -2526,13 +2746,13 @@ export const ExternalBindingKeyVault$inboundSchema: z.ZodType<
   unknown
 > = z.object({
   vaultName: BindingValueStringUnion$inboundSchema,
-  service: z.literal("key-vault"),
+  service: ServiceKeyVault$inboundSchema,
   type: TypeVault3$inboundSchema,
 });
 /** @internal */
 export type ExternalBindingKeyVault$Outbound = {
   vaultName: BindingValueStringUnion$Outbound;
-  service: "key-vault";
+  service: string;
   type: string;
 };
 
@@ -2542,7 +2762,7 @@ export const ExternalBindingKeyVault$outboundSchema: z.ZodType<
   ExternalBindingKeyVault
 > = z.object({
   vaultName: BindingValueStringUnion$outboundSchema,
-  service: z.literal("key-vault"),
+  service: ServiceKeyVault$outboundSchema,
   type: TypeVault3$outboundSchema,
 });
 
@@ -2564,6 +2784,15 @@ export function externalBindingKeyVaultFromJSON(
 }
 
 /** @internal */
+export const ServiceSecretManager$inboundSchema: z.ZodEnum<
+  typeof ServiceSecretManager
+> = z.enum(ServiceSecretManager);
+/** @internal */
+export const ServiceSecretManager$outboundSchema: z.ZodEnum<
+  typeof ServiceSecretManager
+> = ServiceSecretManager$inboundSchema;
+
+/** @internal */
 export const TypeVault2$inboundSchema: z.ZodEnum<typeof TypeVault2> = z.enum(
   TypeVault2,
 );
@@ -2577,13 +2806,13 @@ export const ExternalBindingSecretManager$inboundSchema: z.ZodType<
   unknown
 > = z.object({
   vaultPrefix: BindingValueStringUnion$inboundSchema,
-  service: z.literal("secret-manager"),
+  service: ServiceSecretManager$inboundSchema,
   type: TypeVault2$inboundSchema,
 });
 /** @internal */
 export type ExternalBindingSecretManager$Outbound = {
   vaultPrefix: BindingValueStringUnion$Outbound;
-  service: "secret-manager";
+  service: string;
   type: string;
 };
 
@@ -2593,7 +2822,7 @@ export const ExternalBindingSecretManager$outboundSchema: z.ZodType<
   ExternalBindingSecretManager
 > = z.object({
   vaultPrefix: BindingValueStringUnion$outboundSchema,
-  service: z.literal("secret-manager"),
+  service: ServiceSecretManager$outboundSchema,
   type: TypeVault2$outboundSchema,
 });
 
@@ -2617,6 +2846,15 @@ export function externalBindingSecretManagerFromJSON(
 }
 
 /** @internal */
+export const ServiceParameterStore$inboundSchema: z.ZodEnum<
+  typeof ServiceParameterStore
+> = z.enum(ServiceParameterStore);
+/** @internal */
+export const ServiceParameterStore$outboundSchema: z.ZodEnum<
+  typeof ServiceParameterStore
+> = ServiceParameterStore$inboundSchema;
+
+/** @internal */
 export const TypeVault1$inboundSchema: z.ZodEnum<typeof TypeVault1> = z.enum(
   TypeVault1,
 );
@@ -2630,13 +2868,13 @@ export const ExternalBindingParameterStore$inboundSchema: z.ZodType<
   unknown
 > = z.object({
   vaultPrefix: BindingValueStringUnion$inboundSchema,
-  service: z.literal("parameter-store"),
+  service: ServiceParameterStore$inboundSchema,
   type: TypeVault1$inboundSchema,
 });
 /** @internal */
 export type ExternalBindingParameterStore$Outbound = {
   vaultPrefix: BindingValueStringUnion$Outbound;
-  service: "parameter-store";
+  service: string;
   type: string;
 };
 
@@ -2646,7 +2884,7 @@ export const ExternalBindingParameterStore$outboundSchema: z.ZodType<
   ExternalBindingParameterStore
 > = z.object({
   vaultPrefix: BindingValueStringUnion$outboundSchema,
-  service: z.literal("parameter-store"),
+  service: ServiceParameterStore$outboundSchema,
   type: TypeVault1$outboundSchema,
 });
 
@@ -2670,52 +2908,11 @@ export function externalBindingParameterStoreFromJSON(
 }
 
 /** @internal */
-export const ExternalBindingUnion5$inboundSchema: z.ZodType<
-  ExternalBindingUnion5,
-  unknown
-> = z.union([
-  z.lazy(() => ExternalBindingParameterStore$inboundSchema),
-  z.lazy(() => ExternalBindingSecretManager$inboundSchema),
-  z.lazy(() => ExternalBindingKeyVault$inboundSchema),
-  z.lazy(() => ExternalBindingKubernetesSecret$inboundSchema),
-  z.lazy(() => ExternalBindingLocalVault$inboundSchema),
-]);
+export const ServiceLocal$inboundSchema: z.ZodEnum<typeof ServiceLocal> = z
+  .enum(ServiceLocal);
 /** @internal */
-export type ExternalBindingUnion5$Outbound =
-  | ExternalBindingParameterStore$Outbound
-  | ExternalBindingSecretManager$Outbound
-  | ExternalBindingKeyVault$Outbound
-  | ExternalBindingKubernetesSecret$Outbound
-  | ExternalBindingLocalVault$Outbound;
-
-/** @internal */
-export const ExternalBindingUnion5$outboundSchema: z.ZodType<
-  ExternalBindingUnion5$Outbound,
-  ExternalBindingUnion5
-> = z.union([
-  z.lazy(() => ExternalBindingParameterStore$outboundSchema),
-  z.lazy(() => ExternalBindingSecretManager$outboundSchema),
-  z.lazy(() => ExternalBindingKeyVault$outboundSchema),
-  z.lazy(() => ExternalBindingKubernetesSecret$outboundSchema),
-  z.lazy(() => ExternalBindingLocalVault$outboundSchema),
-]);
-
-export function externalBindingUnion5ToJSON(
-  externalBindingUnion5: ExternalBindingUnion5,
-): string {
-  return JSON.stringify(
-    ExternalBindingUnion5$outboundSchema.parse(externalBindingUnion5),
-  );
-}
-export function externalBindingUnion5FromJSON(
-  jsonString: string,
-): SafeParseResult<ExternalBindingUnion5, SDKValidationError> {
-  return safeParse(
-    jsonString,
-    (x) => ExternalBindingUnion5$inboundSchema.parse(JSON.parse(x)),
-    `Failed to parse 'ExternalBindingUnion5' from JSON`,
-  );
-}
+export const ServiceLocal$outboundSchema: z.ZodEnum<typeof ServiceLocal> =
+  ServiceLocal$inboundSchema;
 
 /** @internal */
 export const TypeArtifactRegistry4$inboundSchema: z.ZodEnum<
@@ -2733,14 +2930,14 @@ export const ExternalBindingLocal$inboundSchema: z.ZodType<
 > = z.object({
   dataDir: BindingValueOptionStringUnion$inboundSchema,
   registryUrl: BindingValueStringUnion$inboundSchema,
-  service: z.literal("local"),
+  service: ServiceLocal$inboundSchema,
   type: TypeArtifactRegistry4$inboundSchema,
 });
 /** @internal */
 export type ExternalBindingLocal$Outbound = {
   dataDir: BindingValueOptionStringUnion$Outbound;
   registryUrl: BindingValueStringUnion$Outbound;
-  service: "local";
+  service: string;
   type: string;
 };
 
@@ -2751,7 +2948,7 @@ export const ExternalBindingLocal$outboundSchema: z.ZodType<
 > = z.object({
   dataDir: BindingValueOptionStringUnion$outboundSchema,
   registryUrl: BindingValueStringUnion$outboundSchema,
-  service: z.literal("local"),
+  service: ServiceLocal$outboundSchema,
   type: TypeArtifactRegistry4$outboundSchema,
 });
 
@@ -2773,6 +2970,14 @@ export function externalBindingLocalFromJSON(
 }
 
 /** @internal */
+export const ServiceGar$inboundSchema: z.ZodEnum<typeof ServiceGar> = z.enum(
+  ServiceGar,
+);
+/** @internal */
+export const ServiceGar$outboundSchema: z.ZodEnum<typeof ServiceGar> =
+  ServiceGar$inboundSchema;
+
+/** @internal */
 export const TypeArtifactRegistry3$inboundSchema: z.ZodEnum<
   typeof TypeArtifactRegistry3
 > = z.enum(TypeArtifactRegistry3);
@@ -2791,7 +2996,7 @@ export const ExternalBindingGar$inboundSchema: z.ZodType<
   pushServiceAccountEmail: z.nullable(BindingValueStringUnion$inboundSchema)
     .optional(),
   repositoryName: BindingValueStringUnion$inboundSchema,
-  service: z.literal("gar"),
+  service: ServiceGar$inboundSchema,
   type: TypeArtifactRegistry3$inboundSchema,
 });
 /** @internal */
@@ -2799,7 +3004,7 @@ export type ExternalBindingGar$Outbound = {
   pullServiceAccountEmail?: BindingValueStringUnion$Outbound | null | undefined;
   pushServiceAccountEmail?: BindingValueStringUnion$Outbound | null | undefined;
   repositoryName: BindingValueStringUnion$Outbound;
-  service: "gar";
+  service: string;
   type: string;
 };
 
@@ -2813,7 +3018,7 @@ export const ExternalBindingGar$outboundSchema: z.ZodType<
   pushServiceAccountEmail: z.nullable(BindingValueStringUnion$outboundSchema)
     .optional(),
   repositoryName: BindingValueStringUnion$outboundSchema,
-  service: z.literal("gar"),
+  service: ServiceGar$outboundSchema,
   type: TypeArtifactRegistry3$outboundSchema,
 });
 
@@ -2835,6 +3040,14 @@ export function externalBindingGarFromJSON(
 }
 
 /** @internal */
+export const ServiceAcr$inboundSchema: z.ZodEnum<typeof ServiceAcr> = z.enum(
+  ServiceAcr,
+);
+/** @internal */
+export const ServiceAcr$outboundSchema: z.ZodEnum<typeof ServiceAcr> =
+  ServiceAcr$inboundSchema;
+
+/** @internal */
 export const TypeArtifactRegistry2$inboundSchema: z.ZodEnum<
   typeof TypeArtifactRegistry2
 > = z.enum(TypeArtifactRegistry2);
@@ -2852,7 +3065,7 @@ export const ExternalBindingAcr$inboundSchema: z.ZodType<
   repositoryPrefix: z.nullable(BindingValueStringUnion$inboundSchema)
     .optional(),
   resourceGroupName: BindingValueStringUnion$inboundSchema,
-  service: z.literal("acr"),
+  service: ServiceAcr$inboundSchema,
   type: TypeArtifactRegistry2$inboundSchema,
 });
 /** @internal */
@@ -2860,7 +3073,7 @@ export type ExternalBindingAcr$Outbound = {
   registryName: BindingValueStringUnion$Outbound;
   repositoryPrefix?: BindingValueStringUnion$Outbound | null | undefined;
   resourceGroupName: BindingValueStringUnion$Outbound;
-  service: "acr";
+  service: string;
   type: string;
 };
 
@@ -2873,7 +3086,7 @@ export const ExternalBindingAcr$outboundSchema: z.ZodType<
   repositoryPrefix: z.nullable(BindingValueStringUnion$outboundSchema)
     .optional(),
   resourceGroupName: BindingValueStringUnion$outboundSchema,
-  service: z.literal("acr"),
+  service: ServiceAcr$outboundSchema,
   type: TypeArtifactRegistry2$outboundSchema,
 });
 
@@ -2893,6 +3106,14 @@ export function externalBindingAcrFromJSON(
     `Failed to parse 'ExternalBindingAcr' from JSON`,
   );
 }
+
+/** @internal */
+export const ServiceEcr$inboundSchema: z.ZodEnum<typeof ServiceEcr> = z.enum(
+  ServiceEcr,
+);
+/** @internal */
+export const ServiceEcr$outboundSchema: z.ZodEnum<typeof ServiceEcr> =
+  ServiceEcr$inboundSchema;
 
 /** @internal */
 export const TypeArtifactRegistry1$inboundSchema: z.ZodEnum<
@@ -2915,7 +3136,7 @@ export const ExternalBindingEcr$inboundSchema: z.ZodType<
   repositoryPrefix: BindingValueStringUnion$inboundSchema,
   sandboxRepositoryPrefix: z.nullable(BindingValueStringUnion$inboundSchema)
     .optional(),
-  service: z.literal("ecr"),
+  service: ServiceEcr$inboundSchema,
   type: TypeArtifactRegistry1$inboundSchema,
 });
 /** @internal */
@@ -2926,7 +3147,7 @@ export type ExternalBindingEcr$Outbound = {
   pushRoleArn?: BindingValueStringUnion$Outbound | null | undefined;
   repositoryPrefix: BindingValueStringUnion$Outbound;
   sandboxRepositoryPrefix?: BindingValueStringUnion$Outbound | null | undefined;
-  service: "ecr";
+  service: string;
   type: string;
 };
 
@@ -2942,7 +3163,7 @@ export const ExternalBindingEcr$outboundSchema: z.ZodType<
   repositoryPrefix: BindingValueStringUnion$outboundSchema,
   sandboxRepositoryPrefix: z.nullable(BindingValueStringUnion$outboundSchema)
     .optional(),
-  service: z.literal("ecr"),
+  service: ServiceEcr$outboundSchema,
   type: TypeArtifactRegistry1$outboundSchema,
 });
 
@@ -2964,49 +3185,11 @@ export function externalBindingEcrFromJSON(
 }
 
 /** @internal */
-export const ExternalBindingUnion4$inboundSchema: z.ZodType<
-  ExternalBindingUnion4,
-  unknown
-> = z.union([
-  z.lazy(() => ExternalBindingEcr$inboundSchema),
-  z.lazy(() => ExternalBindingAcr$inboundSchema),
-  z.lazy(() => ExternalBindingGar$inboundSchema),
-  z.lazy(() => ExternalBindingLocal$inboundSchema),
-]);
+export const ServiceLocalKv$inboundSchema: z.ZodEnum<typeof ServiceLocalKv> = z
+  .enum(ServiceLocalKv);
 /** @internal */
-export type ExternalBindingUnion4$Outbound =
-  | ExternalBindingEcr$Outbound
-  | ExternalBindingAcr$Outbound
-  | ExternalBindingGar$Outbound
-  | ExternalBindingLocal$Outbound;
-
-/** @internal */
-export const ExternalBindingUnion4$outboundSchema: z.ZodType<
-  ExternalBindingUnion4$Outbound,
-  ExternalBindingUnion4
-> = z.union([
-  z.lazy(() => ExternalBindingEcr$outboundSchema),
-  z.lazy(() => ExternalBindingAcr$outboundSchema),
-  z.lazy(() => ExternalBindingGar$outboundSchema),
-  z.lazy(() => ExternalBindingLocal$outboundSchema),
-]);
-
-export function externalBindingUnion4ToJSON(
-  externalBindingUnion4: ExternalBindingUnion4,
-): string {
-  return JSON.stringify(
-    ExternalBindingUnion4$outboundSchema.parse(externalBindingUnion4),
-  );
-}
-export function externalBindingUnion4FromJSON(
-  jsonString: string,
-): SafeParseResult<ExternalBindingUnion4, SDKValidationError> {
-  return safeParse(
-    jsonString,
-    (x) => ExternalBindingUnion4$inboundSchema.parse(JSON.parse(x)),
-    `Failed to parse 'ExternalBindingUnion4' from JSON`,
-  );
-}
+export const ServiceLocalKv$outboundSchema: z.ZodEnum<typeof ServiceLocalKv> =
+  ServiceLocalKv$inboundSchema;
 
 /** @internal */
 export const TypeKv5$inboundSchema: z.ZodEnum<typeof TypeKv5> = z.enum(TypeKv5);
@@ -3021,14 +3204,14 @@ export const ExternalBindingLocalKv$inboundSchema: z.ZodType<
 > = z.object({
   dataDir: BindingValueStringUnion$inboundSchema,
   keyPrefix: z.nullable(BindingValueStringUnion$inboundSchema).optional(),
-  service: z.literal("local-kv"),
+  service: ServiceLocalKv$inboundSchema,
   type: TypeKv5$inboundSchema,
 });
 /** @internal */
 export type ExternalBindingLocalKv$Outbound = {
   dataDir: BindingValueStringUnion$Outbound;
   keyPrefix?: BindingValueStringUnion$Outbound | null | undefined;
-  service: "local-kv";
+  service: string;
   type: string;
 };
 
@@ -3039,7 +3222,7 @@ export const ExternalBindingLocalKv$outboundSchema: z.ZodType<
 > = z.object({
   dataDir: BindingValueStringUnion$outboundSchema,
   keyPrefix: z.nullable(BindingValueStringUnion$outboundSchema).optional(),
-  service: z.literal("local-kv"),
+  service: ServiceLocalKv$outboundSchema,
   type: TypeKv5$outboundSchema,
 });
 
@@ -3061,6 +3244,13 @@ export function externalBindingLocalKvFromJSON(
 }
 
 /** @internal */
+export const ServiceRedis$inboundSchema: z.ZodEnum<typeof ServiceRedis> = z
+  .enum(ServiceRedis);
+/** @internal */
+export const ServiceRedis$outboundSchema: z.ZodEnum<typeof ServiceRedis> =
+  ServiceRedis$inboundSchema;
+
+/** @internal */
 export const TypeKv4$inboundSchema: z.ZodEnum<typeof TypeKv4> = z.enum(TypeKv4);
 /** @internal */
 export const TypeKv4$outboundSchema: z.ZodEnum<typeof TypeKv4> =
@@ -3074,7 +3264,7 @@ export const ExternalBindingRedisKv$inboundSchema: z.ZodType<
   connectionUrl: BindingValueStringUnion$inboundSchema,
   database: z.nullable(BindingValueU8Union$inboundSchema).optional(),
   keyPrefix: z.nullable(BindingValueStringUnion$inboundSchema).optional(),
-  service: z.literal("redis"),
+  service: ServiceRedis$inboundSchema,
   type: TypeKv4$inboundSchema,
 });
 /** @internal */
@@ -3082,7 +3272,7 @@ export type ExternalBindingRedisKv$Outbound = {
   connectionUrl: BindingValueStringUnion$Outbound;
   database?: BindingValueU8Union$Outbound | null | undefined;
   keyPrefix?: BindingValueStringUnion$Outbound | null | undefined;
-  service: "redis";
+  service: string;
   type: string;
 };
 
@@ -3094,7 +3284,7 @@ export const ExternalBindingRedisKv$outboundSchema: z.ZodType<
   connectionUrl: BindingValueStringUnion$outboundSchema,
   database: z.nullable(BindingValueU8Union$outboundSchema).optional(),
   keyPrefix: z.nullable(BindingValueStringUnion$outboundSchema).optional(),
-  service: z.literal("redis"),
+  service: ServiceRedis$outboundSchema,
   type: TypeKv4$outboundSchema,
 });
 
@@ -3116,6 +3306,15 @@ export function externalBindingRedisKvFromJSON(
 }
 
 /** @internal */
+export const ServiceTablestorageEnum$inboundSchema: z.ZodEnum<
+  typeof ServiceTablestorageEnum
+> = z.enum(ServiceTablestorageEnum);
+/** @internal */
+export const ServiceTablestorageEnum$outboundSchema: z.ZodEnum<
+  typeof ServiceTablestorageEnum
+> = ServiceTablestorageEnum$inboundSchema;
+
+/** @internal */
 export const TypeKv3$inboundSchema: z.ZodEnum<typeof TypeKv3> = z.enum(TypeKv3);
 /** @internal */
 export const TypeKv3$outboundSchema: z.ZodEnum<typeof TypeKv3> =
@@ -3129,7 +3328,7 @@ export const ExternalBindingTablestorage$inboundSchema: z.ZodType<
   accountName: BindingValueStringUnion$inboundSchema,
   resourceGroupName: BindingValueStringUnion$inboundSchema,
   tableName: BindingValueStringUnion$inboundSchema,
-  service: z.literal("tablestorage"),
+  service: ServiceTablestorageEnum$inboundSchema,
   type: TypeKv3$inboundSchema,
 });
 /** @internal */
@@ -3137,7 +3336,7 @@ export type ExternalBindingTablestorage$Outbound = {
   accountName: BindingValueStringUnion$Outbound;
   resourceGroupName: BindingValueStringUnion$Outbound;
   tableName: BindingValueStringUnion$Outbound;
-  service: "tablestorage";
+  service: string;
   type: string;
 };
 
@@ -3149,7 +3348,7 @@ export const ExternalBindingTablestorage$outboundSchema: z.ZodType<
   accountName: BindingValueStringUnion$outboundSchema,
   resourceGroupName: BindingValueStringUnion$outboundSchema,
   tableName: BindingValueStringUnion$outboundSchema,
-  service: z.literal("tablestorage"),
+  service: ServiceTablestorageEnum$outboundSchema,
   type: TypeKv3$outboundSchema,
 });
 
@@ -3173,6 +3372,15 @@ export function externalBindingTablestorageFromJSON(
 }
 
 /** @internal */
+export const ServiceFirestoreEnum$inboundSchema: z.ZodEnum<
+  typeof ServiceFirestoreEnum
+> = z.enum(ServiceFirestoreEnum);
+/** @internal */
+export const ServiceFirestoreEnum$outboundSchema: z.ZodEnum<
+  typeof ServiceFirestoreEnum
+> = ServiceFirestoreEnum$inboundSchema;
+
+/** @internal */
 export const TypeKv2$inboundSchema: z.ZodEnum<typeof TypeKv2> = z.enum(TypeKv2);
 /** @internal */
 export const TypeKv2$outboundSchema: z.ZodEnum<typeof TypeKv2> =
@@ -3186,7 +3394,7 @@ export const ExternalBindingFirestore$inboundSchema: z.ZodType<
   collectionName: BindingValueStringUnion$inboundSchema,
   databaseId: BindingValueStringUnion$inboundSchema,
   projectId: BindingValueStringUnion$inboundSchema,
-  service: z.literal("firestore"),
+  service: ServiceFirestoreEnum$inboundSchema,
   type: TypeKv2$inboundSchema,
 });
 /** @internal */
@@ -3194,7 +3402,7 @@ export type ExternalBindingFirestore$Outbound = {
   collectionName: BindingValueStringUnion$Outbound;
   databaseId: BindingValueStringUnion$Outbound;
   projectId: BindingValueStringUnion$Outbound;
-  service: "firestore";
+  service: string;
   type: string;
 };
 
@@ -3206,7 +3414,7 @@ export const ExternalBindingFirestore$outboundSchema: z.ZodType<
   collectionName: BindingValueStringUnion$outboundSchema,
   databaseId: BindingValueStringUnion$outboundSchema,
   projectId: BindingValueStringUnion$outboundSchema,
-  service: z.literal("firestore"),
+  service: ServiceFirestoreEnum$outboundSchema,
   type: TypeKv2$outboundSchema,
 });
 
@@ -3228,6 +3436,15 @@ export function externalBindingFirestoreFromJSON(
 }
 
 /** @internal */
+export const ServiceDynamodbEnum$inboundSchema: z.ZodEnum<
+  typeof ServiceDynamodbEnum
+> = z.enum(ServiceDynamodbEnum);
+/** @internal */
+export const ServiceDynamodbEnum$outboundSchema: z.ZodEnum<
+  typeof ServiceDynamodbEnum
+> = ServiceDynamodbEnum$inboundSchema;
+
+/** @internal */
 export const TypeKv1$inboundSchema: z.ZodEnum<typeof TypeKv1> = z.enum(TypeKv1);
 /** @internal */
 export const TypeKv1$outboundSchema: z.ZodEnum<typeof TypeKv1> =
@@ -3241,7 +3458,7 @@ export const ExternalBindingDynamodb$inboundSchema: z.ZodType<
   endpointUrl: z.nullable(BindingValueStringUnion$inboundSchema).optional(),
   region: BindingValueStringUnion$inboundSchema,
   tableName: BindingValueStringUnion$inboundSchema,
-  service: z.literal("dynamodb"),
+  service: ServiceDynamodbEnum$inboundSchema,
   type: TypeKv1$inboundSchema,
 });
 /** @internal */
@@ -3249,7 +3466,7 @@ export type ExternalBindingDynamodb$Outbound = {
   endpointUrl?: BindingValueStringUnion$Outbound | null | undefined;
   region: BindingValueStringUnion$Outbound;
   tableName: BindingValueStringUnion$Outbound;
-  service: "dynamodb";
+  service: string;
   type: string;
 };
 
@@ -3261,7 +3478,7 @@ export const ExternalBindingDynamodb$outboundSchema: z.ZodType<
   endpointUrl: z.nullable(BindingValueStringUnion$outboundSchema).optional(),
   region: BindingValueStringUnion$outboundSchema,
   tableName: BindingValueStringUnion$outboundSchema,
-  service: z.literal("dynamodb"),
+  service: ServiceDynamodbEnum$outboundSchema,
   type: TypeKv1$outboundSchema,
 });
 
@@ -3283,52 +3500,13 @@ export function externalBindingDynamodbFromJSON(
 }
 
 /** @internal */
-export const ExternalBindingUnion3$inboundSchema: z.ZodType<
-  ExternalBindingUnion3,
-  unknown
-> = z.union([
-  z.lazy(() => ExternalBindingDynamodb$inboundSchema),
-  z.lazy(() => ExternalBindingFirestore$inboundSchema),
-  z.lazy(() => ExternalBindingTablestorage$inboundSchema),
-  z.lazy(() => ExternalBindingRedisKv$inboundSchema),
-  z.lazy(() => ExternalBindingLocalKv$inboundSchema),
-]);
+export const ServiceLocalQueueHTTP$inboundSchema: z.ZodEnum<
+  typeof ServiceLocalQueueHTTP
+> = z.enum(ServiceLocalQueueHTTP);
 /** @internal */
-export type ExternalBindingUnion3$Outbound =
-  | ExternalBindingDynamodb$Outbound
-  | ExternalBindingFirestore$Outbound
-  | ExternalBindingTablestorage$Outbound
-  | ExternalBindingRedisKv$Outbound
-  | ExternalBindingLocalKv$Outbound;
-
-/** @internal */
-export const ExternalBindingUnion3$outboundSchema: z.ZodType<
-  ExternalBindingUnion3$Outbound,
-  ExternalBindingUnion3
-> = z.union([
-  z.lazy(() => ExternalBindingDynamodb$outboundSchema),
-  z.lazy(() => ExternalBindingFirestore$outboundSchema),
-  z.lazy(() => ExternalBindingTablestorage$outboundSchema),
-  z.lazy(() => ExternalBindingRedisKv$outboundSchema),
-  z.lazy(() => ExternalBindingLocalKv$outboundSchema),
-]);
-
-export function externalBindingUnion3ToJSON(
-  externalBindingUnion3: ExternalBindingUnion3,
-): string {
-  return JSON.stringify(
-    ExternalBindingUnion3$outboundSchema.parse(externalBindingUnion3),
-  );
-}
-export function externalBindingUnion3FromJSON(
-  jsonString: string,
-): SafeParseResult<ExternalBindingUnion3, SDKValidationError> {
-  return safeParse(
-    jsonString,
-    (x) => ExternalBindingUnion3$inboundSchema.parse(JSON.parse(x)),
-    `Failed to parse 'ExternalBindingUnion3' from JSON`,
-  );
-}
+export const ServiceLocalQueueHTTP$outboundSchema: z.ZodEnum<
+  typeof ServiceLocalQueueHTTP
+> = ServiceLocalQueueHTTP$inboundSchema;
 
 /** @internal */
 export const TypeQueue5$inboundSchema: z.ZodEnum<typeof TypeQueue5> = z.enum(
@@ -3345,14 +3523,14 @@ export const ExternalBindingLocalQueueHTTP$inboundSchema: z.ZodType<
 > = z.object({
   endpoint: BindingValueStringUnion$inboundSchema,
   token: z.nullable(z.string()).optional(),
-  service: z.literal("local-queue-http"),
+  service: ServiceLocalQueueHTTP$inboundSchema,
   type: TypeQueue5$inboundSchema,
 });
 /** @internal */
 export type ExternalBindingLocalQueueHTTP$Outbound = {
   endpoint: BindingValueStringUnion$Outbound;
   token?: string | null | undefined;
-  service: "local-queue-http";
+  service: string;
   type: string;
 };
 
@@ -3363,7 +3541,7 @@ export const ExternalBindingLocalQueueHTTP$outboundSchema: z.ZodType<
 > = z.object({
   endpoint: BindingValueStringUnion$outboundSchema,
   token: z.nullable(z.string()).optional(),
-  service: z.literal("local-queue-http"),
+  service: ServiceLocalQueueHTTP$outboundSchema,
   type: TypeQueue5$outboundSchema,
 });
 
@@ -3387,6 +3565,15 @@ export function externalBindingLocalQueueHTTPFromJSON(
 }
 
 /** @internal */
+export const ServiceLocalQueue$inboundSchema: z.ZodEnum<
+  typeof ServiceLocalQueue
+> = z.enum(ServiceLocalQueue);
+/** @internal */
+export const ServiceLocalQueue$outboundSchema: z.ZodEnum<
+  typeof ServiceLocalQueue
+> = ServiceLocalQueue$inboundSchema;
+
+/** @internal */
 export const TypeQueue4$inboundSchema: z.ZodEnum<typeof TypeQueue4> = z.enum(
   TypeQueue4,
 );
@@ -3400,13 +3587,13 @@ export const ExternalBindingLocalQueue$inboundSchema: z.ZodType<
   unknown
 > = z.object({
   queuePath: BindingValueStringUnion$inboundSchema,
-  service: z.literal("local-queue"),
+  service: ServiceLocalQueue$inboundSchema,
   type: TypeQueue4$inboundSchema,
 });
 /** @internal */
 export type ExternalBindingLocalQueue$Outbound = {
   queuePath: BindingValueStringUnion$Outbound;
-  service: "local-queue";
+  service: string;
   type: string;
 };
 
@@ -3416,7 +3603,7 @@ export const ExternalBindingLocalQueue$outboundSchema: z.ZodType<
   ExternalBindingLocalQueue
 > = z.object({
   queuePath: BindingValueStringUnion$outboundSchema,
-  service: z.literal("local-queue"),
+  service: ServiceLocalQueue$outboundSchema,
   type: TypeQueue4$outboundSchema,
 });
 
@@ -3438,6 +3625,15 @@ export function externalBindingLocalQueueFromJSON(
 }
 
 /** @internal */
+export const ServiceServicebusEnum$inboundSchema: z.ZodEnum<
+  typeof ServiceServicebusEnum
+> = z.enum(ServiceServicebusEnum);
+/** @internal */
+export const ServiceServicebusEnum$outboundSchema: z.ZodEnum<
+  typeof ServiceServicebusEnum
+> = ServiceServicebusEnum$inboundSchema;
+
+/** @internal */
 export const TypeQueue3$inboundSchema: z.ZodEnum<typeof TypeQueue3> = z.enum(
   TypeQueue3,
 );
@@ -3452,14 +3648,14 @@ export const ExternalBindingServicebus$inboundSchema: z.ZodType<
 > = z.object({
   namespace: BindingValueStringUnion$inboundSchema,
   queueName: BindingValueStringUnion$inboundSchema,
-  service: z.literal("servicebus"),
+  service: ServiceServicebusEnum$inboundSchema,
   type: TypeQueue3$inboundSchema,
 });
 /** @internal */
 export type ExternalBindingServicebus$Outbound = {
   namespace: BindingValueStringUnion$Outbound;
   queueName: BindingValueStringUnion$Outbound;
-  service: "servicebus";
+  service: string;
   type: string;
 };
 
@@ -3470,7 +3666,7 @@ export const ExternalBindingServicebus$outboundSchema: z.ZodType<
 > = z.object({
   namespace: BindingValueStringUnion$outboundSchema,
   queueName: BindingValueStringUnion$outboundSchema,
-  service: z.literal("servicebus"),
+  service: ServiceServicebusEnum$outboundSchema,
   type: TypeQueue3$outboundSchema,
 });
 
@@ -3492,6 +3688,15 @@ export function externalBindingServicebusFromJSON(
 }
 
 /** @internal */
+export const ServicePubsubEnum$inboundSchema: z.ZodEnum<
+  typeof ServicePubsubEnum
+> = z.enum(ServicePubsubEnum);
+/** @internal */
+export const ServicePubsubEnum$outboundSchema: z.ZodEnum<
+  typeof ServicePubsubEnum
+> = ServicePubsubEnum$inboundSchema;
+
+/** @internal */
 export const TypeQueue2$inboundSchema: z.ZodEnum<typeof TypeQueue2> = z.enum(
   TypeQueue2,
 );
@@ -3506,14 +3711,14 @@ export const ExternalBindingPubsub$inboundSchema: z.ZodType<
 > = z.object({
   subscription: BindingValueStringUnion$inboundSchema,
   topic: BindingValueStringUnion$inboundSchema,
-  service: z.literal("pubsub"),
+  service: ServicePubsubEnum$inboundSchema,
   type: TypeQueue2$inboundSchema,
 });
 /** @internal */
 export type ExternalBindingPubsub$Outbound = {
   subscription: BindingValueStringUnion$Outbound;
   topic: BindingValueStringUnion$Outbound;
-  service: "pubsub";
+  service: string;
   type: string;
 };
 
@@ -3524,7 +3729,7 @@ export const ExternalBindingPubsub$outboundSchema: z.ZodType<
 > = z.object({
   subscription: BindingValueStringUnion$outboundSchema,
   topic: BindingValueStringUnion$outboundSchema,
-  service: z.literal("pubsub"),
+  service: ServicePubsubEnum$outboundSchema,
   type: TypeQueue2$outboundSchema,
 });
 
@@ -3546,6 +3751,13 @@ export function externalBindingPubsubFromJSON(
 }
 
 /** @internal */
+export const ServiceSqsEnum$inboundSchema: z.ZodEnum<typeof ServiceSqsEnum> = z
+  .enum(ServiceSqsEnum);
+/** @internal */
+export const ServiceSqsEnum$outboundSchema: z.ZodEnum<typeof ServiceSqsEnum> =
+  ServiceSqsEnum$inboundSchema;
+
+/** @internal */
 export const TypeQueue1$inboundSchema: z.ZodEnum<typeof TypeQueue1> = z.enum(
   TypeQueue1,
 );
@@ -3559,13 +3771,13 @@ export const ExternalBindingSqs$inboundSchema: z.ZodType<
   unknown
 > = z.object({
   queueUrl: BindingValueStringUnion$inboundSchema,
-  service: z.literal("sqs"),
+  service: ServiceSqsEnum$inboundSchema,
   type: TypeQueue1$inboundSchema,
 });
 /** @internal */
 export type ExternalBindingSqs$Outbound = {
   queueUrl: BindingValueStringUnion$Outbound;
-  service: "sqs";
+  service: string;
   type: string;
 };
 
@@ -3575,7 +3787,7 @@ export const ExternalBindingSqs$outboundSchema: z.ZodType<
   ExternalBindingSqs
 > = z.object({
   queueUrl: BindingValueStringUnion$outboundSchema,
-  service: z.literal("sqs"),
+  service: ServiceSqsEnum$outboundSchema,
   type: TypeQueue1$outboundSchema,
 });
 
@@ -3597,52 +3809,13 @@ export function externalBindingSqsFromJSON(
 }
 
 /** @internal */
-export const ExternalBindingUnion2$inboundSchema: z.ZodType<
-  ExternalBindingUnion2,
-  unknown
-> = z.union([
-  z.lazy(() => ExternalBindingSqs$inboundSchema),
-  z.lazy(() => ExternalBindingPubsub$inboundSchema),
-  z.lazy(() => ExternalBindingServicebus$inboundSchema),
-  z.lazy(() => ExternalBindingLocalQueue$inboundSchema),
-  z.lazy(() => ExternalBindingLocalQueueHTTP$inboundSchema),
-]);
+export const ServiceLocalStorage$inboundSchema: z.ZodEnum<
+  typeof ServiceLocalStorage
+> = z.enum(ServiceLocalStorage);
 /** @internal */
-export type ExternalBindingUnion2$Outbound =
-  | ExternalBindingSqs$Outbound
-  | ExternalBindingPubsub$Outbound
-  | ExternalBindingServicebus$Outbound
-  | ExternalBindingLocalQueue$Outbound
-  | ExternalBindingLocalQueueHTTP$Outbound;
-
-/** @internal */
-export const ExternalBindingUnion2$outboundSchema: z.ZodType<
-  ExternalBindingUnion2$Outbound,
-  ExternalBindingUnion2
-> = z.union([
-  z.lazy(() => ExternalBindingSqs$outboundSchema),
-  z.lazy(() => ExternalBindingPubsub$outboundSchema),
-  z.lazy(() => ExternalBindingServicebus$outboundSchema),
-  z.lazy(() => ExternalBindingLocalQueue$outboundSchema),
-  z.lazy(() => ExternalBindingLocalQueueHTTP$outboundSchema),
-]);
-
-export function externalBindingUnion2ToJSON(
-  externalBindingUnion2: ExternalBindingUnion2,
-): string {
-  return JSON.stringify(
-    ExternalBindingUnion2$outboundSchema.parse(externalBindingUnion2),
-  );
-}
-export function externalBindingUnion2FromJSON(
-  jsonString: string,
-): SafeParseResult<ExternalBindingUnion2, SDKValidationError> {
-  return safeParse(
-    jsonString,
-    (x) => ExternalBindingUnion2$inboundSchema.parse(JSON.parse(x)),
-    `Failed to parse 'ExternalBindingUnion2' from JSON`,
-  );
-}
+export const ServiceLocalStorage$outboundSchema: z.ZodEnum<
+  typeof ServiceLocalStorage
+> = ServiceLocalStorage$inboundSchema;
 
 /** @internal */
 export const TypeStorage4$inboundSchema: z.ZodEnum<typeof TypeStorage4> = z
@@ -3657,13 +3830,13 @@ export const ExternalBindingLocalStorage$inboundSchema: z.ZodType<
   unknown
 > = z.object({
   storagePath: BindingValueStringUnion$inboundSchema,
-  service: z.literal("local-storage"),
+  service: ServiceLocalStorage$inboundSchema,
   type: TypeStorage4$inboundSchema,
 });
 /** @internal */
 export type ExternalBindingLocalStorage$Outbound = {
   storagePath: BindingValueStringUnion$Outbound;
-  service: "local-storage";
+  service: string;
   type: string;
 };
 
@@ -3673,7 +3846,7 @@ export const ExternalBindingLocalStorage$outboundSchema: z.ZodType<
   ExternalBindingLocalStorage
 > = z.object({
   storagePath: BindingValueStringUnion$outboundSchema,
-  service: z.literal("local-storage"),
+  service: ServiceLocalStorage$outboundSchema,
   type: TypeStorage4$outboundSchema,
 });
 
@@ -3697,6 +3870,13 @@ export function externalBindingLocalStorageFromJSON(
 }
 
 /** @internal */
+export const ServiceGcsEnum$inboundSchema: z.ZodEnum<typeof ServiceGcsEnum> = z
+  .enum(ServiceGcsEnum);
+/** @internal */
+export const ServiceGcsEnum$outboundSchema: z.ZodEnum<typeof ServiceGcsEnum> =
+  ServiceGcsEnum$inboundSchema;
+
+/** @internal */
 export const TypeStorage3$inboundSchema: z.ZodEnum<typeof TypeStorage3> = z
   .enum(TypeStorage3);
 /** @internal */
@@ -3709,13 +3889,13 @@ export const ExternalBindingGcs$inboundSchema: z.ZodType<
   unknown
 > = z.object({
   bucketName: BindingValueStringUnion$inboundSchema,
-  service: z.literal("gcs"),
+  service: ServiceGcsEnum$inboundSchema,
   type: TypeStorage3$inboundSchema,
 });
 /** @internal */
 export type ExternalBindingGcs$Outbound = {
   bucketName: BindingValueStringUnion$Outbound;
-  service: "gcs";
+  service: string;
   type: string;
 };
 
@@ -3725,7 +3905,7 @@ export const ExternalBindingGcs$outboundSchema: z.ZodType<
   ExternalBindingGcs
 > = z.object({
   bucketName: BindingValueStringUnion$outboundSchema,
-  service: z.literal("gcs"),
+  service: ServiceGcsEnum$outboundSchema,
   type: TypeStorage3$outboundSchema,
 });
 
@@ -3747,6 +3927,13 @@ export function externalBindingGcsFromJSON(
 }
 
 /** @internal */
+export const ServiceBlobEnum$inboundSchema: z.ZodEnum<typeof ServiceBlobEnum> =
+  z.enum(ServiceBlobEnum);
+/** @internal */
+export const ServiceBlobEnum$outboundSchema: z.ZodEnum<typeof ServiceBlobEnum> =
+  ServiceBlobEnum$inboundSchema;
+
+/** @internal */
 export const TypeStorage2$inboundSchema: z.ZodEnum<typeof TypeStorage2> = z
   .enum(TypeStorage2);
 /** @internal */
@@ -3760,14 +3947,14 @@ export const ExternalBindingBlob$inboundSchema: z.ZodType<
 > = z.object({
   accountName: BindingValueStringUnion$inboundSchema,
   containerName: BindingValueStringUnion$inboundSchema,
-  service: z.literal("blob"),
+  service: ServiceBlobEnum$inboundSchema,
   type: TypeStorage2$inboundSchema,
 });
 /** @internal */
 export type ExternalBindingBlob$Outbound = {
   accountName: BindingValueStringUnion$Outbound;
   containerName: BindingValueStringUnion$Outbound;
-  service: "blob";
+  service: string;
   type: string;
 };
 
@@ -3778,7 +3965,7 @@ export const ExternalBindingBlob$outboundSchema: z.ZodType<
 > = z.object({
   accountName: BindingValueStringUnion$outboundSchema,
   containerName: BindingValueStringUnion$outboundSchema,
-  service: z.literal("blob"),
+  service: ServiceBlobEnum$outboundSchema,
   type: TypeStorage2$outboundSchema,
 });
 
@@ -3800,6 +3987,13 @@ export function externalBindingBlobFromJSON(
 }
 
 /** @internal */
+export const ServiceS3Enum$inboundSchema: z.ZodEnum<typeof ServiceS3Enum> = z
+  .enum(ServiceS3Enum);
+/** @internal */
+export const ServiceS3Enum$outboundSchema: z.ZodEnum<typeof ServiceS3Enum> =
+  ServiceS3Enum$inboundSchema;
+
+/** @internal */
 export const TypeStorage1$inboundSchema: z.ZodEnum<typeof TypeStorage1> = z
   .enum(TypeStorage1);
 /** @internal */
@@ -3817,7 +4011,7 @@ export const ExternalBindingS3$inboundSchema: z.ZodType<
   forcePathStyle: z.nullable(z.boolean()).optional(),
   region: z.nullable(BindingValueStringUnion$inboundSchema).optional(),
   secretAccessKey: z.nullable(BindingValueStringUnion$inboundSchema).optional(),
-  service: z.literal("s3"),
+  service: ServiceS3Enum$inboundSchema,
   type: TypeStorage1$inboundSchema,
 });
 /** @internal */
@@ -3828,7 +4022,7 @@ export type ExternalBindingS3$Outbound = {
   forcePathStyle?: boolean | null | undefined;
   region?: BindingValueStringUnion$Outbound | null | undefined;
   secretAccessKey?: BindingValueStringUnion$Outbound | null | undefined;
-  service: "s3";
+  service: string;
   type: string;
 };
 
@@ -3844,7 +4038,7 @@ export const ExternalBindingS3$outboundSchema: z.ZodType<
   region: z.nullable(BindingValueStringUnion$outboundSchema).optional(),
   secretAccessKey: z.nullable(BindingValueStringUnion$outboundSchema)
     .optional(),
-  service: z.literal("s3"),
+  service: ServiceS3Enum$outboundSchema,
   type: TypeStorage1$outboundSchema,
 });
 
@@ -3866,215 +4060,146 @@ export function externalBindingS3FromJSON(
 }
 
 /** @internal */
-export const ExternalBindingUnion1$inboundSchema: z.ZodType<
-  ExternalBindingUnion1,
+export const ExternalBinding$inboundSchema: z.ZodType<
+  ExternalBinding,
   unknown
 > = z.union([
-  z.lazy(() => ExternalBindingS3$inboundSchema),
+  z.lazy(() => ExternalBindingCloudSQL$inboundSchema),
+  z.lazy(() => ExternalBindingAurora$inboundSchema),
+  z.lazy(() => ExternalBindingAuroraManaged$inboundSchema),
+  z.lazy(() => ExternalBindingFlexibleServer$inboundSchema),
+  z.lazy(() => ExternalBindingExternalPostgres$inboundSchema),
+  z.lazy(() => ExternalBindingLocalPostgres$inboundSchema),
+  z.lazy(() => ExternalBindingMemorystore$inboundSchema),
+  z.lazy(() => ExternalBindingElasticache$inboundSchema),
+  z.lazy(() => ExternalBindingAzureManagedRedis$inboundSchema),
+  z.lazy(() => ExternalBindingExternalRedis$inboundSchema),
+  z.lazy(() => ExternalBindingLocalRedis$inboundSchema),
+  z.lazy(() => ExternalBindingFirestore$inboundSchema),
+  z.lazy(() => ExternalBindingTablestorage$inboundSchema),
+  z.lazy(() => ExternalBindingContainerAppsEnvironment$inboundSchema),
   z.lazy(() => ExternalBindingBlob$inboundSchema),
+  z.lazy(() => ExternalBindingPubsub$inboundSchema),
+  z.lazy(() => ExternalBindingServicebus$inboundSchema),
+  z.lazy(() => ExternalBindingDynamodb$inboundSchema),
+  z.lazy(() => ExternalBindingAcr$inboundSchema),
+  z.lazy(() => ExternalBindingLocal$inboundSchema),
+  z.lazy(() => ExternalBindingKubernetesSecret$inboundSchema),
+  z.lazy(() => ExternalBindingLocalVault$inboundSchema),
+  z.lazy(() => ExternalBindingS3$inboundSchema),
   z.lazy(() => ExternalBindingGcs$inboundSchema),
   z.lazy(() => ExternalBindingLocalStorage$inboundSchema),
-]);
-/** @internal */
-export type ExternalBindingUnion1$Outbound =
-  | ExternalBindingS3$Outbound
-  | ExternalBindingBlob$Outbound
-  | ExternalBindingGcs$Outbound
-  | ExternalBindingLocalStorage$Outbound;
-
-/** @internal */
-export const ExternalBindingUnion1$outboundSchema: z.ZodType<
-  ExternalBindingUnion1$Outbound,
-  ExternalBindingUnion1
-> = z.union([
-  z.lazy(() => ExternalBindingS3$outboundSchema),
-  z.lazy(() => ExternalBindingBlob$outboundSchema),
-  z.lazy(() => ExternalBindingGcs$outboundSchema),
-  z.lazy(() => ExternalBindingLocalStorage$outboundSchema),
-]);
-
-export function externalBindingUnion1ToJSON(
-  externalBindingUnion1: ExternalBindingUnion1,
-): string {
-  return JSON.stringify(
-    ExternalBindingUnion1$outboundSchema.parse(externalBindingUnion1),
-  );
-}
-export function externalBindingUnion1FromJSON(
-  jsonString: string,
-): SafeParseResult<ExternalBindingUnion1, SDKValidationError> {
-  return safeParse(
-    jsonString,
-    (x) => ExternalBindingUnion1$inboundSchema.parse(JSON.parse(x)),
-    `Failed to parse 'ExternalBindingUnion1' from JSON`,
-  );
-}
-
-/** @internal */
-export const ExternalBindingUnion$inboundSchema: z.ZodType<
-  ExternalBindingUnion,
-  unknown
-> = z.union([
-  z.lazy(() => ExternalBindingContainerAppsEnvironment$inboundSchema),
+  z.lazy(() => ExternalBindingSqs$inboundSchema),
+  z.lazy(() => ExternalBindingLocalQueue$inboundSchema),
+  z.lazy(() => ExternalBindingLocalQueueHTTP$inboundSchema),
+  z.lazy(() => ExternalBindingRedisKv$inboundSchema),
+  z.lazy(() => ExternalBindingLocalKv$inboundSchema),
+  z.lazy(() => ExternalBindingEcr$inboundSchema),
+  z.lazy(() => ExternalBindingGar$inboundSchema),
+  z.lazy(() => ExternalBindingParameterStore$inboundSchema),
+  z.lazy(() => ExternalBindingSecretManager$inboundSchema),
+  z.lazy(() => ExternalBindingKeyVault$inboundSchema),
+  z.lazy(() => ExternalBindingBedrock$inboundSchema),
   z.lazy(() => ExternalBindingAi$inboundSchema),
-  z.union([
-    z.lazy(() => ExternalBindingS3$inboundSchema),
-    z.lazy(() => ExternalBindingBlob$inboundSchema),
-    z.lazy(() => ExternalBindingGcs$inboundSchema),
-    z.lazy(() => ExternalBindingLocalStorage$inboundSchema),
-  ]),
-  z.union([
-    z.lazy(() => ExternalBindingSqs$inboundSchema),
-    z.lazy(() => ExternalBindingPubsub$inboundSchema),
-    z.lazy(() => ExternalBindingServicebus$inboundSchema),
-    z.lazy(() => ExternalBindingLocalQueue$inboundSchema),
-    z.lazy(() => ExternalBindingLocalQueueHTTP$inboundSchema),
-  ]),
-  z.union([
-    z.lazy(() => ExternalBindingDynamodb$inboundSchema),
-    z.lazy(() => ExternalBindingFirestore$inboundSchema),
-    z.lazy(() => ExternalBindingTablestorage$inboundSchema),
-    z.lazy(() => ExternalBindingRedisKv$inboundSchema),
-    z.lazy(() => ExternalBindingLocalKv$inboundSchema),
-  ]),
-  z.union([
-    z.lazy(() => ExternalBindingEcr$inboundSchema),
-    z.lazy(() => ExternalBindingAcr$inboundSchema),
-    z.lazy(() => ExternalBindingGar$inboundSchema),
-    z.lazy(() => ExternalBindingLocal$inboundSchema),
-  ]),
-  z.union([
-    z.lazy(() => ExternalBindingParameterStore$inboundSchema),
-    z.lazy(() => ExternalBindingSecretManager$inboundSchema),
-    z.lazy(() => ExternalBindingKeyVault$inboundSchema),
-    z.lazy(() => ExternalBindingKubernetesSecret$inboundSchema),
-    z.lazy(() => ExternalBindingLocalVault$inboundSchema),
-  ]),
-  z.union([
-    z.lazy(() => ExternalBindingAurora$inboundSchema),
-    z.lazy(() => ExternalBindingAuroraManaged$inboundSchema),
-    z.lazy(() => ExternalBindingCloudSQL$inboundSchema),
-    z.lazy(() => ExternalBindingFlexibleServer$inboundSchema),
-    z.lazy(() => ExternalBindingExternalPostgres$inboundSchema),
-    z.lazy(() => ExternalBindingLocalPostgres$inboundSchema),
-  ]),
-  z.union([
-    z.lazy(() => ExternalBindingElasticache$inboundSchema),
-    z.lazy(() => ExternalBindingMemorystore$inboundSchema),
-    z.lazy(() => ExternalBindingAzureManagedRedis$inboundSchema),
-    z.lazy(() => ExternalBindingExternalRedis$inboundSchema),
-    z.lazy(() => ExternalBindingLocalRedis$inboundSchema),
-  ]),
+  CustomExternalBinding$inboundSchema,
 ]);
 /** @internal */
-export type ExternalBindingUnion$Outbound =
-  | ExternalBindingContainerAppsEnvironment$Outbound
-  | ExternalBindingAi$Outbound
-  | ExternalBindingS3$Outbound
-  | ExternalBindingBlob$Outbound
-  | ExternalBindingGcs$Outbound
-  | ExternalBindingLocalStorage$Outbound
-  | ExternalBindingSqs$Outbound
-  | ExternalBindingPubsub$Outbound
-  | ExternalBindingServicebus$Outbound
-  | ExternalBindingLocalQueue$Outbound
-  | ExternalBindingLocalQueueHTTP$Outbound
-  | ExternalBindingDynamodb$Outbound
-  | ExternalBindingFirestore$Outbound
-  | ExternalBindingTablestorage$Outbound
-  | ExternalBindingRedisKv$Outbound
-  | ExternalBindingLocalKv$Outbound
-  | ExternalBindingEcr$Outbound
-  | ExternalBindingAcr$Outbound
-  | ExternalBindingGar$Outbound
-  | ExternalBindingLocal$Outbound
-  | ExternalBindingParameterStore$Outbound
-  | ExternalBindingSecretManager$Outbound
-  | ExternalBindingKeyVault$Outbound
-  | ExternalBindingKubernetesSecret$Outbound
-  | ExternalBindingLocalVault$Outbound
+export type ExternalBinding$Outbound =
+  | ExternalBindingCloudSQL$Outbound
   | ExternalBindingAurora$Outbound
   | ExternalBindingAuroraManaged$Outbound
-  | ExternalBindingCloudSQL$Outbound
   | ExternalBindingFlexibleServer$Outbound
   | ExternalBindingExternalPostgres$Outbound
   | ExternalBindingLocalPostgres$Outbound
-  | ExternalBindingElasticache$Outbound
   | ExternalBindingMemorystore$Outbound
+  | ExternalBindingElasticache$Outbound
   | ExternalBindingAzureManagedRedis$Outbound
   | ExternalBindingExternalRedis$Outbound
-  | ExternalBindingLocalRedis$Outbound;
+  | ExternalBindingLocalRedis$Outbound
+  | ExternalBindingFirestore$Outbound
+  | ExternalBindingTablestorage$Outbound
+  | ExternalBindingContainerAppsEnvironment$Outbound
+  | ExternalBindingBlob$Outbound
+  | ExternalBindingPubsub$Outbound
+  | ExternalBindingServicebus$Outbound
+  | ExternalBindingDynamodb$Outbound
+  | ExternalBindingAcr$Outbound
+  | ExternalBindingLocal$Outbound
+  | ExternalBindingKubernetesSecret$Outbound
+  | ExternalBindingLocalVault$Outbound
+  | ExternalBindingS3$Outbound
+  | ExternalBindingGcs$Outbound
+  | ExternalBindingLocalStorage$Outbound
+  | ExternalBindingSqs$Outbound
+  | ExternalBindingLocalQueue$Outbound
+  | ExternalBindingLocalQueueHTTP$Outbound
+  | ExternalBindingRedisKv$Outbound
+  | ExternalBindingLocalKv$Outbound
+  | ExternalBindingEcr$Outbound
+  | ExternalBindingGar$Outbound
+  | ExternalBindingParameterStore$Outbound
+  | ExternalBindingSecretManager$Outbound
+  | ExternalBindingKeyVault$Outbound
+  | ExternalBindingBedrock$Outbound
+  | ExternalBindingAi$Outbound
+  | CustomExternalBinding$Outbound;
 
 /** @internal */
-export const ExternalBindingUnion$outboundSchema: z.ZodType<
-  ExternalBindingUnion$Outbound,
-  ExternalBindingUnion
+export const ExternalBinding$outboundSchema: z.ZodType<
+  ExternalBinding$Outbound,
+  ExternalBinding
 > = z.union([
+  z.lazy(() => ExternalBindingCloudSQL$outboundSchema),
+  z.lazy(() => ExternalBindingAurora$outboundSchema),
+  z.lazy(() => ExternalBindingAuroraManaged$outboundSchema),
+  z.lazy(() => ExternalBindingFlexibleServer$outboundSchema),
+  z.lazy(() => ExternalBindingExternalPostgres$outboundSchema),
+  z.lazy(() => ExternalBindingLocalPostgres$outboundSchema),
+  z.lazy(() => ExternalBindingMemorystore$outboundSchema),
+  z.lazy(() => ExternalBindingElasticache$outboundSchema),
+  z.lazy(() => ExternalBindingAzureManagedRedis$outboundSchema),
+  z.lazy(() => ExternalBindingExternalRedis$outboundSchema),
+  z.lazy(() => ExternalBindingLocalRedis$outboundSchema),
+  z.lazy(() => ExternalBindingFirestore$outboundSchema),
+  z.lazy(() => ExternalBindingTablestorage$outboundSchema),
   z.lazy(() => ExternalBindingContainerAppsEnvironment$outboundSchema),
+  z.lazy(() => ExternalBindingBlob$outboundSchema),
+  z.lazy(() => ExternalBindingPubsub$outboundSchema),
+  z.lazy(() => ExternalBindingServicebus$outboundSchema),
+  z.lazy(() => ExternalBindingDynamodb$outboundSchema),
+  z.lazy(() => ExternalBindingAcr$outboundSchema),
+  z.lazy(() => ExternalBindingLocal$outboundSchema),
+  z.lazy(() => ExternalBindingKubernetesSecret$outboundSchema),
+  z.lazy(() => ExternalBindingLocalVault$outboundSchema),
+  z.lazy(() => ExternalBindingS3$outboundSchema),
+  z.lazy(() => ExternalBindingGcs$outboundSchema),
+  z.lazy(() => ExternalBindingLocalStorage$outboundSchema),
+  z.lazy(() => ExternalBindingSqs$outboundSchema),
+  z.lazy(() => ExternalBindingLocalQueue$outboundSchema),
+  z.lazy(() => ExternalBindingLocalQueueHTTP$outboundSchema),
+  z.lazy(() => ExternalBindingRedisKv$outboundSchema),
+  z.lazy(() => ExternalBindingLocalKv$outboundSchema),
+  z.lazy(() => ExternalBindingEcr$outboundSchema),
+  z.lazy(() => ExternalBindingGar$outboundSchema),
+  z.lazy(() => ExternalBindingParameterStore$outboundSchema),
+  z.lazy(() => ExternalBindingSecretManager$outboundSchema),
+  z.lazy(() => ExternalBindingKeyVault$outboundSchema),
+  z.lazy(() => ExternalBindingBedrock$outboundSchema),
   z.lazy(() => ExternalBindingAi$outboundSchema),
-  z.union([
-    z.lazy(() => ExternalBindingS3$outboundSchema),
-    z.lazy(() => ExternalBindingBlob$outboundSchema),
-    z.lazy(() => ExternalBindingGcs$outboundSchema),
-    z.lazy(() => ExternalBindingLocalStorage$outboundSchema),
-  ]),
-  z.union([
-    z.lazy(() => ExternalBindingSqs$outboundSchema),
-    z.lazy(() => ExternalBindingPubsub$outboundSchema),
-    z.lazy(() => ExternalBindingServicebus$outboundSchema),
-    z.lazy(() => ExternalBindingLocalQueue$outboundSchema),
-    z.lazy(() => ExternalBindingLocalQueueHTTP$outboundSchema),
-  ]),
-  z.union([
-    z.lazy(() => ExternalBindingDynamodb$outboundSchema),
-    z.lazy(() => ExternalBindingFirestore$outboundSchema),
-    z.lazy(() => ExternalBindingTablestorage$outboundSchema),
-    z.lazy(() => ExternalBindingRedisKv$outboundSchema),
-    z.lazy(() => ExternalBindingLocalKv$outboundSchema),
-  ]),
-  z.union([
-    z.lazy(() => ExternalBindingEcr$outboundSchema),
-    z.lazy(() => ExternalBindingAcr$outboundSchema),
-    z.lazy(() => ExternalBindingGar$outboundSchema),
-    z.lazy(() => ExternalBindingLocal$outboundSchema),
-  ]),
-  z.union([
-    z.lazy(() => ExternalBindingParameterStore$outboundSchema),
-    z.lazy(() => ExternalBindingSecretManager$outboundSchema),
-    z.lazy(() => ExternalBindingKeyVault$outboundSchema),
-    z.lazy(() => ExternalBindingKubernetesSecret$outboundSchema),
-    z.lazy(() => ExternalBindingLocalVault$outboundSchema),
-  ]),
-  z.union([
-    z.lazy(() => ExternalBindingAurora$outboundSchema),
-    z.lazy(() => ExternalBindingAuroraManaged$outboundSchema),
-    z.lazy(() => ExternalBindingCloudSQL$outboundSchema),
-    z.lazy(() => ExternalBindingFlexibleServer$outboundSchema),
-    z.lazy(() => ExternalBindingExternalPostgres$outboundSchema),
-    z.lazy(() => ExternalBindingLocalPostgres$outboundSchema),
-  ]),
-  z.union([
-    z.lazy(() => ExternalBindingElasticache$outboundSchema),
-    z.lazy(() => ExternalBindingMemorystore$outboundSchema),
-    z.lazy(() => ExternalBindingAzureManagedRedis$outboundSchema),
-    z.lazy(() => ExternalBindingExternalRedis$outboundSchema),
-    z.lazy(() => ExternalBindingLocalRedis$outboundSchema),
-  ]),
+  CustomExternalBinding$outboundSchema,
 ]);
 
-export function externalBindingUnionToJSON(
-  externalBindingUnion: ExternalBindingUnion,
+export function externalBindingToJSON(
+  externalBinding: ExternalBinding,
 ): string {
-  return JSON.stringify(
-    ExternalBindingUnion$outboundSchema.parse(externalBindingUnion),
-  );
+  return JSON.stringify(ExternalBinding$outboundSchema.parse(externalBinding));
 }
-export function externalBindingUnionFromJSON(
+export function externalBindingFromJSON(
   jsonString: string,
-): SafeParseResult<ExternalBindingUnion, SDKValidationError> {
+): SafeParseResult<ExternalBinding, SDKValidationError> {
   return safeParse(
     jsonString,
-    (x) => ExternalBindingUnion$inboundSchema.parse(JSON.parse(x)),
-    `Failed to parse 'ExternalBindingUnion' from JSON`,
+    (x) => ExternalBinding$inboundSchema.parse(JSON.parse(x)),
+    `Failed to parse 'ExternalBinding' from JSON`,
   );
 }

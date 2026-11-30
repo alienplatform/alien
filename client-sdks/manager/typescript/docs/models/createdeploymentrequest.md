@@ -8,6 +8,29 @@ import { CreateDeploymentRequest } from "@alienplatform/manager-api/models";
 let value: CreateDeploymentRequest = {
   name: "<value>",
   platform: "test",
+  stackSettings: {
+    externalBindings: {
+      "key": {
+        host: "miserable-metal.org",
+        instanceName: "<value>",
+        port: {
+          secretRef: {
+            key: "<key>",
+            name: "<value>",
+          },
+        },
+        serverCaCertificates: {
+          secretRef: {
+            key: "<key>",
+            name: "<value>",
+          },
+        },
+        username: "Joesph32",
+        service: "memorystore",
+        type: "redis",
+      },
+    },
+  },
 };
 ```
 

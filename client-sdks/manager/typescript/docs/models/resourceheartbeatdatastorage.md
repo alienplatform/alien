@@ -24,7 +24,7 @@ let value: ResourceHeartbeatDataStorage = {
 
 ## Fields
 
-| Field                         | Type                          | Required                      | Description                   |
-| ----------------------------- | ----------------------------- | ----------------------------- | ----------------------------- |
-| `data`                        | *models.StorageHeartbeatData* | :heavy_check_mark:            | N/A                           |
-| `resourceType`                | *"storage"*                   | :heavy_check_mark:            | N/A                           |
+| Field                                                          | Type                                                           | Required                                                       | Description                                                    |
+| -------------------------------------------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------- |
+| `data`                                                         | *models.StorageHeartbeatData*                                  | :heavy_check_mark:                                             | N/A                                                            |
+| `resourceType`                                                 | [models.ResourceTypeStorage](../models/resourcetypestorage.md) | :heavy_check_mark:                                             | N/A                                                            |
