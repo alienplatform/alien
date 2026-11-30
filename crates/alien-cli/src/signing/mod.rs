@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 
 use alien_error::{AlienError, Context, IntoAlienError};
 use alien_signing::{
-    Envelope, Kind, PublicKey, Role, SecretKey, Signature, SignedStatement, Signer, SignerChain,
-    SignerKind, SignerListBody, TrustedList,
+    Algorithm, Envelope, Kind, PublicKey, Role, SecretKey, Signature, SignedStatement, Signer,
+    SignerChain, SignerKind, SignerListBody, TrustedList,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -181,13 +181,32 @@ impl SigningHome {
     }
 
     /// This machine's device key, created on the first hardware backend it
-    /// has, or as a software key when it has none.
-    pub fn device_or_create(&self) -> Result<(DeviceRecord, DeviceKey)> {
+    /// has, or as a software key when it has none. `algorithm` is the key
+    /// type asked for (default `ecdsa-p256`); an existing key of another type
+    /// is refused rather than used.
+    pub fn device_or_create(
+        &self,
+        algorithm: Option<Algorithm>,
+    ) -> Result<(DeviceRecord, DeviceKey)> {
         if let Some(device) = self.device()? {
+            let existing = device.1.public_key.algorithm();
+            if let Some(asked) = algorithm.filter(|asked| *asked != existing) {
+                return Err(AlienError::new(ErrorData::ConfigurationError {
+                    message: format!(
+                        "This device's key is {}, and a device key keeps its type; run without --algorithm to sign with it, not as {}",
+                        existing.display_name(),
+                        asked.display_name()
+                    ),
+                }));
+            }
             return Ok(device);
         }
         let backend = Backend::detect().unwrap_or(Backend::Software);
-        let key = DeviceKey::create(backend, &self.device_dir())?;
+        let key = DeviceKey::create(
+            backend,
+            algorithm.unwrap_or(Algorithm::EcdsaP256),
+            &self.device_dir(),
+        )?;
         if backend == Backend::Software {
             eprintln!(
                 "Warning: This key is stored in a file, not in hardware: anyone who can read {} can sign as an admin.",
@@ -202,6 +221,20 @@ impl SigningHome {
         write_json(&self.device_record_path(), &record)?;
         Ok((record, key))
     }
+}
+
+/// `--algorithm`: a key type by the name keys carry.
+pub fn parse_algorithm(name: &str) -> std::result::Result<Algorithm, String> {
+    Algorithm::parse(name).ok_or_else(|| {
+        let names: Vec<&str> = Algorithm::ALL
+            .iter()
+            .map(|algorithm| algorithm.as_str())
+            .collect();
+        format!(
+            "'{name}' is not a key type; use one of {}",
+            names.join(", ")
+        )
+    })
 }
 
 /// A key that signs statements.
@@ -764,6 +797,50 @@ pub fn check_config_for_release(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_device_key_keeps_its_type() {
+        let root = tempfile::tempdir().unwrap();
+        let home = SigningHome {
+            root: root.path().to_path_buf(),
+        };
+        let key =
+            DeviceKey::create(Backend::Software, Algorithm::EcdsaP256, &home.device_dir()).unwrap();
+        write_json(
+            &home.device_record_path(),
+            &DeviceRecord {
+                backend: Backend::Software,
+                signer_id: "laptop".to_string(),
+                label: None,
+            },
+        )
+        .unwrap();
+        for asked in [None, Some(Algorithm::EcdsaP256)] {
+            let (_, device) = home.device_or_create(asked).unwrap();
+            assert_eq!(device.public_key, key.public_key);
+        }
+        let error = home
+            .device_or_create(Some(Algorithm::EcdsaP256MlDsa65))
+            .expect_err("a P-256 device key is not used as a composite one");
+        assert!(
+            error.message.contains("This device's key is P-256"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn algorithm_names_parse_as_keys_carry_them() {
+        assert_eq!(parse_algorithm("ecdsa-p256"), Ok(Algorithm::EcdsaP256));
+        assert_eq!(
+            parse_algorithm("ecdsa-p256+mldsa65"),
+            Ok(Algorithm::EcdsaP256MlDsa65)
+        );
+        assert_eq!(
+            parse_algorithm("mldsa65").unwrap_err(),
+            "'mldsa65' is not a key type; use one of ecdsa-p256, ecdsa-p256+mldsa65"
+        );
+    }
+
     use super::*;
 
     fn list_v1() -> SignedStatement {

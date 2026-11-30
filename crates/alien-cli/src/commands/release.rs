@@ -116,6 +116,11 @@ pub struct ReleaseArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// Key type for this device's signing key when it has none yet:
+    /// `ecdsa-p256` (default) or `ecdsa-p256+mldsa65`.
+    #[arg(long, value_parser = crate::signing::parse_algorithm)]
+    pub signing_algorithm: Option<alien_signing::Algorithm>,
+
     /// Base cloud platform for Kubernetes auto-builds. This keeps the release
     /// stack under Kubernetes while using the managed cluster's default
     /// architecture when auto-building missing artifacts.
@@ -753,7 +758,7 @@ async fn plan_signing(
     // Planning may show a recovery code or a pairing code; progress drawn
     // meanwhile would erase it.
     let progress = crate::ui::pause_progress();
-    let plan = signing::release::plan(&api, dir, interactive).await?;
+    let plan = signing::release::plan(&api, dir, interactive, args.signing_algorithm).await?;
     drop(progress);
     Ok(SigningState {
         plan,

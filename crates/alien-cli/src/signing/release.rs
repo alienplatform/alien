@@ -24,7 +24,7 @@ use alien_core::release_statement::{
 use alien_core::{Platform, SetupPins, Stack, StackSigning};
 use alien_error::{AlienError, Context, IntoAlienError};
 use alien_signing::{
-    display_fingerprint, fingerprint, Envelope, Kind, RecoveryCode, ReleaseBody, Role,
+    display_fingerprint, fingerprint, Algorithm, Envelope, Kind, RecoveryCode, ReleaseBody, Role,
     SetupTemplate, SignedStatement, Signer, SignerChain, SignerKind, SignerListBody,
 };
 use base64::Engine as _;
@@ -71,7 +71,13 @@ pub fn signing_off_hint() -> String {
 /// Decide how this release is signed. `interactive` is a person at a
 /// terminal: only then is a trust request filed, and only with a hardware
 /// key. A repository without the signing pin never reaches the control plane.
-pub async fn plan(api: &SigningApi, dir: &Path, interactive: bool) -> Result<SigningPlan> {
+/// `algorithm` is the key type for a device key made here.
+pub async fn plan(
+    api: &SigningApi,
+    dir: &Path,
+    interactive: bool,
+    algorithm: Option<Algorithm>,
+) -> Result<SigningPlan> {
     let home = SigningHome::current()?;
     let ci = ci_key()?;
     let Some(repo) = RepoSigning::read(dir)? else {
@@ -95,7 +101,7 @@ pub async fn plan(api: &SigningApi, dir: &Path, interactive: bool) -> Result<Sig
         }
     } else {
         let device = if interactive {
-            Some(home.device_or_create()?)
+            Some(home.device_or_create(algorithm)?)
         } else {
             home.device()?
         };
@@ -158,7 +164,12 @@ pub enum Enabled {
 /// the repository. Nothing is published before the code is confirmed. `None`
 /// when the control plane has no signer list route: it can't have protected
 /// installs either.
-pub async fn enable(api: &SigningApi, dir: &Path, project: &str) -> Result<Option<Enabled>> {
+pub async fn enable(
+    api: &SigningApi,
+    dir: &Path,
+    project: &str,
+    algorithm: Option<Algorithm>,
+) -> Result<Option<Enabled>> {
     // Before the hardware key asks for a PIN: a control plane that can't store signer lists
     // makes signing impossible whatever the device does.
     let Some(lists) = api.signer_lists_if_supported(project).await? else {
@@ -171,7 +182,7 @@ pub async fn enable(api: &SigningApi, dir: &Path, project: &str) -> Result<Optio
             by: first_admin(first),
         }));
     }
-    let (record, key) = SigningHome::current()?.device_or_create()?;
+    let (record, key) = SigningHome::current()?.device_or_create(algorithm)?;
     let device = StatementSigner::Device {
         id: record.signer_id.clone(),
         key,
@@ -179,9 +190,12 @@ pub async fn enable(api: &SigningApi, dir: &Path, project: &str) -> Result<Optio
     let code = RecoveryCode::generate().context(ErrorData::SigningFailed {
         message: "Could not create the recovery code".to_string(),
     })?;
-    let recovery = code.key(project).context(ErrorData::SigningFailed {
-        message: "Could not derive the recovery key".to_string(),
-    })?;
+    // The recovery key has the first admin's key type.
+    let recovery = code
+        .key_with(device.public_key().algorithm(), project)
+        .context(ErrorData::SigningFailed {
+            message: "Could not derive the recovery key".to_string(),
+        })?;
     let body = SignerListBody {
         previous: None,
         admin_threshold: 1,
@@ -826,7 +840,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         for interactive in [true, false] {
-            match plan(&api, dir.path(), interactive).await.unwrap() {
+            match plan(&api, dir.path(), interactive, None).await.unwrap() {
                 SigningPlan::Unsigned(reason) => assert_eq!(
                     reason,
                     "this repo has no .alien/signing.json; `alien devices init` turns signing on for the project"
@@ -857,7 +871,10 @@ mod tests {
         let api = SigningApi::new(reqwest::Client::new(), server.base_url());
         let dir = tempfile::tempdir().unwrap();
 
-        assert!(enable(&api, dir.path(), "shop").await.unwrap().is_none());
+        assert!(enable(&api, dir.path(), "shop", None)
+            .await
+            .unwrap()
+            .is_none());
 
         lists.assert_async().await;
         assert!(RepoSigning::read(dir.path()).unwrap().is_none());
@@ -871,6 +888,6 @@ mod tests {
             })
             .await;
         let api = SigningApi::new(reqwest::Client::new(), server.base_url());
-        assert!(enable(&api, dir.path(), "shop").await.is_err());
+        assert!(enable(&api, dir.path(), "shop", None).await.is_err());
     }
 }
