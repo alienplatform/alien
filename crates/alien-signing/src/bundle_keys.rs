@@ -302,6 +302,12 @@ impl BundleKeyChain {
         self.current().body.version
     }
 
+    /// `sha256:<hex>` of the newest version's payload: the same on every
+    /// replica of a manager, though their signatures differ.
+    pub fn current_digest(&self) -> &str {
+        &self.current().digest
+    }
+
     /// The newest version's body.
     pub fn current_body(&self) -> &BundleKeysBody {
         &self.current().body

@@ -663,8 +663,11 @@ async fn delete_target_carries_the_accepted_data_policy() {
 #[tokio::test]
 async fn deletion_signing_requires_the_accepted_policy() {
     let mut fixture = fixture().await;
-    fixture.state.bundle_signing_key =
-        Some(alien_core::bundle_signature::BundleSigningKey::from_seed([9; 32]).into());
+    fixture.state.bundle_signing_key = Some(std::sync::Arc::new(
+        alien_core::bundle_signature::BundleSigner::legacy(
+            alien_core::bundle_signature::BundleSigningKey::from_seed([9; 32]),
+        ),
+    ));
     fixture
         .state
         .deployment_store
@@ -778,8 +781,11 @@ async fn retained_report_keeps_recovery_state_and_is_replayable() {
 #[tokio::test]
 async fn connected_sites_use_the_sync_routes() {
     let mut fixture = fixture_with_mode(Duration::ZERO, false).await;
-    fixture.state.bundle_signing_key =
-        Some(alien_core::bundle_signature::BundleSigningKey::from_seed([9; 32]).into());
+    fixture.state.bundle_signing_key = Some(std::sync::Arc::new(
+        alien_core::bundle_signature::BundleSigner::legacy(
+            alien_core::bundle_signature::BundleSigningKey::from_seed([9; 32]),
+        ),
+    ));
     let before = fixture
         .state
         .deployment_store
@@ -840,8 +846,11 @@ async fn connected_sites_use_the_sync_routes() {
 #[tokio::test]
 async fn deletion_signing_requires_a_current_deletion_request() {
     let mut fixture = fixture().await;
-    fixture.state.bundle_signing_key =
-        Some(alien_core::bundle_signature::BundleSigningKey::from_seed([9; 32]).into());
+    fixture.state.bundle_signing_key = Some(std::sync::Arc::new(
+        alien_core::bundle_signature::BundleSigner::legacy(
+            alien_core::bundle_signature::BundleSigningKey::from_seed([9; 32]),
+        ),
+    ));
     let manifest = serde_json::json!({"deploymentId":fixture.deployment,"releaseId":"delete","deletionPolicy":"retain"});
     let body = serde_json::json!({"manifest":base64::engine::general_purpose::STANDARD.encode(manifest.to_string())});
     let response = alien_manager::routes::airgap::router()

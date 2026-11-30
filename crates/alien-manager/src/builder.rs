@@ -60,7 +60,7 @@ pub struct AlienManagerBuilder {
     /// Signer lists, pending changes and signed config.
     signing: Option<Arc<dyn crate::traits::SigningStore>>,
     /// Signs air-gapped bundles.
-    bundle_signing_key: Option<Arc<alien_core::bundle_signature::BundleSigningKey>>,
+    bundle_signing_key: Option<Arc<alien_core::bundle_signature::BundleSigner>>,
     /// Where bundles' charts and Operator images come from.
     bundle_sources: Option<Arc<dyn crate::traits::BundleSourceResolver>>,
     /// Where extension bundles are stored.
@@ -160,13 +160,24 @@ impl AlienManagerBuilder {
         self
     }
 
-    /// Sign air-gapped bundles with `key`. Environments pin its public key,
-    /// so it must stay the same across restarts and replicas.
+    /// Sign air-gapped bundles with the Ed25519 `key` alone. Environments
+    /// pin its public key, so it must stay the same across restarts and
+    /// replicas.
     pub fn bundle_signing_key(
         mut self,
         key: alien_core::bundle_signature::BundleSigningKey,
     ) -> Self {
-        self.bundle_signing_key = Some(Arc::new(key));
+        self.bundle_signing_key = Some(Arc::new(
+            alien_core::bundle_signature::BundleSigner::legacy(key),
+        ));
+        self
+    }
+
+    /// Sign air-gapped bundles with `signer`: its Ed25519 key and, when it
+    /// has one, the key of its bundle key chain. Both must stay the same
+    /// across restarts and replicas.
+    pub fn bundle_signer(mut self, signer: alien_core::bundle_signature::BundleSigner) -> Self {
+        self.bundle_signing_key = Some(Arc::new(signer));
         self
     }
 
@@ -1240,7 +1251,7 @@ async fn finalize(
     runtime_identity: Option<Arc<dyn crate::auth::identity_exchange::RuntimeIdentityVerifier>>,
     release_channels: Option<Arc<dyn crate::traits::ReleaseChannelStore>>,
     signing: Option<Arc<dyn crate::traits::SigningStore>>,
-    bundle_signing_key: Option<Arc<alien_core::bundle_signature::BundleSigningKey>>,
+    bundle_signing_key: Option<Arc<alien_core::bundle_signature::BundleSigner>>,
     bundle_sources: Option<Arc<dyn crate::traits::BundleSourceResolver>>,
     extension_bundles: Option<Arc<crate::extension_bundles::ExtensionBundles>>,
     values: Option<Arc<crate::values::ValueStore>>,

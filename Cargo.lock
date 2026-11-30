@@ -1356,6 +1356,7 @@ dependencies = [
  "uuid",
  "workspace-hack",
  "workspace_root",
+ "zeroize",
 ]
 
 [[package]]

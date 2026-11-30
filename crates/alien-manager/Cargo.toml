@@ -35,6 +35,7 @@ bon = { workspace = true }
 # Core Alien crates
 alien-core = { workspace = true, features = ["bundle-signature"] }
 alien-signing = { workspace = true }
+zeroize = { workspace = true }
 alien-cli-common = { workspace = true }
 alien-cloudformation = { workspace = true }
 alien-client-core = { workspace = true }

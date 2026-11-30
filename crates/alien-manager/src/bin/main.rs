@@ -158,7 +158,7 @@ async fn build_standalone_server(
     }
     config.response_signing_key = alien_manager::bootstrap::response_signing_key(&state_dir)
         .unwrap_or_else(|e| panic!("Failed to set up the response signing key: {e}"));
-    let bundle_signing_key = alien_manager::bootstrap::bundle_signing_key(&state_dir)
+    let bundle_signer = alien_manager::bootstrap::bundle_signer(&state_dir)
         .unwrap_or_else(|e| panic!("Failed to set up the bundle signing key: {e}"));
 
     let ephemeral_state_dir = alien_manager::values::state_dir_is_ephemeral(&state_dir)
@@ -181,7 +181,7 @@ async fn build_standalone_server(
             )
             .with_update_older_operators(toml_config.operator.update_older_operators),
         )
-        .bundle_signing_key(bundle_signing_key)
+        .bundle_signer(bundle_signer)
         .ephemeral_state_dir(ephemeral_state_dir)
         .with_standalone_defaults(toml_config)
         .await
