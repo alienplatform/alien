@@ -365,6 +365,16 @@ async fn stack_import_as(
                 .is_some_and(|previous| update_setup_was_imported(existing, previous))
     }) {
         if !(can_reconcile_after_import(existing) || existing.status == "update-pending") {
+            if !is_update_or_provisioning_status(&existing.status) {
+                // Deleting and the other states keep the immediate refusal.
+                return AlienError::new(ErrorData::ImportedDeploymentConflict {
+                    reason: format!(
+                        "Imported deployment '{}' is currently reconciling; retry setup after it reaches a stable state",
+                        existing.id
+                    ),
+                })
+                .into_response();
+            }
             // A 5xx, because the control plane retries those until its deadline and refuses a 4xx
             // for good, which would fail the stack's rollback.
             return AlienError::new(ErrorData::ImportedDeploymentBusy {
@@ -377,6 +387,10 @@ async fn stack_import_as(
         }
         let Some(previous) = previous_setup_to_restore(existing, &req) else {
             return ErrorData::internal("previous setup disappeared").into_response();
+        };
+        let input_values = match restored_input_values(existing, previous, &req) {
+            Ok(values) => values,
+            Err(error) => return error.into_response(),
         };
         let (runtime_metadata, stack_state) = match restore_previous_setup(existing, previous) {
             Ok(restored) => restored,
@@ -409,7 +423,7 @@ async fn stack_import_as(
             activation_status: None,
             schedule_reconciliation: true,
             expected_updated_at: existing.updated_at,
-            input_values: restored_input_values(existing, previous, &req),
+            input_values,
         };
         let update = if let Some(authority) = &verified {
             if !authority.is_current() {
@@ -1639,6 +1653,10 @@ fn previous_setup_to_restore<'a>(
 /// Longest a CloudFormation rollback can still be registering after the update's setup was
 /// imported: the control plane's registration window (`serviceTimeoutSeconds`, 3300s by default)
 /// with room to spare.
+///
+/// Accepted limit: a stack whose later resources take longer than this between the registration
+/// and the rollback falls back to the old refusal. Its recovery is `continue-update-rollback`
+/// with the registration skipped (see the CloudFormation setup update runbook).
 const PREVIOUS_SETUP_WINDOW: chrono::Duration = chrono::Duration::hours(2);
 
 fn previous_setup_is_fresh(previous: &alien_core::PreviousSetup) -> bool {
@@ -1793,7 +1811,24 @@ fn restored_input_values(
     existing: &DeploymentRecord,
     previous: &alien_core::PreviousSetup,
     req: &StackImportRequest,
-) -> std::collections::HashMap<String, serde_json::Value> {
+) -> Result<
+    std::collections::HashMap<String, serde_json::Value>,
+    alien_error::AlienError<alien_core::ErrorData>,
+> {
+    // The same checks the normal import runs, against the previous setup's stack: inputs whose
+    // condition is unmet are dropped; type, enum and required are enforced.
+    let inputs = &previous.prepared_stack.inputs;
+    let mut delivered = req.input_values.clone();
+    delivered.retain(|id, _| {
+        inputs
+            .iter()
+            .find(|input| input.id == *id)
+            .is_none_or(|input| {
+                input.when.is_none() || input.applies(inputs, &req.input_values, req.platform)
+            })
+    });
+    alien_core::validate_stack_import_input_values(inputs, &delivered, req.platform)?;
+    let req_values = delivered;
     let mut values: std::collections::HashMap<_, _> = existing
         .input_values
         .iter()
@@ -1805,14 +1840,26 @@ fn restored_input_values(
         }
         // The inputs the stack carries come back as the rollback delivers them, so a parameter the
         // update changed returns to the previous value; gate inputs follow the recorded answers.
-        if let Some(value) = req.input_values.get(&input.id) {
+        if let Some(value) = req_values.get(&input.id) {
             values.insert(input.id.clone(), value.clone());
         }
         if let Some(answer) = previous.persisted_gate_answers.get(&input.id) {
             values.insert(input.id.clone(), serde_json::Value::Bool(*answer));
         }
     }
-    values
+    Ok(values)
+}
+
+fn is_update_or_provisioning_status(status: &str) -> bool {
+    matches!(
+        status,
+        "update-pending"
+            | "updating"
+            | "initial-setup"
+            | "provisioning"
+            | "waiting-for-machines"
+            | "waiting-for-secrets"
+    )
 }
 
 const INSTALLED_SETUP_FINGERPRINT: &str = "installedSetupFingerprint";

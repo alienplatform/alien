@@ -2359,6 +2359,24 @@ async fn a_rollback_while_the_update_is_applying_waits_for_the_step() {
     assert!(!after.stack_state.unwrap().resources.contains_key("extras"));
 }
 
+/// Only the update and provisioning states wait: a deployment being deleted keeps the immediate
+/// refusal, which the control plane does not retry.
+#[tokio::test]
+async fn a_rollback_while_the_deployment_is_deleting_is_refused_at_once() {
+    let (fixture, deployment_id, installed, update) = install_then_register_update().await;
+    let update_release = update.release_id.clone().unwrap();
+    report_deployment(
+        &fixture,
+        &deployment_id,
+        DeploymentStatus::Deleting,
+        &update_release,
+        |metadata| metadata.setup_update_authorization = None,
+    )
+    .await;
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::CONFLICT, "body = {json:#}");
+}
+
 /// A deployment that moved on to a later release is not rolled back past the code it runs, and
 /// a corrected update imports normally and becomes the new step.
 #[tokio::test]
@@ -2525,6 +2543,18 @@ async fn a_rollback_returns_the_input_values_with_the_gate_answers() {
         "the update enabled the gate"
     );
 
+    // A value of the wrong type is refused like a normal import would, and nothing changes.
+    let mut invalid = installed.clone();
+    invalid.input_values = HashMap::from([("extrasEnabled".to_string(), serde_json::json!("yes"))]);
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &invalid).await;
+    assert!(
+        status.is_client_error(),
+        "status = {status}, body = {json:#}"
+    );
+    assert_eq!(
+        stored(&fixture, &deployment_id).await.input_values,
+        enabled.input_values
+    );
     let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
     assert_eq!(status, StatusCode::OK, "body = {json:#}");
     let after = stored(&fixture, &deployment_id).await;
