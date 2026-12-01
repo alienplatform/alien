@@ -409,7 +409,7 @@ async fn stack_import_as(
             activation_status: None,
             schedule_reconciliation: true,
             expected_updated_at: existing.updated_at,
-            input_values: previous.input_values.clone().into_iter().collect(),
+            input_values: restored_input_values(existing, previous),
         };
         let update = if let Some(authority) = &verified {
             if !authority.is_current() {
@@ -1659,12 +1659,31 @@ fn previous_setup_before_update(
         prepared_stack: baseline.clone(),
         frozen_resources,
         persisted_gate_answers,
-        input_values: existing
-            .input_values
-            .iter()
-            .map(|(id, value)| (id.clone(), value.clone()))
-            .collect(),
     })
+}
+
+/// The deployment's input values after a rollback: the current ones, with the inputs that gate a
+/// setup resource returned to the previous setup's recorded answers, which the reconcile holds
+/// them against. Nothing else about the inputs is stored in the previous setup, so no secret
+/// or generated value is copied into the deployment record's metadata.
+fn restored_input_values(
+    existing: &DeploymentRecord,
+    previous: &alien_core::PreviousSetup,
+) -> std::collections::HashMap<String, serde_json::Value> {
+    let mut values: std::collections::HashMap<_, _> = existing
+        .input_values
+        .iter()
+        .map(|(id, value)| (id.clone(), value.clone()))
+        .collect();
+    for input in &previous.prepared_stack.inputs {
+        if input.kind == alien_core::StackInputKind::Secret {
+            continue;
+        }
+        if let Some(answer) = previous.persisted_gate_answers.get(&input.id) {
+            values.insert(input.id.clone(), serde_json::Value::Bool(*answer));
+        }
+    }
+    values
 }
 
 const INSTALLED_SETUP_FINGERPRINT: &str = "installedSetupFingerprint";
@@ -3407,7 +3426,6 @@ mod setup_update_authorization_tests {
                 prepared_stack: baseline,
                 frozen_resources: Default::default(),
                 persisted_gate_answers: Default::default(),
-                input_values: Default::default(),
             });
         let mut rollback = request();
         rollback.setup_fingerprint = "old-artifact".into();

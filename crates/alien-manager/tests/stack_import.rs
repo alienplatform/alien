@@ -2453,7 +2453,10 @@ async fn a_rollback_is_accepted_when_the_update_added_a_resource_behind_an_answe
 /// and the input values together, or the next reconcile would hold C's stack against D's values.
 #[tokio::test]
 async fn a_rollback_returns_the_input_values_with_the_gate_answers() {
-    let gated = stack_with_gated_storage("assets", "extras");
+    let mut gated = stack_with_gated_storage("assets", "extras");
+    gated
+        .inputs
+        .extend(stack_with_storage_and_generated_secret("assets").inputs);
     let fixture = make_fixture(Some(gated.clone())).await;
     let mut installed = aws_s3_import_request("acme-prod", "us-east-1", "assets", "acme-imports");
     installed.input_values =
@@ -2512,6 +2515,16 @@ async fn a_rollback_returns_the_input_values_with_the_gate_answers() {
     assert_eq!(status, StatusCode::OK, "body = {json:#}");
     let after = stored(&fixture, &deployment_id).await;
     assert_eq!(after.input_values, c_inputs);
+    // The previous setup keeps no input values, so a generated secret is never copied into the
+    // metadata the deployment responses return.
+    let secret = after.input_values["databasePassword"].as_str().unwrap();
+    assert_eq!(secret.len(), 48);
+    assert!(
+        !serde_json::to_string(&enabled.runtime_metadata)
+            .unwrap()
+            .contains(secret),
+        "the previous setup record must not hold the generated secret"
+    );
     assert_eq!(
         after
             .runtime_metadata
