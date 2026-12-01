@@ -385,6 +385,42 @@ async fn stack_import_as(
             Ok(existing) => existing,
             Err(error) => return error.into_response(),
         };
+    // A cloud stack that rolls a failed setup update back registers the setup it had before. The
+    // installation is already that setup, so nothing is imported: refusing it would fail the
+    // rollback and leave the customer's stack in a failed state.
+    if let Some(existing) = existing_deployment.as_ref().filter(|existing| {
+        existing.import_source.is_some()
+            && state.authz.can_import_setup(&subject, existing)
+            && is_rollback_to_installed_setup(existing, &req)
+    }) {
+        let (deployment_token, deployment_token_expires_at) =
+            match response_token(&state, &subject, &req, existing).await {
+                Ok(token) => token,
+                Err(response) => return response,
+            };
+        let Some(stack_settings) = existing.stack_settings.clone() else {
+            return ErrorData::internal("imported deployment is missing stack_settings")
+                .into_response();
+        };
+        tracing::info!(
+            deployment_id = %existing.id,
+            "Setup registration returns to the installed setup; nothing to import"
+        );
+        return (
+            StatusCode::OK,
+            Json(StackImportResponse {
+                deployment_id: existing.id.clone(),
+                deployment_token,
+                deployment_token_expires_at,
+                stack_settings,
+                stack_state: existing
+                    .stack_state
+                    .clone()
+                    .unwrap_or_else(|| StackState::new(req.platform)),
+            }),
+        )
+            .into_response();
+    }
     // Deployment credentials cannot read group configuration. A re-registration
     // replaces the input map, so saved answers cannot satisfy missing required values.
     let needs_group_values = !matches!(subject.scope, Scope::Deployment { .. })
@@ -1371,6 +1407,28 @@ fn parse_stack_import_request(raw: serde_json::Value) -> crate::error::Result<St
             reason: format!("Invalid stack import payload: {err}"),
         })
     })
+}
+
+/// Whether `req` registers the setup `existing` ran before its pending setup update.
+///
+/// An imported update records its authorization and leaves the installed stack as the baseline
+/// until the update is applied. While one is pending, a registration that is not the update's own
+/// artifact and delivers exactly the baseline's setup-owned resources is the stack returning to
+/// the installed setup. Anything else, including a registration that differs in a single
+/// resource, still goes through the full import and its checks.
+fn is_rollback_to_installed_setup(existing: &DeploymentRecord, req: &StackImportRequest) -> bool {
+    let Some(metadata) = existing.runtime_metadata.as_ref() else {
+        return false;
+    };
+    let (Some(baseline), Some(authorization)) = (
+        metadata.prepared_stack.as_ref(),
+        metadata.setup_update_authorization.as_ref(),
+    ) else {
+        return false;
+    };
+    setup_contract_lane_matches(existing, req)
+        && req.setup_fingerprint != authorization.setup_fingerprint
+        && validate_import_handoff(req, baseline).is_ok()
 }
 
 fn setup_contract_lane_matches(existing: &DeploymentRecord, req: &StackImportRequest) -> bool {
@@ -2864,6 +2922,66 @@ mod setup_update_authorization_tests {
                 ResourceLifecycle::Live,
             )
             .build()
+    }
+
+    /// CloudFormation rolls a failed setup update back by registering the setup it had before.
+    /// The import of the update left the installed stack as the baseline with its authorization
+    /// pending, and the rollback delivers only the baseline's resources.
+    #[test]
+    fn a_registration_of_the_installed_setup_is_a_rollback_while_an_update_is_pending() {
+        let baseline = stack("worker", "data");
+        let mut existing = record(baseline);
+        existing
+            .runtime_metadata
+            .as_mut()
+            .unwrap()
+            .setup_update_authorization = Some(SetupUpdateAuthorization {
+            nonce: "nonce".into(),
+            baseline_frozen_digest: "baseline".into(),
+            target_frozen_digest: "target".into(),
+            release_id: "release".into(),
+            setup_target: "target".into(),
+            setup_fingerprint: "new-artifact".into(),
+            setup_fingerprint_version: 1,
+        });
+        let mut rollback = request();
+        rollback.setup_fingerprint = "old-artifact".into();
+        rollback.resources = vec![ImportedResource {
+            id: "data".into(),
+            resource_type: Storage::RESOURCE_TYPE,
+            import_data: serde_json::json!({}),
+        }];
+        assert!(is_rollback_to_installed_setup(&existing, &rollback));
+
+        // The pending update's own artifact is imported, not acknowledged.
+        let mut update = rollback.clone();
+        update.setup_fingerprint = "new-artifact".into();
+        assert!(!is_rollback_to_installed_setup(&existing, &update));
+
+        // Resources the installed setup does not own, or missing ones, still go through the import.
+        let mut other = rollback.clone();
+        other.resources.push(ImportedResource {
+            id: "files".into(),
+            resource_type: Storage::RESOURCE_TYPE,
+            import_data: serde_json::json!({}),
+        });
+        assert!(!is_rollback_to_installed_setup(&existing, &other));
+        let mut missing = rollback.clone();
+        missing.resources.clear();
+        assert!(!is_rollback_to_installed_setup(&existing, &missing));
+
+        // Another setup lane is never the installed setup.
+        let mut other_lane = rollback.clone();
+        other_lane.setup_target = "other".into();
+        assert!(!is_rollback_to_installed_setup(&existing, &other_lane));
+
+        // With no update pending there is nothing to roll back from.
+        existing
+            .runtime_metadata
+            .as_mut()
+            .unwrap()
+            .setup_update_authorization = None;
+        assert!(!is_rollback_to_installed_setup(&existing, &rollback));
     }
 
     #[test]
