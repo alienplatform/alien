@@ -1214,7 +1214,6 @@ mod tests {
                     alien_aws_clients::ErrorData::RemoteAccessDenied {
                         resource_type: "ServiceQuota".into(),
                         resource_name: "L-F678F1CE".into(),
-                        message: "permission denied".to_string(),
                     },
                 ))
             });

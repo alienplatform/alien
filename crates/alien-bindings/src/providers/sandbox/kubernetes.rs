@@ -1255,7 +1255,6 @@ mod tests {
                 AlienError::new(alien_client_core::ErrorData::RemoteAccessDenied {
                     resource_type: "Secret".to_string(),
                     resource_name: "signing-key".to_string(),
-                    message: "permission denied".to_string(),
                 })
                 .context(ErrorData::CloudPlatformError {
                     message: "Failed to get secret 'signing-key'".to_string(),

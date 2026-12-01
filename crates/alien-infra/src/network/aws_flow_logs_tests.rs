@@ -38,7 +38,6 @@ fn denied_error() -> AlienError<CloudClientErrorData> {
     AlienError::new(CloudClientErrorData::RemoteAccessDenied {
         resource_type: "flow log delivery".to_string(),
         resource_name: NAME.to_string(),
-        message: "permission denied".to_string(),
     })
 }
 

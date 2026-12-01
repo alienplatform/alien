@@ -2479,7 +2479,6 @@ mod tests {
             AlienError::new(alien_client_core::ErrorData::RemoteAccessDenied {
                 resource_type: resource_type.to_string(),
                 resource_name: name.to_string(),
-                message: "permission denied".to_string(),
             })
         }
 

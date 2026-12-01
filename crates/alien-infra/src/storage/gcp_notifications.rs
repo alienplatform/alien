@@ -499,7 +499,6 @@ mod tests {
                     return Err(AlienError::new(CloudClientErrorData::RemoteAccessDenied {
                         resource_type: "notification".into(),
                         resource_name: "test-uploads".into(),
-                        message: "permission denied".to_string(),
                     }));
                 }
                 rule.id = Some(attempts.to_string());

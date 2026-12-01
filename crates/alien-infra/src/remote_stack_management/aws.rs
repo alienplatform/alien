@@ -2149,7 +2149,6 @@ mod tests {
                 alien_client_core::ErrorData::RemoteAccessDenied {
                     resource_type: "SSM Resource".to_string(),
                     resource_name: name.to_string(),
-                    message: "permission denied".to_string(),
                 },
             ))
         });

@@ -1162,7 +1162,6 @@ pub fn map_cloud_client_error(
         Some(CloudErrorData::RemoteAccessDenied {
             resource_type,
             resource_name,
-            ..
         }) => ErrorData::RemoteAccessDenied {
             operation_context,
             resource_type: resource_type.clone(),

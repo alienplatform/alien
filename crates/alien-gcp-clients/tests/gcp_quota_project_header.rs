@@ -1,9 +1,11 @@
 //! A signed-in user's OAuth token is billed to the target project through
-//! `x-goog-user-project`; no other identity sends it.
+//! `x-goog-user-project`; no other identity sends it, and the bootstrap APIs never do.
 
 use alien_core::GcpImpersonationConfig;
 use alien_gcp_clients::{
     secret_manager::{SecretManagerApi, SecretManagerClient},
+    ComputeApi, ComputeClient, PubSubApi, PubSubClient, ResourceManagerApi, ResourceManagerClient, ServiceUsageApi,
+    ServiceUsageClient,
     GcpClientConfig, GcpClientConfigExt, GcpCredentials, ServiceOverrides,
 };
 use httpmock::prelude::*;
@@ -132,33 +134,69 @@ fn a_config_without_the_field_still_reads_and_stays_unchanged_on_write() {
     assert_eq!(serde_json::to_value(&parsed).unwrap(), old);
 
     let with = serde_json::to_value(token(Some("p"))).unwrap();
-    assert_eq!(with["quotaProjectId"], "p");
+    assert_eq!(with["quota_project_id"], "p");
 }
 
-#[tokio::test]
-async fn a_403_keeps_googles_message() {
+/// Whether a request of one API carried `x-goog-user-project`: a mock that only answers requests
+/// with the header counts the ones that had it.
+async fn sends_quota_header(service_key: &str, call: impl AsyncFnOnce(GcpClientConfig)) -> bool {
     let server = MockServer::start_async().await;
-    server
+    let mock = server
         .mock_async(|when, then| {
-            when.method(GET)
-                .path("/projects/target-project/secrets/s/versions/latest:access");
-            then.status(403).json_body(serde_json::json!({
-                "error": {
-                    "code": 403,
-                    "message": "Cloud Pub/Sub API has not been used in project 123 before or it is disabled.",
-                    "status": "PERMISSION_DENIED",
-                    "errors": [{"message": "disabled", "domain": "usageLimits", "reason": "accessNotConfigured"}]
-                }
-            }));
+            when.any_request()
+                .header("x-goog-user-project", "customer-project");
+            then.status(200).json_body(serde_json::json!({}));
         })
         .await;
+    let config = GcpClientConfig {
+        service_overrides: Some(ServiceOverrides {
+            endpoints: HashMap::from([(service_key.to_string(), server.base_url())]),
+        }),
+        ..config(&server, token(Some("customer-project")))
+    };
+    call(config).await;
+    mock.hits_async().await == 1
+}
 
-    let error = SecretManagerClient::new(reqwest::Client::new(), config(&server, token(None)))
-        .access_secret_version("s/versions/latest".into())
-        .await
-        .expect_err("403 is an error");
+/// Service Usage and Cloud Resource Manager are called before the target project has enabled
+/// them (setup turns the other APIs on through them), so they are checked against the OAuth
+/// client's project. Every other API is billed to the target project.
+#[tokio::test]
+async fn bootstrap_apis_send_no_header_and_other_apis_send_it() {
+    let http = reqwest::Client::new();
+
+    let service_usage = sends_quota_header("serviceusage", async |config| {
+        let _ = ServiceUsageClient::new(http.clone(), config)
+            .get_service("pubsub.googleapis.com".into())
+            .await;
+    })
+    .await;
+    assert!(!service_usage, "Service Usage request carried the header");
+
+    let resource_manager = sends_quota_header("resourcemanager", async |config| {
+        let _ = ResourceManagerClient::new(http.clone(), config)
+            .get_project_iam_policy("target-project".into(), None)
+            .await;
+    })
+    .await;
     assert!(
-        error.to_string().contains("project 123"),
-        "message dropped: {error}"
+        !resource_manager,
+        "Cloud Resource Manager request carried the header"
     );
+
+    let pubsub = sends_quota_header("pubsub", async |config| {
+        let _ = PubSubClient::new(http.clone(), config)
+            .get_topic("t".into())
+            .await;
+    })
+    .await;
+    assert!(pubsub, "Pub/Sub request did not carry the header");
+
+    let compute = sends_quota_header("compute", async |config| {
+        let _ = ComputeClient::new(http.clone(), config)
+            .get_instance("z".into(), "i".into())
+            .await;
+    })
+    .await;
+    assert!(compute, "Compute request did not carry the header");
 }

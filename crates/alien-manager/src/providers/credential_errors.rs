@@ -105,7 +105,6 @@ mod tests {
                 AlienError::new(alien_aws_clients::ErrorData::RemoteAccessDenied {
                     resource_type: "STS role".to_string(),
                     resource_name: "synthetic".to_string(),
-                    message: "permission denied".to_string(),
                 })
                 .into_generic(),
                 false,

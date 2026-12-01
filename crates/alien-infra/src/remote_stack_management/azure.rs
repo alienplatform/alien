@@ -1682,7 +1682,6 @@ mod tests {
         let denied = AlienError::new(CloudClientErrorData::RemoteAccessDenied {
             resource_type: "Role definition".to_string(),
             resource_name: "0e86725b".to_string(),
-            message: "permission denied".to_string(),
         });
         assert!(!role_still_assigned(&denied));
     }

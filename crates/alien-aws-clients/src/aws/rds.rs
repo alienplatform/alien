@@ -578,7 +578,6 @@ impl RdsClient {
             return Some(ErrorData::RemoteAccessDenied {
                 resource_type: "RDS Resource".into(),
                 resource_name: resource.into(),
-                message: "permission denied".to_string(),
             });
         }
         if let Ok(parsed) = quick_xml::de::from_str::<RdsErrorEnvelope>(body) {
@@ -663,7 +662,6 @@ impl RdsClient {
                 Some(ErrorData::RemoteAccessDenied {
                     resource_type: "RDS Resource".into(),
                     resource_name: resource.into(),
-                    message: "permission denied".to_string(),
                 })
             }
             _ => None,

@@ -1985,7 +1985,6 @@ mod tests {
                         Err(AlienError::new(CloudClientErrorData::RemoteAccessDenied {
                             resource_type: "Role definition".to_string(),
                             resource_name: id,
-                            message: "permission denied".to_string(),
                         }))
                     } else {
                         Ok(definition.clone())
@@ -2021,7 +2020,6 @@ mod tests {
                         CloudClientErrorData::RemoteAccessDenied {
                             resource_type: "Role assignment".to_string(),
                             resource_name: id,
-                            message: "permission denied".to_string(),
                         }
                     } else {
                         CloudClientErrorData::RemoteServiceUnavailable {

@@ -280,7 +280,6 @@ fn provider(cloud: &Arc<Mutex<Cloud>>) -> Arc<MockPlatformServiceProvider> {
                 return Err(AlienError::new(CloudClientErrorData::RemoteAccessDenied {
                     resource_type: "EC2 Resource".into(),
                     resource_name: id.into(),
-                    message: "permission denied".to_string(),
                 }));
             }
             *allowed -= 1;

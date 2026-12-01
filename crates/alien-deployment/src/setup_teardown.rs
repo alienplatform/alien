@@ -658,9 +658,9 @@ async fn teardown_setup_scaffolding(
         &mut runtime_metadata.gcp_sandbox_scaffolding,
     )
     .await
-    .context(ErrorData::StackExecutionFailed {
-        message: "Failed to delete setup scaffolding".to_string(),
-    })
+        .context(ErrorData::StackExecutionFailed {
+            message: "Failed to delete setup scaffolding".to_string(),
+        })
 }
 
 /// Records a failed setup teardown and reports the failure as persisted.
@@ -1326,7 +1326,6 @@ mod tests {
                     alien_aws_clients::ErrorData::RemoteAccessDenied {
                         resource_type: "IAM role".to_string(),
                         resource_name: role.to_string(),
-                        message: "permission denied".to_string(),
                     },
                 ))
             });
@@ -2148,7 +2147,6 @@ mod tests {
                     alien_aws_clients::ErrorData::RemoteAccessDenied {
                         resource_type: "MicroVM image".to_string(),
                         resource_name: image.to_string(),
-                        message: "permission denied".to_string(),
                     },
                 ))
             });

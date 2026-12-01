@@ -996,7 +996,6 @@ mod tests {
                     return Err(AlienError::new(CloudClientErrorData::RemoteAccessDenied {
                         resource_type: "ServiceQuota".into(),
                         resource_name: "L-0263D0A3".into(),
-                        message: "permission denied".to_string(),
                     }));
                 }
                 Ok(GetServiceQuotaResponse {
@@ -6607,7 +6606,6 @@ mod controller_state_tests {
                         Err(AlienError::new(CloudClientErrorData::RemoteAccessDenied {
                             resource_type: "quota".into(),
                             resource_name: "test".into(),
-                            message: "permission denied".to_string(),
                         }))
                     } else {
                         Ok(GetServiceQuotaResponse {
@@ -8087,7 +8085,6 @@ mod controller_state_tests {
         AlienError::new(CloudClientErrorData::RemoteAccessDenied {
             resource_type: "EC2 Resource".to_string(),
             resource_name: id.to_string(),
-            message: "permission denied".to_string(),
         })
     }
 
@@ -8579,7 +8576,6 @@ mod controller_state_tests {
                 Err(AlienError::new(CloudClientErrorData::RemoteAccessDenied {
                     resource_type: "NetworkInterface".to_string(),
                     resource_name: id.to_string(),
-                    message: "permission denied".to_string(),
                 }))
             });
 
@@ -8625,7 +8621,6 @@ mod controller_state_tests {
                 Err(AlienError::new(CloudClientErrorData::RemoteAccessDenied {
                     resource_type: "NetworkInterface".to_string(),
                     resource_name: "*".to_string(),
-                    message: "permission denied".to_string(),
                 }))
             });
         ec2.expect_delete_network_interface().times(0);
@@ -8657,7 +8652,6 @@ mod controller_state_tests {
         AlienError::new(CloudClientErrorData::RemoteAccessDenied {
             resource_type: "EC2 Resource".to_string(),
             resource_name: "x".to_string(),
-            message: "permission denied".to_string(),
         })
     }
 

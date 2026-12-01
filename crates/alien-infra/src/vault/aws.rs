@@ -538,7 +538,6 @@ mod permission_update_tests {
                     return Err(AlienError::new(CloudError::RemoteAccessDenied {
                         resource_type: "IAM role policy".to_string(),
                         resource_name: name.to_string(),
-                        message: "permission denied".to_string(),
                     }));
                 }
                 let removed = iam

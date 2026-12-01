@@ -1193,7 +1193,6 @@ mod tests {
                                 CloudClientErrorData::RemoteAccessDenied {
                                     resource_type: "usages".to_string(),
                                     resource_name: "eastus".to_string(),
-                                    message: "permission denied".to_string(),
                                 },
                             ));
                         }
@@ -1219,7 +1218,6 @@ mod tests {
                                 CloudClientErrorData::RemoteAccessDenied {
                                     resource_type: "deployments".to_string(),
                                     resource_name: "my-ai-account".to_string(),
-                                    message: "permission denied".to_string(),
                                 },
                             ));
                         }

@@ -1042,7 +1042,6 @@ mod tests {
                 alien_client_core::ErrorData::RemoteAccessDenied {
                     resource_type: "Service Bus queue".to_string(),
                     resource_name: "azure-queue".to_string(),
-                    message: "permission denied".to_string(),
                 },
             ))
         });

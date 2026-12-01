@@ -590,11 +590,7 @@ pub async fn check_gcp_template_runs_a_command(
         .await
         .context("list templates")?
         .into_iter()
-        .filter(|template| {
-            !format!("{:?}", template.state)
-                .to_uppercase()
-                .contains("DELETED")
-        })
+        .filter(|template| !format!("{:?}", template.state).to_uppercase().contains("DELETED"))
         .collect();
     ensure!(
         templates.len() == 1,

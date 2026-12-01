@@ -859,9 +859,7 @@ fn append_client_config_env(
                     "-e".to_string(),
                     format!("GOOGLE_SERVICE_ACCOUNT_KEY={json}"),
                 ]);
-            } else if let alien_core::GcpCredentials::AccessToken { token, .. } =
-                &config.credentials
-            {
+            } else if let alien_core::GcpCredentials::AccessToken { token, .. } = &config.credentials {
                 args.extend(["-e".to_string(), format!("GCP_ACCESS_TOKEN={token}")]);
             }
         }

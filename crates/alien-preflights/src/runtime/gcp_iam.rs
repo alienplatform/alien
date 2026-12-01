@@ -642,7 +642,6 @@ mod tests {
                     alien_gcp_clients::ErrorData::RemoteAccessDenied {
                         resource_type: "QuotaInfo".into(),
                         resource_name: ROLE_METRIC.into(),
-                        message: "permission denied".to_string(),
                     },
                 ))
             });

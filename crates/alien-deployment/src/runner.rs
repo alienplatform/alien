@@ -1248,7 +1248,7 @@ mod tests {
             let read = remote.clone();
             api.expect_describe_time_to_live().returning(move |_| {
                 let read = read.lock().unwrap();
-                if read.1 { return Err(AlienError::new(alien_aws_clients::ErrorData::RemoteAccessDenied { resource_type:"table".into(), resource_name:"owned-data".into(), message: "permission denied".to_string() })); }
+                if read.1 { return Err(AlienError::new(alien_aws_clients::ErrorData::RemoteAccessDenied { resource_type:"table".into(), resource_name:"owned-data".into() })); }
                 Ok(serde_json::from_value(serde_json::json!({"TimeToLiveDescription":{"TimeToLiveStatus":read.0,"AttributeName":"ttl"}})).unwrap())
             });
             let write = remote.clone();
@@ -1409,7 +1409,6 @@ mod tests {
                         alien_aws_clients::ErrorData::RemoteAccessDenied {
                             resource_type: "bucket".into(),
                             resource_name: name.into(),
-                            message: "permission denied".to_string(),
                         },
                     ));
                 }
@@ -1426,7 +1425,6 @@ mod tests {
                             alien_aws_clients::ErrorData::RemoteAccessDenied {
                                 resource_type: "lifecycle".into(),
                                 resource_name: "test-stack-data".into(),
-                                message: "permission denied".to_string(),
                             },
                         ));
                     }

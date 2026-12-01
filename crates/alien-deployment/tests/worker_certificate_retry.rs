@@ -268,7 +268,6 @@ async fn failed_certificate_renewal_preserves_delay_through_deployment_step() {
                 let mut error = AlienError::new(CloudClientErrorData::RemoteAccessDenied {
                     resource_type: "Certificate".to_string(),
                     resource_name: request.certificate_arn,
-                    message: "permission denied".to_string(),
                 });
                 error.retryable = true;
                 return Err(error);

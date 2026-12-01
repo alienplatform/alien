@@ -1,9 +1,9 @@
-use alien_permissions::list_permission_set_ids;
 use alien_permissions::sensitive_content::{
     AZURE_SENSITIVE_CONTENT_ACTIONS as SENSITIVE_IMPLICIT_ACTIONS,
     AZURE_SENSITIVE_CONTENT_DATA_ACTIONS as SENSITIVE_IMPLICIT_DATA_ACTIONS,
     AZURE_SENSITIVE_CONTENT_ROLES as SENSITIVE_IMPLICIT_ROLES,
 };
+use alien_permissions::list_permission_set_ids;
 
 #[test]
 fn azure_implicit_management_sets_do_not_grant_sensitive_content() {

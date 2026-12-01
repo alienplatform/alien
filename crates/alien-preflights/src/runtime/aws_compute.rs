@@ -465,7 +465,6 @@ mod tests {
                     alien_aws_clients::ErrorData::RemoteAccessDenied {
                         resource_type: "InstanceTypeOffering".into(),
                         resource_name: "DescribeInstanceTypeOfferings".into(),
-                        message: "permission denied".to_string(),
                     },
                 ))
             });

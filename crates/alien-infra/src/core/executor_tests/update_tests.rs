@@ -693,7 +693,6 @@ async fn imported_kubernetes_compute_retries_namespace_verification() -> Result<
                     alien_client_core::ErrorData::RemoteAccessDenied {
                         resource_type: "Deployment".to_string(),
                         resource_name: "application".to_string(),
-                        message: "permission denied".to_string(),
                     },
                 ))
             }

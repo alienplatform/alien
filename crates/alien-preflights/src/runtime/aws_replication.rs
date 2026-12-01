@@ -288,7 +288,6 @@ mod tests {
                 alien_aws_clients::ErrorData::RemoteAccessDenied {
                     resource_type: "ecr".into(),
                     resource_name: "registry".into(),
-                    message: "permission denied".to_string(),
                 },
             ))
         });

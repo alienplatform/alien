@@ -482,10 +482,7 @@ pub(super) async fn api_server_url(config: &ClientConfig, at_pin: bool) -> Resul
     let ClientConfig::Kubernetes(kubernetes) = config else {
         return Ok(None);
     };
-    if !matches!(
-        kubernetes.as_ref(),
-        KubernetesClientConfig::Kubeconfig { .. }
-    ) {
+    if !matches!(kubernetes.as_ref(), KubernetesClientConfig::Kubeconfig { .. }) {
         return Ok(None);
     }
     let resolved = alien_infra::resolve_kubeconfig(kubernetes.as_ref())

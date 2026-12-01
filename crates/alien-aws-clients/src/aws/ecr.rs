@@ -203,7 +203,6 @@ impl EcrClient {
             | "InvalidSignatureException" => ErrorData::RemoteAccessDenied {
                 resource_type: "ECR Repository".into(),
                 resource_name: resource_name.into(),
-                message: "permission denied".to_string(),
             },
 
             // Unknown operation (usually indicates wrong Content-Type or X-Amz-Target)
@@ -292,7 +291,6 @@ impl EcrClient {
                 StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => ErrorData::RemoteAccessDenied {
                     resource_type: "ECR Repository".into(),
                     resource_name: resource_name.into(),
-                    message: "permission denied".to_string(),
                 },
                 StatusCode::TOO_MANY_REQUESTS => ErrorData::RateLimitExceeded {
                     message: error_message,

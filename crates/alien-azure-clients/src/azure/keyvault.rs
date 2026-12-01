@@ -109,7 +109,6 @@ fn key_vault_response_error(
         StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => ErrorData::RemoteAccessDenied {
             resource_type: resource_type.to_string(),
             resource_name: resource_name.to_string(),
-            message: "permission denied".to_string(),
         },
         StatusCode::TOO_MANY_REQUESTS => ErrorData::RateLimitExceeded {
             message: format!("Azure rate limit exceeded for {resource_type} '{resource_name}'"),

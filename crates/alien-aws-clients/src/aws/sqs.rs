@@ -258,7 +258,6 @@ impl SqsClient {
                     Some(ErrorData::RemoteAccessDenied {
                         resource_type: "Queue".into(),
                         resource_name: resource.into(),
-                        message: "permission denied".to_string(),
                     })
                 }
                 StatusCode::TOO_MANY_REQUESTS => Some(ErrorData::RateLimitExceeded {
@@ -294,7 +293,6 @@ impl SqsClient {
                         Some(ErrorData::RemoteAccessDenied {
                             resource_type: "Queue".into(),
                             resource_name: resource.into(),
-                            message: "permission denied".to_string(),
                         })
                     }
                     StatusCode::TOO_MANY_REQUESTS => Some(ErrorData::RateLimitExceeded {
@@ -316,7 +314,6 @@ impl SqsClient {
                 ErrorData::RemoteAccessDenied {
                     resource_type: "Queue".into(),
                     resource_name: resource.into(),
-                    message: "permission denied".to_string(),
                 }
             }
             // Throttling
@@ -355,7 +352,6 @@ impl SqsClient {
                 StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => ErrorData::RemoteAccessDenied {
                     resource_type: "Queue".into(),
                     resource_name: resource.into(),
-                    message: "permission denied".to_string(),
                 },
                 StatusCode::TOO_MANY_REQUESTS => ErrorData::RateLimitExceeded { message },
                 StatusCode::SERVICE_UNAVAILABLE

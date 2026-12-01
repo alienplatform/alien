@@ -508,7 +508,6 @@ impl Ec2Client {
                     Some(ErrorData::RemoteAccessDenied {
                         resource_type: "EC2 Resource".into(),
                         resource_name: resource.into(),
-                        message: "permission denied".to_string(),
                     })
                 }
                 StatusCode::TOO_MANY_REQUESTS => Some(ErrorData::RateLimitExceeded {
@@ -544,7 +543,6 @@ impl Ec2Client {
                         Some(ErrorData::RemoteAccessDenied {
                             resource_type: "EC2 Resource".into(),
                             resource_name: resource.into(),
-                            message: "permission denied".to_string(),
                         })
                     }
                     StatusCode::TOO_MANY_REQUESTS => Some(ErrorData::RateLimitExceeded {
@@ -585,7 +583,6 @@ impl Ec2Client {
             "AuthFailure" | "UnauthorizedOperation" | "Blocked" => ErrorData::RemoteAccessDenied {
                 resource_type: "EC2 Resource".into(),
                 resource_name: resource.into(),
-                message: "permission denied".to_string(),
             },
             // Throttling
             "RequestLimitExceeded" | "ResourceLimitExceeded" => {
@@ -793,7 +790,6 @@ impl Ec2Client {
                 StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => ErrorData::RemoteAccessDenied {
                     resource_type: "EC2 Resource".into(),
                     resource_name: resource.into(),
-                    message: "permission denied".to_string(),
                 },
                 StatusCode::TOO_MANY_REQUESTS => ErrorData::RateLimitExceeded { message },
                 StatusCode::SERVICE_UNAVAILABLE

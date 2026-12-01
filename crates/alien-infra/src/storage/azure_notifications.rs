@@ -759,7 +759,6 @@ mod tests {
                 Err(AlienError::new(CloudClientErrorData::RemoteAccessDenied {
                     resource_type: "event subscription".into(),
                     resource_name: "rule".into(),
-                    message: "permission denied".to_string(),
                 }))
             });
         let error = remove_owned(&mock, "source", "test-uploads", "uploads")

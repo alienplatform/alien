@@ -265,7 +265,6 @@ impl AutoScalingClient {
                     Some(ErrorData::RemoteAccessDenied {
                         resource_type: "AutoScalingGroup".into(),
                         resource_name: resource.into(),
-                        message: "permission denied".to_string(),
                     })
                 }
                 StatusCode::TOO_MANY_REQUESTS => Some(ErrorData::RateLimitExceeded {
@@ -297,7 +296,6 @@ impl AutoScalingClient {
             "AccessDenied" | "UnauthorizedAccess" => ErrorData::RemoteAccessDenied {
                 resource_type: "AutoScalingGroup".into(),
                 resource_name: resource.into(),
-                message: "permission denied".to_string(),
             },
             // Throttling
             "Throttling" | "RequestLimitExceeded" => ErrorData::RateLimitExceeded { message },
@@ -361,7 +359,6 @@ impl AutoScalingClient {
                 StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => ErrorData::RemoteAccessDenied {
                     resource_type: "AutoScalingGroup".into(),
                     resource_name: resource.into(),
-                    message: "permission denied".to_string(),
                 },
                 StatusCode::TOO_MANY_REQUESTS => ErrorData::RateLimitExceeded { message },
                 StatusCode::SERVICE_UNAVAILABLE

@@ -239,7 +239,6 @@ impl ApiGatewayClient {
             "AccessDeniedException" | "UnauthorizedException" => ErrorData::RemoteAccessDenied {
                 resource_type: "ApiGateway".into(),
                 resource_name: resource.into(),
-                message: "permission denied".to_string(),
             },
             "NotFoundException" => ErrorData::RemoteResourceNotFound {
                 resource_type: "ApiGateway".into(),
@@ -270,7 +269,6 @@ impl ApiGatewayClient {
                 StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => ErrorData::RemoteAccessDenied {
                     resource_type: "ApiGateway".into(),
                     resource_name: resource.into(),
-                    message: "permission denied".to_string(),
                 },
                 StatusCode::TOO_MANY_REQUESTS => ErrorData::RateLimitExceeded {
                     message: format!("{operation}: {message}"),

@@ -17,10 +17,7 @@ fn whoami_of_a_setup_key_decodes() {
         "purpose": "setup-enrollment",
     });
     let subject: Subject = serde_json::from_value(body.clone()).unwrap();
-    assert_eq!(
-        serde_json::to_value(&subject).unwrap()["purpose"],
-        body["purpose"]
-    );
+    assert_eq!(serde_json::to_value(&subject).unwrap()["purpose"], body["purpose"]);
 }
 
 #[test]

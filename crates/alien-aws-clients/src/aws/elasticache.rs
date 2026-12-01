@@ -506,7 +506,6 @@ impl ElastiCacheClient {
             return Some(ErrorData::RemoteAccessDenied {
                 resource_type: "ElastiCache Resource".into(),
                 resource_name: resource.into(),
-                message: "permission denied".to_string(),
             });
         }
         let parsed = quick_xml::de::from_str::<ElastiCacheErrorEnvelope>(body).ok()?;

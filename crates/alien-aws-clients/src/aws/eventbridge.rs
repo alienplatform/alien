@@ -177,7 +177,6 @@ impl EventBridgeClient {
                 ErrorData::RemoteAccessDenied {
                     resource_type: "Rule".into(),
                     resource_name: resource.into(),
-                    message: "permission denied".to_string(),
                 }
             }
             // Throttling
@@ -217,7 +216,6 @@ impl EventBridgeClient {
                 StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => ErrorData::RemoteAccessDenied {
                     resource_type: "Rule".into(),
                     resource_name: resource.into(),
-                    message: "permission denied".to_string(),
                 },
                 StatusCode::TOO_MANY_REQUESTS => ErrorData::RateLimitExceeded { message },
                 StatusCode::SERVICE_UNAVAILABLE

@@ -2571,7 +2571,6 @@ mod tests {
             Err(AlienError::new(ClientErrorData::RemoteAccessDenied {
                 resource_type: "Resource".to_string(),
                 resource_name: "grp".to_string(),
-                message: "permission denied".to_string(),
             }))
         });
         client.expect_create_sandbox().times(0);
@@ -3509,7 +3508,6 @@ mod tests {
                 Err(AlienError::new(ClientErrorData::RemoteAccessDenied {
                     resource_type: "sandbox".to_string(),
                     resource_name: "80b3969a-1016-5a27-86d1-a7bce44ced9b".to_string(),
-                    message: "permission denied".to_string(),
                 }))
             });
 

@@ -225,7 +225,6 @@ impl SsmClient {
             "AccessDeniedException" | "UnauthorizedOperation" => ErrorData::RemoteAccessDenied {
                 resource_type: "SSM Resource".into(),
                 resource_name: resource.into(),
-                message: "permission denied".to_string(),
             },
             // Throttling
             "ThrottlingException" | "TooManyUpdates" => ErrorData::RateLimitExceeded { message },
@@ -292,7 +291,6 @@ impl SsmClient {
                 StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => ErrorData::RemoteAccessDenied {
                     resource_type: "SSM Resource".into(),
                     resource_name: resource.into(),
-                    message: "permission denied".to_string(),
                 },
                 StatusCode::TOO_MANY_REQUESTS => ErrorData::RateLimitExceeded { message },
                 StatusCode::SERVICE_UNAVAILABLE

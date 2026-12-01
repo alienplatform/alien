@@ -130,7 +130,6 @@ fn map_result<T>(result: Result<T>, resource: &str) -> Result<T> {
         "InvalidCredentialsException" | "AccessDeniedException" => ErrorData::RemoteAccessDenied {
             resource_type: "Cloud Control resource".into(),
             resource_name: resource.into(),
-            message: "permission denied".to_string(),
         },
         "ThrottlingException" => ErrorData::RateLimitExceeded { message },
         "ServiceLimitExceededException" => ErrorData::QuotaExceeded { message },
@@ -381,7 +380,6 @@ impl ProgressEvent {
                 ErrorData::RemoteAccessDenied {
                     resource_type: "Cloud Control resource".into(),
                     resource_name: resource,
-                    message: "permission denied".to_string(),
                 }
             }
             _ => return Some(reported),

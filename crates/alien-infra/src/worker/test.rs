@@ -974,7 +974,6 @@ impl TestWorkerController {
                 alien_client_core::ErrorData::RemoteAccessDenied {
                     resource_type: "Worker".to_string(),
                     resource_name: identifier.clone(),
-                    message: "permission denied".to_string(),
                 },
             ))
             .context(ErrorData::CloudPlatformError {
@@ -1020,7 +1019,6 @@ impl TestWorkerController {
                 alien_client_core::ErrorData::RemoteAccessDenied {
                     resource_type: "WorkerUrl".to_string(),
                     resource_name: identifier.clone(),
-                    message: "permission denied".to_string(),
                 },
             ))
             .context(ErrorData::CloudPlatformError {
@@ -1084,7 +1082,6 @@ impl TestWorkerController {
                 alien_client_core::ErrorData::RemoteAccessDenied {
                     resource_type: "Worker".to_string(),
                     resource_name: target_func.id.clone(),
-                    message: "permission denied".to_string(),
                 },
             ))
             .context(ErrorData::CloudPlatformError {

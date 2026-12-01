@@ -2236,7 +2236,6 @@ mod shared_settings_tests {
                         Err(AlienError::new(CloudClientErrorData::RemoteAccessDenied {
                             resource_type: "account".into(),
                             resource_name: "teststorage".into(),
-                            message: "permission denied".to_string(),
                         }))
                     } else {
                         Ok(account(false))

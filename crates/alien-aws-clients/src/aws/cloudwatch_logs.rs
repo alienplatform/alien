@@ -210,7 +210,6 @@ impl CloudWatchLogsClient {
                     ErrorData::RemoteAccessDenied {
                         resource_type,
                         resource_name,
-                        message: "permission denied".to_string(),
                     },
                 ]);
             }

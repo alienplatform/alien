@@ -587,7 +587,6 @@ mod tests {
                     Err(AlienError::new(ClientError::RemoteAccessDenied {
                         resource_type: "table".into(),
                         resource_name: "owned-data".into(),
-                        message: "permission denied".to_string(),
                     }))
                 } else {
                     Ok(serde_json::from_value(response.clone()).unwrap())
@@ -673,7 +672,6 @@ mod tests {
                 Err(AlienError::new(ClientError::RemoteAccessDenied {
                     resource_type: "table".into(),
                     resource_name: request.table_name,
-                    message: "permission denied".to_string(),
                 }))
             });
         let error = step(&state, &provider(denied)).await.unwrap_err();
@@ -708,7 +706,6 @@ mod tests {
                     ClientError::RemoteAccessDenied {
                         resource_type: "table".into(),
                         resource_name: "owned-data".into(),
-                        message: "permission denied".to_string(),
                     }
                 }))
             });

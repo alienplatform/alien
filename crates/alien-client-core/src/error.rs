@@ -90,7 +90,7 @@ pub enum ErrorData {
     /// Access denied due to insufficient permissions.
     #[error(
         code = "REMOTE_ACCESS_DENIED",
-        message = "Access denied to {resource_type} '{resource_name}': {message}",
+        message = "Access denied to {resource_type} '{resource_name}'",
         retryable = "true",
         internal = "false"
     )]
@@ -99,8 +99,6 @@ pub enum ErrorData {
         resource_type: String,
         /// Name of the resource access was denied to
         resource_name: String,
-        /// The provider's own explanation (for example which project has the API disabled)
-        message: String,
     },
 
     /// Request rate limit exceeded.
