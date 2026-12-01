@@ -2038,6 +2038,13 @@ async fn a_rollback_to_the_installed_setup_is_accepted_while_an_update_is_pendin
         .unwrap()
         .deployment_id;
     mark_imported_deployment_running(&fixture, &deployment_id, stack_with_storage("assets")).await;
+    let installed_fingerprint = fixture
+        .deployment_store
+        .get_deployment(&alien_manager::auth::Subject::system(), &deployment_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .setup_fingerprint;
 
     let next_release_id = fixture
         .state
@@ -2091,17 +2098,306 @@ async fn a_rollback_to_the_installed_setup_is_accepted_while_an_update_is_pendin
         .await
         .unwrap()
         .unwrap();
+    // The update's apply may be starting or in flight, so the rollback returns the deployment to
+    // the installed setup instead of leaving the update to apply over a stack that no longer
+    // holds its resources.
+    let _ = authorization;
+    let metadata = after.runtime_metadata.as_ref().expect("runtime metadata");
+    assert!(metadata.setup_update_authorization.is_none());
+    assert!(metadata.previous_setup.is_none());
     assert_eq!(
-        after
-            .runtime_metadata
+        after.current_release_id.as_deref(),
+        fixture.release_id.as_deref()
+    );
+    assert_eq!(after.setup_fingerprint, installed_fingerprint);
+    assert_eq!(after.status, "update-pending");
+    assert!(
+        !after
+            .stack_state
             .as_ref()
-            .and_then(|metadata| metadata.setup_update_authorization.clone()),
-        Some(authorization),
-        "the rollback keeps the pending authorization"
+            .unwrap()
+            .resources
+            .contains_key("extras"),
+        "the update's resource is gone from the state"
+    );
+}
+
+/// Reports the deployment as the deployment loop would at `status`, running `release_id`, after
+/// `edit` changed its runtime metadata.
+async fn report_deployment(
+    fixture: &Fixture,
+    deployment_id: &str,
+    status: DeploymentStatus,
+    release_id: &str,
+    edit: impl FnOnce(&mut alien_core::RuntimeMetadata),
+) {
+    let imported = fixture
+        .deployment_store
+        .get_deployment(&alien_manager::auth::Subject::system(), deployment_id)
+        .await
+        .unwrap()
+        .expect("deployment must persist");
+    let mut metadata = imported.runtime_metadata.clone().expect("runtime metadata");
+    edit(&mut metadata);
+    fixture
+        .deployment_store
+        .reconcile(
+            &alien_manager::auth::Subject::system(),
+            ReconcileData {
+                deployment_id: imported.id,
+                session: "test-reconcile".to_string(),
+                execution_claim: None,
+                state: DeploymentState {
+                    status,
+                    platform: imported.platform,
+                    current_release: Some(ReleaseInfo {
+                        release_id: Some(release_id.to_string()),
+                        version: None,
+                        description: None,
+                        stack: stack_with_storage("assets"),
+                        signed: None,
+                        signer_lists: Vec::new(),
+                    }),
+                    target_release: None,
+                    stack_state: imported.stack_state,
+                    error: None,
+                    environment_info: imported.environment_info,
+                    runtime_metadata: Some(metadata),
+                    retry_requested: false,
+                    protocol_version: imported.deployment_protocol_version,
+                },
+                update_heartbeat: false,
+                suggested_delay_ms: None,
+                heartbeats: vec![],
+                observed_inventory_batches: vec![],
+                capabilities: vec![],
+                operator_version: None,
+                operations_report: None,
+            },
+        )
+        .await
+        .expect("the report is stored");
+}
+
+/// Installs setup C (storage `assets`), then registers setup D (adds `extras`) for a newer
+/// release. Returns the fixture, the deployment id, C's request and D's request.
+async fn install_then_register_update() -> (Fixture, String, StackImportRequest, StackImportRequest)
+{
+    let fixture = make_fixture(Some(stack_with_storage("assets"))).await;
+    let installed = aws_s3_import_request("acme-prod", "us-east-1", "assets", "acme-imports");
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::CREATED, "body = {json:#}");
+    let deployment_id = serde_json::from_value::<StackImportResponse>(json)
+        .unwrap()
+        .deployment_id;
+    mark_imported_deployment_running(&fixture, &deployment_id, stack_with_storage("assets")).await;
+    let next_release_id = fixture
+        .state
+        .release_store
+        .create_release(
+            &alien_manager::auth::Subject::system(),
+            CreateReleaseParams {
+                project_id: "default".to_string(),
+                stacks: HashMap::from([(
+                    Platform::Aws,
+                    stack_with_storage("assets").add_extra_storage("extras"),
+                )]),
+                git_commit_sha: None,
+                git_commit_ref: None,
+                git_commit_message: None,
+                signed_stacks: Default::default(),
+                setup_templates: Default::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    let mut update = aws_two_store_import_request("acme-prod", "us-east-1", "assets", "extras");
+    update.release_id = Some(next_release_id);
+    update.setup_fingerprint = "updated".to_string();
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &update).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    (fixture, deployment_id, installed, update)
+}
+
+async fn stored(fixture: &Fixture, deployment_id: &str) -> alien_manager::traits::DeploymentRecord {
+    fixture
+        .deployment_store
+        .get_deployment(&alien_manager::auth::Subject::system(), deployment_id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// D's setup was imported and applied (the deployment runs D), then a later resource of the same
+/// stack update fails and CloudFormation registers C's setup again. The deployment returns to
+/// C's setup and release, and D's own artifact registered again is still a no-op.
+#[tokio::test]
+async fn a_rollback_after_the_update_was_applied_returns_to_the_previous_setup() {
+    let (fixture, deployment_id, installed, update) = install_then_register_update().await;
+    let after_import = stored(&fixture, &deployment_id).await;
+    let previous = after_import
+        .runtime_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.previous_setup.clone())
+        .expect("the update records the setup before it");
+    let c_prepared = previous.prepared_stack.clone();
+    let update_release = update.release_id.clone().unwrap();
+
+    // The deployment applied D: it runs D's release, with D's prepared stack and no pending grant.
+    let d_prepared = stack_with_storage("assets").add_extra_storage("extras");
+    report_deployment(
+        &fixture,
+        &deployment_id,
+        DeploymentStatus::Running,
+        &update_release,
+        |metadata| {
+            metadata.setup_update_authorization = None;
+            metadata.prepared_stack = Some(d_prepared.clone());
+        },
+    )
+    .await;
+    let applied = stored(&fixture, &deployment_id).await;
+    assert_eq!(applied.status, "running");
+    assert_eq!(
+        applied.current_release_id.as_deref(),
+        Some(update_release.as_str())
+    );
+    assert!(applied
+        .stack_state
+        .as_ref()
+        .unwrap()
+        .resources
+        .contains_key("extras"));
+
+    // D's own artifact registered again changes nothing and keeps the way back.
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &update).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    assert!(stored(&fixture, &deployment_id)
+        .await
+        .runtime_metadata
+        .unwrap()
+        .previous_setup
+        .is_some());
+
+    // CloudFormation rolls back: C's properties are registered again.
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let after = stored(&fixture, &deployment_id).await;
+    assert_eq!(
+        after.current_release_id.as_deref(),
+        fixture.release_id.as_deref()
     );
     assert_eq!(
-        serde_json::to_value(&after.stack_state).unwrap(),
-        serde_json::to_value(&pending.stack_state).unwrap()
+        after.setup_fingerprint,
+        applied_setup_fingerprint(&installed)
+    );
+    assert_eq!(
+        after.status, "update-pending",
+        "the deployment deploys C again"
+    );
+    let metadata = after.runtime_metadata.as_ref().unwrap();
+    assert_eq!(metadata.prepared_stack.as_ref(), Some(&c_prepared));
+    assert!(metadata.previous_setup.is_none());
+    assert!(metadata.setup_update_authorization.is_none());
+    let resources = &after.stack_state.as_ref().unwrap().resources;
+    assert!(resources.contains_key("assets"));
+    assert!(
+        !resources.contains_key("extras"),
+        "D's frozen resource is no longer tracked"
+    );
+}
+
+fn applied_setup_fingerprint(request: &StackImportRequest) -> Option<String> {
+    Some(request.setup_fingerprint.clone())
+}
+
+/// While the deployment is still running the update (its apply is in flight), the rollback cannot
+/// be written under the running step: it is refused as retryable and nothing changes. Once the
+/// step finished, the same registration returns to the previous setup.
+#[tokio::test]
+async fn a_rollback_while_the_update_is_applying_waits_for_the_step() {
+    let (fixture, deployment_id, installed, update) = install_then_register_update().await;
+    let update_release = update.release_id.clone().unwrap();
+    report_deployment(
+        &fixture,
+        &deployment_id,
+        DeploymentStatus::Updating,
+        &update_release,
+        |metadata| metadata.setup_update_authorization = None,
+    )
+    .await;
+    let before = stored(&fixture, &deployment_id).await;
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::CONFLICT, "body = {json:#}");
+    let after = stored(&fixture, &deployment_id).await;
+    assert_eq!(after.runtime_metadata, before.runtime_metadata);
+    assert_eq!(after.current_release_id, before.current_release_id);
+
+    report_deployment(
+        &fixture,
+        &deployment_id,
+        DeploymentStatus::Running,
+        &update_release,
+        |_| {},
+    )
+    .await;
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let after = stored(&fixture, &deployment_id).await;
+    assert_eq!(
+        after.current_release_id.as_deref(),
+        fixture.release_id.as_deref()
+    );
+    assert!(!after.stack_state.unwrap().resources.contains_key("extras"));
+}
+
+/// A deployment that moved on to a later release is not rolled back past the code it runs, and
+/// a corrected update imports normally and becomes the new step.
+#[tokio::test]
+async fn a_rollback_after_a_later_release_is_not_accepted_and_a_corrected_update_imports() {
+    let (fixture, deployment_id, installed, update) = install_then_register_update().await;
+    report_deployment(
+        &fixture,
+        &deployment_id,
+        DeploymentStatus::Running,
+        "a-later-live-only-release",
+        |metadata| metadata.setup_update_authorization = None,
+    )
+    .await;
+    let before = stored(&fixture, &deployment_id).await;
+    let (status, _) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "a rollback must not downgrade past a later release"
+    );
+    let after = stored(&fixture, &deployment_id).await;
+    assert_eq!(after.current_release_id, before.current_release_id);
+    assert_eq!(after.runtime_metadata, before.runtime_metadata);
+
+    // A corrected update is a different artifact: it is imported, not a rollback.
+    report_deployment(
+        &fixture,
+        &deployment_id,
+        DeploymentStatus::Running,
+        update.release_id.as_deref().unwrap(),
+        |_| {},
+    )
+    .await;
+    let mut corrected = update.clone();
+    corrected.setup_fingerprint = "corrected".to_string();
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &corrected).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let metadata = stored(&fixture, &deployment_id)
+        .await
+        .runtime_metadata
+        .unwrap();
+    assert_eq!(
+        metadata
+            .previous_setup
+            .map(|previous| previous.update_setup_fingerprint),
+        Some("corrected".to_string())
     );
 }
 

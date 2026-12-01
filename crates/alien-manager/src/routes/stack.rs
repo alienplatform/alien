@@ -356,6 +356,94 @@ async fn stack_import_as(
         };
     // Decided before the target release's gates are resolved: a rollback delivers the installed
     // setup's resources only, which a gate shared with an added resource would contradict.
+    // A cloud stack that rolls back a setup update after its setup was imported registers the
+    // setup it had before. The deployment returns to that setup and its release.
+    if let Some(existing) = existing_deployment.as_ref().filter(|existing| {
+        existing.import_source.is_some()
+            && state.authz.can_import_setup(&subject, existing)
+            && previous_setup_to_restore(existing, &req).is_some()
+    }) {
+        if !(can_reconcile_after_import(existing) || existing.status == "update-pending") {
+            return AlienError::new(ErrorData::ImportedDeploymentConflict {
+                reason: format!(
+                    "Imported deployment '{}' is currently reconciling; retry setup after it reaches a stable state",
+                    existing.id
+                ),
+            })
+            .into_response();
+        }
+        let Some(previous) = previous_setup_to_restore(existing, &req) else {
+            return ErrorData::internal("previous setup disappeared").into_response();
+        };
+        let (runtime_metadata, stack_state) = match restore_previous_setup(existing, previous) {
+            Ok(restored) => restored,
+            Err(error) => return error.into_response(),
+        };
+        let Some(stack_settings) = existing.stack_settings.clone() else {
+            return ErrorData::internal("imported deployment is missing stack_settings")
+                .into_response();
+        };
+        tracing::info!(
+            deployment_id = %existing.id,
+            release_id = ?previous.release_id,
+            "Setup registration returns to the previous setup; deployment targets its release again"
+        );
+        let setup_metadata = merge_setup_metadata(&existing.setup_metadata, setup_metadata);
+        let setup_metadata =
+            record_installed_setup_lane(existing, &runtime_metadata, setup_metadata);
+        let params = UpdateImportedDeploymentParams {
+            stack_settings: stack_settings.clone(),
+            stack_state: stack_state.clone(),
+            environment_info: existing.environment_info.clone(),
+            runtime_metadata,
+            setup_metadata,
+            current_release_id: previous.release_id.clone(),
+            setup_lane: Some(SetupLane {
+                target: previous.setup_target.clone(),
+                fingerprint: previous.setup_fingerprint.clone(),
+                fingerprint_version: previous.setup_fingerprint_version,
+            }),
+            activation_status: None,
+            schedule_reconciliation: true,
+            expected_updated_at: existing.updated_at,
+            input_values: existing.input_values.clone(),
+        };
+        let update = if let Some(authority) = &verified {
+            if !authority.is_current() {
+                return ErrorData::forbidden("Verified setup authority expired during preparation")
+                    .into_response();
+            }
+            state
+                .deployment_store
+                .update_verified_setup_import(&subject, authority, params)
+                .await
+        } else {
+            state
+                .deployment_store
+                .update_imported_stack_state(&subject, &existing.id, params)
+                .await
+        };
+        let updated = match update {
+            Ok(updated) => updated,
+            Err(error) => return error.into_response(),
+        };
+        let (deployment_token, deployment_token_expires_at) =
+            match response_token(&state, &subject, &req, &updated).await {
+                Ok(token) => token,
+                Err(response) => return response,
+            };
+        return (
+            StatusCode::OK,
+            Json(StackImportResponse {
+                deployment_id: updated.id,
+                deployment_token,
+                deployment_token_expires_at,
+                stack_settings,
+                stack_state,
+            }),
+        )
+            .into_response();
+    }
     // A cloud stack that rolls a failed setup update back registers the setup it had before. The
     // installation is already that setup, so nothing is imported: refusing it would fail the
     // rollback and leave the customer's stack in a failed state.
@@ -1442,6 +1530,102 @@ fn is_rollback_to_installed_setup(existing: &DeploymentRecord, req: &StackImport
         && validate_import_handoff(req, baseline).is_ok()
 }
 
+/// The previous setup `req` returns to: the rollback of a setup update whose setup was already
+/// imported, whether its apply has not started, is in flight or has finished.
+///
+/// Accepted only for exactly the recorded previous setup (target, fingerprint and version), never
+/// for the update's own artifact, only while the deployment still runs the release from before
+/// the update or the one the update was registered with, and only when the row's lane is one of
+/// those two setups, so any other setup change since the update (which replaces or clears the
+/// record) refuses it. The request must also deliver exactly the previous prepared stack's
+/// setup-owned resources.
+fn previous_setup_to_restore<'a>(
+    existing: &'a DeploymentRecord,
+    req: &StackImportRequest,
+) -> Option<&'a alien_core::PreviousSetup> {
+    let previous = existing
+        .runtime_metadata
+        .as_ref()?
+        .previous_setup
+        .as_ref()?;
+    let version = req.setup_fingerprint_version;
+    let row_fingerprint = existing.setup_fingerprint.as_deref()?;
+    let current_release = existing.current_release_id.as_deref()?;
+    (req.setup_target == previous.setup_target
+        && req.setup_fingerprint == previous.setup_fingerprint
+        && version == previous.setup_fingerprint_version
+        && req.setup_fingerprint != previous.update_setup_fingerprint
+        && existing.setup_target.as_deref() == Some(previous.setup_target.as_str())
+        && existing.setup_fingerprint_version == Some(version)
+        && (row_fingerprint == previous.setup_fingerprint
+            || row_fingerprint == previous.update_setup_fingerprint)
+        && (current_release == previous.update_release_id
+            || previous.release_id.as_deref() == Some(current_release))
+        && validate_import_handoff(req, &previous.prepared_stack).is_ok())
+    .then_some(previous)
+}
+
+/// The runtime metadata and stack state of a deployment returned to its previous setup. Live
+/// resource state stays as it is; the previous setup's frozen resources replace the update's.
+fn restore_previous_setup(
+    existing: &DeploymentRecord,
+    previous: &alien_core::PreviousSetup,
+) -> crate::error::Result<(RuntimeMetadata, StackState)> {
+    let mut metadata = existing.runtime_metadata.clone().unwrap_or_default();
+    metadata.prepared_stack = Some(previous.prepared_stack.clone());
+    metadata.persisted_gate_answers = previous.persisted_gate_answers.clone();
+    metadata.pending_prepared_stack = None;
+    metadata.pending_prepared_release_id = None;
+    metadata.setup_update_authorization = None;
+    metadata.previous_setup = None;
+    let mut stack_state = existing.stack_state.clone().ok_or_else(|| {
+        AlienError::new(ErrorData::ImportedDeploymentConflict {
+            reason: format!("Imported deployment '{}' has no stack state", existing.id),
+        })
+    })?;
+    stack_state
+        .resources
+        .retain(|_, resource| resource.lifecycle != Some(ResourceLifecycle::Frozen));
+    for (id, value) in &previous.frozen_resources {
+        let resource = serde_json::from_value(value.clone()).map_err(|error| {
+            AlienError::new(ErrorData::InternalError {
+                message: format!("Recorded setup resource '{id}' is unreadable: {error}"),
+            })
+        })?;
+        stack_state.resources.insert(id.clone(), resource);
+    }
+    Ok((metadata, stack_state))
+}
+
+/// What a setup update over `existing` keeps so its rollback can return to the setup before it.
+fn previous_setup_before_update(
+    existing: &DeploymentRecord,
+    baseline: &Stack,
+    release_id: &str,
+    req: &StackImportRequest,
+    persisted_gate_answers: alien_core::GateAnswers,
+) -> Option<alien_core::PreviousSetup> {
+    let frozen_resources = existing
+        .stack_state
+        .as_ref()?
+        .resources
+        .iter()
+        .filter(|(_, resource)| resource.lifecycle == Some(ResourceLifecycle::Frozen))
+        .map(|(id, resource)| Some((id.clone(), serde_json::to_value(resource).ok()?)))
+        .collect::<Option<_>>()?;
+    Some(alien_core::PreviousSetup {
+        setup_target: existing.setup_target.clone()?,
+        setup_fingerprint: existing.setup_fingerprint.clone()?,
+        setup_fingerprint_version: existing.setup_fingerprint_version?,
+        release_id: existing.current_release_id.clone(),
+        update_release_id: release_id.to_string(),
+        update_setup_fingerprint: req.setup_fingerprint.clone(),
+        prepared_stack: baseline.clone(),
+        frozen_resources,
+        persisted_gate_answers,
+    })
+}
+
 const INSTALLED_SETUP_FINGERPRINT: &str = "installedSetupFingerprint";
 const INSTALLED_SETUP_FINGERPRINT_VERSION: &str = "installedSetupFingerprintVersion";
 
@@ -1830,6 +2014,7 @@ fn reimport_runtime_metadata(
     imported_gate_answers: alien_core::GateAnswers,
 ) -> crate::error::Result<RuntimeMetadata> {
     let mut metadata = existing.runtime_metadata.clone().unwrap_or_default();
+    let answers_before = metadata.persisted_gate_answers.clone();
     if metadata.automatic_setup {
         metadata
             .persisted_gate_answers
@@ -1880,6 +2065,30 @@ fn reimport_runtime_metadata(
             setup_fingerprint: req.setup_fingerprint.clone(),
             setup_fingerprint_version: req.setup_fingerprint_version,
         });
+    let pending_before = existing
+        .runtime_metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.setup_update_authorization.is_some());
+    metadata.previous_setup = if metadata.setup_update_authorization.is_none() {
+        // The same artifact registered again keeps the record; any other registration is a new
+        // step that replaces it, so only one step back is ever possible.
+        existing
+            .setup_fingerprint
+            .as_deref()
+            .is_some_and(|fingerprint| fingerprint == req.setup_fingerprint)
+            .then(|| metadata.previous_setup.take())
+            .flatten()
+    } else if pending_before {
+        // A corrected update registered while one is pending still returns to the setup the
+        // installation ran before either.
+        metadata.previous_setup.take().map(|mut previous| {
+            previous.update_release_id = release_id.to_string();
+            previous.update_setup_fingerprint = req.setup_fingerprint.clone();
+            previous
+        })
+    } else {
+        previous_setup_before_update(existing, baseline_stack, release_id, req, answers_before)
+    };
     Ok(metadata)
 }
 
@@ -3136,6 +3345,153 @@ mod setup_update_authorization_tests {
             .unwrap()
             .setup_update_authorization = None;
         assert!(!is_rollback_to_installed_setup(&existing, &rollback));
+    }
+
+    fn previous_setup_record() -> (DeploymentRecord, StackImportRequest) {
+        let baseline = stack("worker", "data");
+        let mut existing = record(baseline.clone());
+        // A hosted control plane's record: no setup metadata, the row lane is replaced when the update is
+        // applied.
+        existing.setup_metadata = None;
+        existing.setup_fingerprint = Some("new-artifact".into());
+        existing.current_release_id = Some("update-release".into());
+        existing.runtime_metadata.as_mut().unwrap().previous_setup =
+            Some(alien_core::PreviousSetup {
+                setup_target: "target".into(),
+                setup_fingerprint: "old-artifact".into(),
+                setup_fingerprint_version: 1,
+                release_id: Some("old-release".into()),
+                update_release_id: "update-release".into(),
+                update_setup_fingerprint: "new-artifact".into(),
+                prepared_stack: baseline,
+                frozen_resources: Default::default(),
+                persisted_gate_answers: Default::default(),
+            });
+        let mut rollback = request();
+        rollback.setup_fingerprint = "old-artifact".into();
+        rollback.resources = vec![ImportedResource {
+            id: "data".into(),
+            resource_type: Storage::RESOURCE_TYPE,
+            import_data: serde_json::json!({}),
+        }];
+        (existing, rollback)
+    }
+
+    /// The previous setup is accepted after its update was applied and while it is applying, from a
+    /// record that carries no setup metadata, and nothing else is.
+    #[test]
+    fn a_rollback_after_apply_is_recognised_only_for_the_exact_previous_setup() {
+        let (existing, rollback) = previous_setup_record();
+        assert!(previous_setup_to_restore(&existing, &rollback).is_some());
+
+        // Still applying on the platform: the row lane and release are still the previous ones.
+        let mut applying = existing.clone();
+        applying.setup_fingerprint = Some("old-artifact".into());
+        applying.current_release_id = Some("old-release".into());
+        assert!(previous_setup_to_restore(&applying, &rollback).is_some());
+
+        // The update's own artifact is imported, not rolled back to.
+        let mut update = rollback.clone();
+        update.setup_fingerprint = "new-artifact".into();
+        assert!(previous_setup_to_restore(&existing, &update).is_none());
+
+        // A different older setup, a corrected update, another lane or version.
+        for (name, edit) in [
+            (
+                "older",
+                (|r: &mut StackImportRequest| r.setup_fingerprint = "older".into())
+                    as fn(&mut StackImportRequest),
+            ),
+            ("target", |r| r.setup_target = "other".into()),
+            ("version", |r| r.setup_fingerprint_version = 2),
+            ("missing resource", |r| r.resources.clear()),
+            ("extra resource", |r| {
+                r.resources.push(ImportedResource {
+                    id: "files".into(),
+                    resource_type: Storage::RESOURCE_TYPE,
+                    import_data: serde_json::json!({}),
+                })
+            }),
+        ] {
+            let mut other = rollback.clone();
+            edit(&mut other);
+            assert!(
+                previous_setup_to_restore(&existing, &other).is_none(),
+                "{name}"
+            );
+        }
+
+        // The deployment moved on to a later release.
+        let mut later = existing.clone();
+        later.current_release_id = Some("later-release".into());
+        assert!(previous_setup_to_restore(&later, &rollback).is_none());
+
+        // Another setup change since the update replaced the row lane.
+        let mut changed = existing.clone();
+        changed.setup_fingerprint = Some("third-artifact".into());
+        assert!(previous_setup_to_restore(&changed, &rollback).is_none());
+
+        // No record of a previous setup (installs from before it was kept).
+        let mut none = existing.clone();
+        none.runtime_metadata.as_mut().unwrap().previous_setup = None;
+        assert!(previous_setup_to_restore(&none, &rollback).is_none());
+    }
+
+    #[test]
+    fn restoring_the_previous_setup_replaces_the_updates_frozen_state() {
+        let (mut existing, _) = previous_setup_record();
+        let mut state = StackState::new(Platform::Aws);
+        for (id, lifecycle) in [
+            ("data", ResourceLifecycle::Frozen),
+            ("added", ResourceLifecycle::Frozen),
+            ("worker", ResourceLifecycle::Live),
+        ] {
+            let mut resource = alien_core::StackResourceState::new_pending(
+                "storage".into(),
+                alien_core::Resource::new(Storage::new(id.to_string()).build()),
+                Some(lifecycle),
+                Vec::new(),
+            );
+            resource.status = ResourceStatus::Running;
+            state.resources.insert(id.to_string(), resource);
+        }
+        let mut original = state.resources["data"].clone();
+        original.status = ResourceStatus::Provisioning;
+        existing
+            .runtime_metadata
+            .as_mut()
+            .unwrap()
+            .previous_setup
+            .as_mut()
+            .unwrap()
+            .frozen_resources
+            .insert("data".into(), serde_json::to_value(&original).unwrap());
+        existing.stack_state = Some(state);
+        existing
+            .runtime_metadata
+            .as_mut()
+            .unwrap()
+            .pending_prepared_release_id = Some("update-release".into());
+        let previous = existing
+            .runtime_metadata
+            .as_ref()
+            .unwrap()
+            .previous_setup
+            .clone()
+            .unwrap();
+        let (metadata, restored) = restore_previous_setup(&existing, &previous).unwrap();
+        assert!(metadata.previous_setup.is_none());
+        assert!(metadata.pending_prepared_release_id.is_none());
+        assert_eq!(
+            metadata.prepared_stack.as_ref(),
+            Some(&previous.prepared_stack)
+        );
+        assert!(!restored.resources.contains_key("added"));
+        assert!(restored.resources.contains_key("worker"));
+        assert_eq!(
+            restored.resources["data"].status,
+            ResourceStatus::Provisioning
+        );
     }
 
     #[test]
