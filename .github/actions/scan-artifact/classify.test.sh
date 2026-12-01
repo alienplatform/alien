@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tests classify.sh on saved TruffleHog JSON findings:
-# each status (verified, unknown, unverified) in a text file, an ELF executable and an archive.
+# each status (verified, unknown, unverified) in a text file, an ELF executable and an archive,
+# and archives looked inside with a stand-in for TruffleHog.
 set -euo pipefail
 classify="$(cd "$(dirname "$0")" && pwd)/classify.sh"
 tmp="$(mktemp -d)"
@@ -43,6 +44,54 @@ check "executable warning plus text finding fails" 1 "$(finding unverified "$tmp
 $(finding unverified "$tmp/config.env")"
 
 grep -q "status=unverified (executable)" "$tmp/warnings" || { echo "FAIL warning line format"; failures=$((failures + 1)); }
+
+# Archives. A stand-in for TruffleHog reports an unverified Box finding for every file under the
+# scanned directory that contains "box" (also inside gzip), which is how the real scan sees a packed binary.
+cat > "$tmp/fake-trufflehog" <<'STUB'
+#!/usr/bin/env bash
+dir="$2" found=0
+while IFS= read -r f; do
+  # Like the real scan, it looks inside gzip files too.
+  if grep -qa box "$f" || { gzip -t "$f" 2>/dev/null && gzip -dc "$f" | grep -qa box; }; then
+    printf '{"DetectorName":"Box","Verified":false,"Raw":"rawvalue-sentinel","SourceMetadata":{"Data":{"Filesystem":{"file":"%s","line":1}}}}\n' "$f"
+    found=1
+  fi
+done < <(find "$dir" -type f)
+[ "$found" -eq 1 ] && exit 183
+exit 0
+STUB
+chmod +x "$tmp/fake-trufflehog"
+
+mkarchive() { # name, then files to pack from $tmp/pack (relative)
+  local name="$1"; shift
+  (cd "$tmp/pack" && tar -czf "$tmp/$name" "$@")
+}
+mkdir -p "$tmp/pack"
+cp "$tmp/app" "$tmp/pack/app"
+cp "$tmp/config.env" "$tmp/pack/config.env"
+printf 'nothing to see\n' > "$tmp/pack/plain.txt"
+mkarchive bin.tgz app
+mkarchive text.tgz config.env
+mkarchive clean.tgz plain.txt
+cp "$tmp/bin.tgz" "$tmp/pack/inner.tgz"
+mkarchive nested.tgz inner.tgz
+mkdir -p "$tmp/pack/sub"
+printf 'box 0123456789abcdef0123456789abcdef\n' > "$tmp/pack/escape.txt"
+(cd "$tmp/pack/sub" && tar -czPf "$tmp/escape.tgz" ../escape.txt)
+
+export TRUFFLEHOG_BIN="$tmp/fake-trufflehog"
+check "unverified in an archive of an executable warns" 0 "$(finding unverified "$tmp/bin.tgz")"
+grep -q "bin.tgz!app" "$tmp/warnings" || { echo "FAIL archive warning names the member"; failures=$((failures + 1)); }
+check "unknown in an archive of an executable warns" 0 "$(finding unknown "$tmp/bin.tgz")"
+check "unverified in an archive of a text file fails" 1 "$(finding unverified "$tmp/text.tgz")"
+check "verified in an archive fails without a rescan" 1 "$(finding verified "$tmp/bin.tgz")"
+check "archive whose contents show nothing fails" 1 "$(finding unverified "$tmp/clean.tgz")"
+check "nested archive of an executable warns" 0 "$(finding unverified "$tmp/nested.tgz")"
+check "archive with a .. member fails" 1 "$(finding unverified "$tmp/escape.tgz")"
+check "unextractable archive fails" 1 "$(finding unverified "$tmp/bundle.zip")"
+ARCHIVE_MAX_BYTES=10 check "archive over the size cap fails" 1 "$(finding unverified "$tmp/bin.tgz")"
+unset TRUFFLEHOG_BIN
+check "archive fails when no rescan is possible" 1 "$(finding unverified "$tmp/bin.tgz")"
 
 [ "$failures" -eq 0 ] || { echo "$failures failed"; exit 1; }
 echo "all passed"
