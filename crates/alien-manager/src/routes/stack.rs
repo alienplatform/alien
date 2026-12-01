@@ -392,10 +392,11 @@ async fn stack_import_as(
             Ok(values) => values,
             Err(error) => return error.into_response(),
         };
-        let (runtime_metadata, stack_state) = match restore_previous_setup(existing, previous) {
-            Ok(restored) => restored,
-            Err(error) => return error.into_response(),
-        };
+        let (runtime_metadata, stack_state) =
+            match restore_previous_setup(existing, previous, restore_request_digest(&req)) {
+                Ok(restored) => restored,
+                Err(error) => return error.into_response(),
+            };
         let Some(stack_settings) = existing.stack_settings.clone() else {
             return ErrorData::internal("imported deployment is missing stack_settings")
                 .into_response();
@@ -1664,6 +1665,20 @@ fn previous_setup_is_fresh(previous: &alien_core::PreviousSetup) -> bool {
     chrono::Utc::now() - previous.recorded_at <= PREVIOUS_SETUP_WINDOW
 }
 
+/// Hash of what a registration asks for, so a resend of the request the restore accepted is told
+/// from a fresh registration that changes inputs or settings. Values are hashed, never stored.
+fn restore_request_digest(req: &StackImportRequest) -> String {
+    let request = serde_json::json!({
+        "setupTarget": req.setup_target,
+        "setupFingerprint": req.setup_fingerprint,
+        "setupFingerprintVersion": req.setup_fingerprint_version,
+        "releaseId": req.release_id,
+        "inputValues": req.input_values,
+        "stackSettings": req.stack_settings,
+    });
+    format!("{:x}", Sha256::digest(canonical_json(&request).as_bytes()))
+}
+
 /// Whether `req` is the registration of the setup the deployment was returned to, which is still
 /// what it runs: the same setup artifact, the release it ran, no update pending, and exactly the
 /// setup-owned resources of its prepared stack. Only within the same window as the restore.
@@ -1683,10 +1698,7 @@ fn restored_setup_registered_again(existing: &DeploymentRecord, req: &StackImpor
         && existing.setup_fingerprint.as_deref() == Some(previous.setup_fingerprint.as_str())
         && existing.setup_fingerprint_version == Some(previous.setup_fingerprint_version)
         && existing.current_release_id.as_deref() == previous.release_id.as_deref()
-        && req
-            .release_id
-            .as_deref()
-            .is_none_or(|release| Some(release) == previous.release_id.as_deref())
+        && previous.restored_request_digest.as_deref() == Some(restore_request_digest(req).as_str())
         && metadata
             .prepared_stack
             .as_ref()
@@ -1741,6 +1753,7 @@ fn update_setup_was_imported(
 fn restore_previous_setup(
     existing: &DeploymentRecord,
     previous: &alien_core::PreviousSetup,
+    request_digest: String,
 ) -> crate::error::Result<(RuntimeMetadata, StackState)> {
     let mut metadata = existing.runtime_metadata.clone().unwrap_or_default();
     metadata.prepared_stack = Some(previous.prepared_stack.clone());
@@ -1751,6 +1764,7 @@ fn restore_previous_setup(
     // Kept, marked, so the same registration sent again is recognised.
     metadata.previous_setup = Some(alien_core::PreviousSetup {
         restored: true,
+        restored_request_digest: Some(request_digest),
         ..previous.clone()
     });
     let mut stack_state = existing.stack_state.clone().ok_or_else(|| {
@@ -1800,6 +1814,7 @@ fn previous_setup_before_update(
         persisted_gate_answers,
         recorded_at: chrono::Utc::now(),
         restored: false,
+        restored_request_digest: None,
     })
 }
 
@@ -3610,6 +3625,7 @@ mod setup_update_authorization_tests {
                 persisted_gate_answers: Default::default(),
                 recorded_at: chrono::Utc::now(),
                 restored: false,
+                restored_request_digest: None,
             });
         let mut rollback = request();
         rollback.setup_fingerprint = "old-artifact".into();
@@ -3768,7 +3784,8 @@ mod setup_update_authorization_tests {
             .previous_setup
             .clone()
             .unwrap();
-        let (metadata, restored) = restore_previous_setup(&existing, &previous).unwrap();
+        let (metadata, restored) =
+            restore_previous_setup(&existing, &previous, "digest".into()).unwrap();
         assert!(metadata.previous_setup.as_ref().is_some_and(|p| p.restored));
         assert!(metadata.pending_prepared_release_id.is_none());
         assert_eq!(

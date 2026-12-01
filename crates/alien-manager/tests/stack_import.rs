@@ -5975,6 +5975,65 @@ async fn a_rollback_registered_twice_is_never_refused() {
     assert!(!after.stack_state.unwrap().resources.contains_key("extras"));
 }
 
+/// A resend is recognised only as the same request: the restore accepts the update's release id,
+/// so the resend carrying it is accepted too, and writes nothing.
+#[tokio::test]
+async fn a_rollback_sent_with_the_updates_release_is_accepted_again_unchanged() {
+    let (fixture, deployment_id, installed, update) = install_then_register_update().await;
+    let mut rollback = installed.clone();
+    rollback.release_id = update.release_id.clone();
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &rollback).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let restored = stored(&fixture, &deployment_id).await;
+    report_deployment(
+        &fixture,
+        &deployment_id,
+        DeploymentStatus::Running,
+        restored.current_release_id.as_deref().unwrap(),
+        |_| {},
+    )
+    .await;
+    let settled = stored(&fixture, &deployment_id).await;
+
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &rollback).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let after = stored(&fixture, &deployment_id).await;
+    assert_eq!(after.updated_at, settled.updated_at, "nothing was written");
+    assert_eq!(after.current_release_id, settled.current_release_id);
+}
+
+/// After a restore, a registration of the same artifact that changes an ordinary input or a
+/// stack setting is a new registration: its change is saved, not dropped as a resend.
+#[tokio::test]
+async fn a_registration_after_a_restore_that_changes_settings_is_saved() {
+    let (fixture, deployment_id, installed, _update) = install_then_register_update().await;
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let restored = stored(&fixture, &deployment_id).await;
+    report_deployment(
+        &fixture,
+        &deployment_id,
+        DeploymentStatus::Running,
+        restored.current_release_id.as_deref().unwrap(),
+        |_| {},
+    )
+    .await;
+
+    let mut changed = installed.clone();
+    changed.release_id = restored.current_release_id.clone();
+    changed.stack_settings.updates = alien_core::UpdatesMode::ApprovalRequired;
+    changed
+        .input_values
+        .insert("note".to_string(), serde_json::json!("changed"));
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &changed).await;
+    // Not short-circuited as a resend: it takes the normal import path, whatever that decides.
+    let after = stored(&fixture, &deployment_id).await;
+    let saved = status == StatusCode::OK
+        && after.stack_settings.as_ref().map(|s| s.updates)
+            == Some(alien_core::UpdatesMode::ApprovalRequired);
+    assert!(saved, "status {status}, body = {json:#}");
+}
+
 /// The way back is kept only while a CloudFormation rollback can still be running, and only
 /// with the release the deployment ran: otherwise the rollback is refused as before.
 #[tokio::test]

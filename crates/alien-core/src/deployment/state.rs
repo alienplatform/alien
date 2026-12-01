@@ -81,6 +81,10 @@ pub struct PreviousSetup {
     /// again is recognised instead of refused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restored: bool,
+    /// Hash of the registration request the restore accepted (setup, release, input values and
+    /// stack settings). Only an identical request is treated as a resend; no values are stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_request_digest: Option<String>,
 }
 
 /// A setup report the manager declined, for display next to the waiting update.
