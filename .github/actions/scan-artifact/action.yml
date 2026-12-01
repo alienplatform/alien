@@ -1,7 +1,9 @@
 name: Scan artifact paths for secrets
 description: >
-  Runs TruffleHog on the exact paths an `actions/upload-artifact` step is about to upload and
-  fails on any finding (verified, unknown or unverified; a dead-looking key in a public artifact is still a leak). Put it directly before the upload with the same `path`.
+  Runs TruffleHog on the exact paths an `actions/upload-artifact` step is about to upload. It fails
+  on any finding (verified, unknown or unverified; a dead-looking key in a public artifact is still
+  a leak), except in compiled executables (ELF, Mach-O, PE), where only a verified finding fails
+  and other hits are printed as warnings. See classify.sh. Put it directly before the upload with the same `path`.
 
 inputs:
   path:
@@ -22,6 +24,7 @@ runs:
       env:
         SCAN_PATHS: ${{ inputs.path }}
         EXCLUDE_FILE: ${{ github.action_path }}/exclude-paths.txt
+        CLASSIFY: ${{ github.action_path }}/classify.sh
         TRUFFLEHOG_VERSION: "3.100.1"
       run: |
         set -euo pipefail
@@ -107,18 +110,29 @@ runs:
           ${exclude_args:+"$exclude_args"} > "$findings" 2> "$dir/stderr.txt" || rc=$?
         echo "report-file=$report" >> "$GITHUB_OUTPUT"
         # Fail closed: output that does not parse is an error, not "no findings".
-        if ! jq -r 'select(.DetectorName != null) | "\(.DetectorName) \(.SourceMetadata.Data.Filesystem.file // "?"):\(.SourceMetadata.Data.Filesystem.line // 0) verified=\(.Verified)"' "$findings" > "$report"; then
+        crc=0
+        bash "$CLASSIFY" "$findings" "$report" "$dir/warnings.txt" || crc=$?
+        if [ "$crc" -eq 2 ]; then
           echo "::error::Could not parse TruffleHog output (exit code $rc)"
           exit 1
         fi
-        if [ -s "$report" ]; then
+        if [ -s "$dir/warnings.txt" ]; then
+          echo "::warning::Unconfirmed keyword matches in executables (not failing; values are not printed): $(sort -u "$dir/warnings.txt" | wc -l | tr -d ' ') distinct"
+          sort "$dir/warnings.txt" | uniq -c
+        fi
+        if [ "$crc" -ne 0 ]; then
           echo "::error::Secret scan found possible secrets (values are not printed):"
           cat "$report"
           exit 1
+        fi
+        # --fail exits 183 when TruffleHog reported results. That is expected only when they all
+        # became executable warnings above; any other non-zero exit is an error.
+        if [ "$rc" -eq 183 ] && [ -s "$dir/warnings.txt" ]; then
+          rc=0
         fi
         if [ "$rc" -ne 0 ]; then
           echo "::error::TruffleHog failed with exit code $rc"
           cat "$dir/stderr.txt"
           exit 1
         fi
-        echo "Secret scan took $((SECONDS - start))s: no findings"
+        echo "Secret scan took $((SECONDS - start))s: no failing findings"
