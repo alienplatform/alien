@@ -214,6 +214,7 @@ impl DynamoDbClient {
                 ErrorData::RemoteAccessDenied {
                     resource_type: "Table".into(),
                     resource_name: resource.into(),
+                    message: "permission denied".to_string(),
                 }
             }
             // Throttling
@@ -252,6 +253,7 @@ impl DynamoDbClient {
                 StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => ErrorData::RemoteAccessDenied {
                     resource_type: "Table".into(),
                     resource_name: resource.into(),
+                    message: "permission denied".to_string(),
                 },
                 StatusCode::TOO_MANY_REQUESTS => ErrorData::RateLimitExceeded { message },
                 StatusCode::SERVICE_UNAVAILABLE

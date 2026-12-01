@@ -462,6 +462,7 @@ mod tests {
                 alien_gcp_clients::ErrorData::RemoteAccessDenied {
                     resource_type: "QuotaMetric".into(),
                     resource_name: ACCOUNT_METRIC.into(),
+                    message: "permission denied".to_string(),
                 },
             ))
         });
@@ -637,6 +638,7 @@ mod tests {
                     alien_gcp_clients::ErrorData::RemoteAccessDenied {
                         resource_type: "ServiceAccount".into(),
                         resource_name: "test".into(),
+                        message: "permission denied".to_string(),
                     },
                 ))
             });
@@ -647,6 +649,7 @@ mod tests {
                 alien_gcp_clients::ErrorData::RemoteAccessDenied {
                     resource_type: "QuotaMetric".into(),
                     resource_name: ACCOUNT_METRIC.into(),
+                    message: "permission denied".to_string(),
                 },
             ))
         });
@@ -667,6 +670,7 @@ mod tests {
                     alien_gcp_clients::ErrorData::RemoteAccessDenied {
                         resource_type: "ServiceAccount".into(),
                         resource_name: "test".into(),
+                        message: "permission denied".to_string(),
                     },
                 ))
             });

@@ -203,6 +203,7 @@ mod tests {
                 Err(AlienError::new(CloudError::RemoteAccessDenied {
                     resource_type: "Bucket".into(),
                     resource_name: bucket.to_string(),
+                    message: "permission denied".to_string(),
                 }))
             });
         delete_all(&denied, "p-sandbox-bundles", "agents")
@@ -237,6 +238,7 @@ mod tests {
                 Err(AlienError::new(CloudError::RemoteAccessDenied {
                     resource_type: "Bucket".into(),
                     resource_name: bucket.to_string(),
+                    message: "permission denied".to_string(),
                 }))
             });
         write(&s3, &bundle, None, "agents")
@@ -248,6 +250,7 @@ mod tests {
             Err(AlienError::new(CloudError::RemoteAccessDenied {
                 resource_type: "Object".into(),
                 resource_name: request.key.clone(),
+                message: "permission denied".to_string(),
             }))
         });
         refused.expect_list_objects_v2().never();
@@ -323,6 +326,7 @@ mod tests {
                         Err(AlienError::new(CloudError::RemoteAccessDenied {
                             resource_type: "Bucket".into(),
                             resource_name: bucket.to_string(),
+                            message: "permission denied".to_string(),
                         }))
                     } else {
                         Ok(DeleteObjectsOutput {

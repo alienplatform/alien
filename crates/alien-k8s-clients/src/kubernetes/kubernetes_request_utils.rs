@@ -44,6 +44,7 @@ pub fn map_kubernetes_error(
         403 | 401 => ErrorData::RemoteAccessDenied {
             resource_type,
             resource_name,
+            message: "permission denied".to_string(),
         },
         400 => ErrorData::InvalidInput {
             message: format!("Invalid Kubernetes API request: {}", response_text),

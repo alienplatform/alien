@@ -220,6 +220,7 @@ fn denied() -> AlienError<CloudError> {
     AlienError::new(CloudError::RemoteAccessDenied {
         resource_type: "Bucket".into(),
         resource_name: "physical-bucket".into(),
+        message: "permission denied".to_string(),
     })
 }
 

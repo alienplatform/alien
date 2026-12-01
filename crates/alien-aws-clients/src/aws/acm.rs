@@ -272,6 +272,7 @@ impl AcmClient {
                 ErrorData::RemoteAccessDenied {
                     resource_type: "Certificate".into(),
                     resource_name: resource.into(),
+                    message: "permission denied".to_string(),
                 }
             }
             "ResourceNotFoundException" => ErrorData::RemoteResourceNotFound {
@@ -296,6 +297,7 @@ impl AcmClient {
                 StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => ErrorData::RemoteAccessDenied {
                     resource_type: "Certificate".into(),
                     resource_name: resource.into(),
+                    message: "permission denied".to_string(),
                 },
                 StatusCode::TOO_MANY_REQUESTS => ErrorData::RateLimitExceeded { message },
                 StatusCode::SERVICE_UNAVAILABLE

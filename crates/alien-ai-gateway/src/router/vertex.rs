@@ -241,10 +241,12 @@ pub(crate) async fn proxy_vertex_embeddings(
                 if tokens > 0 {
                     response
                         .extensions_mut()
-                        .insert(crate::usage::SpentBeforeFailure(crate::usage::AiTokenUsage {
-                            input_tokens: Some(tokens),
-                            ..Default::default()
-                        }));
+                        .insert(crate::usage::SpentBeforeFailure(
+                            crate::usage::AiTokenUsage {
+                                input_tokens: Some(tokens),
+                                ..Default::default()
+                            },
+                        ));
                 }
                 return Ok(response);
             }

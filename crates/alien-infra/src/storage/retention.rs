@@ -1119,6 +1119,7 @@ mod tests {
                         Err(AlienError::new(ClientError::RemoteAccessDenied {
                             resource_type: "bucket".into(),
                             resource_name: "owned-data".into(),
+                            message: "permission denied".to_string(),
                         }))
                     } else {
                         Ok(patch)
@@ -1239,6 +1240,7 @@ mod tests {
                         ClientError::RemoteAccessDenied {
                             resource_type: "bucket".into(),
                             resource_name: "owned-data".into(),
+                            message: "permission denied".to_string(),
                         }
                     }))
                 });

@@ -338,7 +338,10 @@ pub fn compile(
                         .get_or_insert_with(Default::default)
                         .entry("ArnEquals".to_string())
                         .or_default()
-                        .insert("ecs:cluster".to_string(), AwsConditionValue::String(cluster));
+                        .insert(
+                            "ecs:cluster".to_string(),
+                            AwsConditionValue::String(cluster),
+                        );
                 }
                 compiled.push(AwsStatement {
                     actions: vec![action.clone()],

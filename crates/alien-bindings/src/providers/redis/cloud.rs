@@ -471,6 +471,7 @@ mod tests {
                     alien_client_core::ErrorData::RemoteAccessDenied {
                         resource_type: "token".to_string(),
                         resource_name: "default".to_string(),
+                        message: "permission denied".to_string(),
                     },
                 ))
             });

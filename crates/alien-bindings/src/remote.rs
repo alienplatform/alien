@@ -1035,7 +1035,7 @@ fn validate_aws_remote_client_config(
 }
 
 fn validate_gcp_remote_client_config(config: &alien_core::GcpClientConfig) -> Result<()> {
-    let alien_core::GcpCredentials::AccessToken { token } = &config.credentials else {
+    let alien_core::GcpCredentials::AccessToken { token, .. } = &config.credentials else {
         return Err(invalid_remote_lease(
             "GCP",
             "one access token without service endpoint overrides is required",

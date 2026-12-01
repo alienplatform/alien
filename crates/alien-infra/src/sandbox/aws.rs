@@ -6319,6 +6319,7 @@ mod tests {
                 alien_client_core::ErrorData::RemoteAccessDenied {
                     resource_type: "secret".into(),
                     resource_name: "test-sandbox-egress-replica-secret".into(),
+                    message: "permission denied".to_string(),
                 },
             ))
         }
@@ -7338,6 +7339,7 @@ mod tests {
                 Err(AlienError::new(CloudClientErrorData::RemoteAccessDenied {
                     resource_type: "microvm-image-version".to_string(),
                     resource_name: "1.0".to_string(),
+                    message: "permission denied".to_string(),
                 }))
             });
         client.expect_delete_microvm_image_version().never();

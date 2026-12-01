@@ -98,12 +98,13 @@ impl Credentials {
                 .context(unavailable("load upstream CA"))?;
         }
         // Workspace feature unification may enable more than one TLS provider.
-        let mut config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()
-            .into_alien_error()
-            .context(unavailable("configure upstream TLS versions"))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let mut config =
+            ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .into_alien_error()
+                .context(unavailable("configure upstream TLS versions"))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Self {
             seed,
@@ -196,17 +197,18 @@ impl Credentials {
             .signed_by(&key, &issuer)
             .into_alien_error()
             .context(unavailable("sign leaf certificate"))?;
-        let mut config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()
-            .into_alien_error()
-            .context(unavailable("configure guest TLS versions"))?
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.der().clone()],
-                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-            )
-            .into_alien_error()
-            .context(unavailable("configure guest TLS"))?;
+        let mut config =
+            ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .into_alien_error()
+                .context(unavailable("configure guest TLS versions"))?
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.der().clone()],
+                    PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+                )
+                .into_alien_error()
+                .context(unavailable("configure guest TLS"))?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let config = Arc::new(config);
         self.certificates.insert(cache_key, config.clone());

@@ -377,7 +377,9 @@ async fn a_linked_tunnel_carries_websocket_and_other_protocols_to_the_link_only(
     let logs = docker(&["logs", "alien-sbx-gw-links-b"]);
     eprintln!("gateway log:\n{logs}");
     assert!(
-        logs.contains(r#""host":"relay-api.svc","port":9000,"link":"relay-api","decision":"allow""#),
+        logs.contains(
+            r#""host":"relay-api.svc","port":9000,"link":"relay-api","decision":"allow""#
+        ),
         "the gateway logs the linked tunnel: {logs}"
     );
     manager.reap(sandbox).await.expect("reap");

@@ -176,6 +176,7 @@ impl CloudFormationClient {
             | "SignatureDoesNotMatch" => ErrorData::RemoteAccessDenied {
                 resource_type: "CloudFormation Stack".into(),
                 resource_name: resource_name.into(),
+                message: "permission denied".to_string(),
             },
             "Throttling" | "ThrottlingException" | "RequestLimitExceeded" => {
                 ErrorData::RateLimitExceeded { message }
@@ -208,6 +209,7 @@ impl CloudFormationClient {
                 StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => ErrorData::RemoteAccessDenied {
                     resource_type: "CloudFormation Stack".into(),
                     resource_name: resource_name.into(),
+                    message: "permission denied".to_string(),
                 },
                 StatusCode::TOO_MANY_REQUESTS => ErrorData::RateLimitExceeded { message },
                 StatusCode::SERVICE_UNAVAILABLE

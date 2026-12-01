@@ -991,6 +991,7 @@ mod tests {
         let denied = AlienError::new(CloudClientErrorData::RemoteAccessDenied {
             resource_type: "EC2 Resource".to_string(),
             resource_name: "vol-1".to_string(),
+            message: "permission denied".to_string(),
         })
         .context(ErrorData::ManagementPermissionMissing {
             resource_id: "db".to_string(),
@@ -1021,6 +1022,7 @@ mod tests {
             CloudClientErrorData::RemoteAccessDenied {
                 resource_type: "EC2 Resource".to_string(),
                 resource_name: "vol-1".to_string(),
+                message: "permission denied".to_string(),
             }
         )));
     }
@@ -1033,6 +1035,7 @@ mod tests {
         let denied = AlienError::new(CloudClientErrorData::RemoteAccessDenied {
             resource_type: "EC2 Resource".to_string(),
             resource_name: "vol-1".to_string(),
+            message: "permission denied".to_string(),
         });
         assert!(denied.retryable);
         let error = denied.context(ErrorData::ManagementPermissionMissing {

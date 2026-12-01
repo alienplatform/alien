@@ -32,7 +32,10 @@ async fn live_concurrency_and_mapping_order() {
     let queue_arn = std::env::var("PROBE_QUEUE_ARN").unwrap();
     let name = std::env::var("PROBE_FUNCTION_NAME").unwrap();
     let config = AwsClientConfig::from_std_env().await.unwrap();
-    let client = LambdaClient::new(Client::new(), AwsCredentialProvider::from_config_sync(config));
+    let client = LambdaClient::new(
+        Client::new(),
+        AwsCredentialProvider::from_config_sync(config),
+    );
 
     client
         .create_function(
@@ -48,7 +51,10 @@ async fn live_concurrency_and_mapping_order() {
         .await
         .unwrap();
     for _ in 0..30 {
-        let state = client.get_function_configuration(&name, None).await.unwrap();
+        let state = client
+            .get_function_configuration(&name, None)
+            .await
+            .unwrap();
         if state.state.as_deref() == Some("Active") {
             break;
         }

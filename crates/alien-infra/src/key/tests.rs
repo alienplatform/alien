@@ -109,6 +109,7 @@ fn denied(url: &str, status: u16) -> alien_client_core::Error {
         Some(ClientErrorData::RemoteAccessDenied {
             resource_type: "key".to_string(),
             resource_name: "key".to_string(),
+            message: "permission denied".to_string(),
         }),
     )
 }

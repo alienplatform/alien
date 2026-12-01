@@ -281,6 +281,7 @@ fn map_dlm_error(status: StatusCode, body: &str, operation: &str, resource: &str
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ErrorData::RemoteAccessDenied {
             resource_type: "DLM lifecycle policy".to_string(),
             resource_name: resource.to_string(),
+            message: "permission denied".to_string(),
         },
         StatusCode::TOO_MANY_REQUESTS => ErrorData::RateLimitExceeded { message },
         StatusCode::BAD_REQUEST => ErrorData::InvalidInput {

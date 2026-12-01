@@ -731,6 +731,7 @@ fn status_to_client_error(
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ErrorData::RemoteAccessDenied {
             resource_type: resource_type.to_string(),
             resource_name: resource_name.to_string(),
+            message: "permission denied".to_string(),
         },
         StatusCode::TOO_MANY_REQUESTS => ErrorData::RateLimitExceeded {
             message: format!("EKS request throttled for {resource_type} '{resource_name}'"),

@@ -511,6 +511,7 @@ mod tests {
                 return Err(client_error(ClientErrorData::RemoteAccessDenied {
                     resource_type: "secret".into(),
                     resource_name: request.secret_id,
+                    message: "permission denied".to_string(),
                 }));
             }
             let state = self.state.lock().unwrap();

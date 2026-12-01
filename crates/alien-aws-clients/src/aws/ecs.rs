@@ -164,6 +164,7 @@ fn map_error(
         "AccessDeniedException" | "UnauthorizedOperation" => ErrorData::RemoteAccessDenied {
             resource_type: service.resource_type().into(),
             resource_name: operation.into(),
+            message: "permission denied".to_string(),
         },
         "ClusterNotFoundException" | "ServiceNotFoundException" | "ResourceNotFoundException" => {
             ErrorData::RemoteResourceNotFound {

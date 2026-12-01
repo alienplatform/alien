@@ -987,6 +987,7 @@ async fn retained_data_releases_published_access_only_during_setup_and_retries_d
                     alien_client_core::ErrorData::RemoteAccessDenied {
                         resource_type: "role policy".to_string(),
                         resource_name: policy.to_string(),
+                        message: "permission denied".to_string(),
                     },
                 ));
             }
@@ -1174,7 +1175,7 @@ async fn automatic_cleanup_deletes_identity_after_workload_but_preserves_setup_v
                     return Err(alien_error::AlienError::new(
                         alien_client_core::ErrorData::RemoteAccessDenied {
                             resource_type: "IAM role".to_string(),
-                            resource_name: "owned-execution-sa".to_string(),
+                            resource_name: "owned-execution-sa".to_string(), message: "permission denied".to_string(),
                         },
                     ));
                 }
@@ -1474,6 +1475,7 @@ async fn automatic_identity_cleanup_rechecks_ownership_after_partial_failure() -
                         alien_client_core::ErrorData::RemoteAccessDenied {
                             resource_type: "role policy".to_string(),
                             resource_name: policy.to_string(),
+                            message: "permission denied".to_string(),
                         },
                     ));
                 }

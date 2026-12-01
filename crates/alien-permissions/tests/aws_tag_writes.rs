@@ -491,8 +491,10 @@ fn vault_data_write_tags_exactly_the_parameters_it_writes() {
 /// The parameter `AwsParameterStoreVault` creates for a value, built with the binding's own name code:
 /// the vault prefix is `{stack prefix}-{vault id}` and the parameter is `{vault prefix}-{secret}`.
 fn vault_parameter_arn(stack_prefix: &str, vault_id: &str, secret: &str) -> String {
-    let vault_prefix =
-        alien_permissions::aws_resource_policies::aws_prefixed_resource_name(stack_prefix, vault_id);
+    let vault_prefix = alien_permissions::aws_resource_policies::aws_prefixed_resource_name(
+        stack_prefix,
+        vault_id,
+    );
     let name = alien_core::vault_naming::parameter_store_parameter_name(&vault_prefix, secret);
     format!("arn:aws:ssm:us-west-2:123456789012:parameter/{name}")
 }
@@ -522,10 +524,16 @@ fn vault_provision_can_create_and_mark_the_parameters_the_vault_binding_creates(
     // The vault controller passes the full vault prefix as the resource name.
     let vault_prefix =
         alien_permissions::aws_resource_policies::aws_prefixed_resource_name("stack-a", "secrets");
-    let context = context().with_resource_name(vault_prefix).with_resource_id("secrets");
+    let context = context()
+        .with_resource_name(vault_prefix)
+        .with_resource_id("secrets");
     for target in [BindingTarget::Stack, BindingTarget::Resource] {
         let policy = AwsRuntimePermissionsGenerator::new()
-            .generate_policy(get_permission_set("vault/provision").unwrap(), target, &context)
+            .generate_policy(
+                get_permission_set("vault/provision").unwrap(),
+                target,
+                &context,
+            )
             .unwrap();
         if target == BindingTarget::Resource {
             // The resource binding renders the stack prefix twice, so it reaches no parameter
@@ -540,7 +548,10 @@ fn vault_provision_can_create_and_mark_the_parameters_the_vault_binding_creates(
             }
             let sibling = vault_parameter_arn("stack-a", "other", "api-key");
             assert_eq!(
-                evaluate(&policy.statement, &Request::new("ssm:AddTagsToResource", &sibling)),
+                evaluate(
+                    &policy.statement,
+                    &Request::new("ssm:AddTagsToResource", &sibling)
+                ),
                 Decision::NotAllowed
             );
         } else {
@@ -566,7 +577,14 @@ fn stack_secrets_data_can_create_the_parameters_the_vault_binding_creates() {
         evaluate(&policy.statement, &Request::new("ssm:PutParameter", &arn)),
         Decision::Allowed
     );
-    let mark = evaluate(&policy.statement, &Request::new("ssm:AddTagsToResource", &arn));
-    let expected = if STACK_SECRETS_DATA_CAN_MARK { Decision::Allowed } else { Decision::NotAllowed };
+    let mark = evaluate(
+        &policy.statement,
+        &Request::new("ssm:AddTagsToResource", &arn),
+    );
+    let expected = if STACK_SECRETS_DATA_CAN_MARK {
+        Decision::Allowed
+    } else {
+        Decision::NotAllowed
+    };
     assert_eq!(mark, expected);
 }

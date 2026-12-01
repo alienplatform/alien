@@ -1097,6 +1097,7 @@ mod tests {
                     ErrorData::RemoteAccessDenied {
                         resource_type: "Compute Engine".into(),
                         resource_name: name,
+                        message: "permission denied".to_string(),
                     }
                 }))
             });
@@ -1179,6 +1180,7 @@ mod tests {
                     alien_error::AlienError::new(ErrorData::RemoteAccessDenied {
                         resource_type: "Cloud Quotas".into(),
                         resource_name: id.into(),
+                        message: "permission denied".to_string(),
                     }),
                 ),
                 "CPUS-PER-VM-FAMILY-per-project-region" => Ok(serde_json::from_str(include_str!(
@@ -2041,6 +2043,7 @@ mod tests {
                             alien_gcp_clients::ErrorData::RemoteAccessDenied {
                                 resource_type: "Cloud Quotas".into(),
                                 resource_name: "CPUS-ALL-REGIONS-per-project".into(),
+                                message: "permission denied".to_string(),
                             },
                         ))
                     } else {

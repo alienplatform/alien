@@ -1944,6 +1944,7 @@ mod tests {
                 return Err(AlienError::new(CloudClientErrorData::RemoteAccessDenied {
                     resource_type: "Bucket".to_string(),
                     resource_name: "test-bucket".to_string(),
+                    message: "permission denied".to_string(),
                 }));
             }
             let mut bucket = state.lock().unwrap();
@@ -2623,6 +2624,7 @@ mod tests {
             tagging_fails_with(CloudClientErrorData::RemoteAccessDenied {
                 resource_type: "Bucket".to_string(),
                 resource_name: "test-data".to_string(),
+                message: "permission denied".to_string(),
             }),
         )
         .await;
@@ -2912,6 +2914,7 @@ mod tests {
                 Err(AlienError::new(CloudClientErrorData::RemoteAccessDenied {
                     resource_type: "Bucket".into(),
                     resource_name: bucket.into(),
+                    message: "permission denied".to_string(),
                 }))
             });
         let mut controller = legacy_recorded("cors");
@@ -3841,7 +3844,7 @@ mod tests {
     }))]
     #[case::access_denied_with_new_rules(AlienError::new(CloudClientErrorData::RemoteAccessDenied {
         resource_type: "Bucket".into(),
-        resource_name: "test-stack-objects".into(),
+        resource_name: "test-stack-objects".into(), message: "permission denied".to_string(),
     }))]
     #[tokio::test]
     async fn a_failed_lifecycle_read_writes_nothing(

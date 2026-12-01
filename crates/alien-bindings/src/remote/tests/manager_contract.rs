@@ -245,7 +245,7 @@ async fn generated_manager_adapter_decodes_cloud_lease_and_structured_error() {
     assert_eq!(client_config.project_number.as_deref(), Some("123456789"));
     assert_eq!(client_config.region, "us-central1");
     assert!(client_config.service_overrides.is_none());
-    let alien_core::GcpCredentials::AccessToken { token } = client_config.credentials else {
+    let alien_core::GcpCredentials::AccessToken { token, .. } = client_config.credentials else {
         panic!("generated client returned the wrong GCP credential type");
     };
     assert_eq!(token, "gcp-access-token");
@@ -896,7 +896,7 @@ async fn decode_gcp_sandbox_lease(allow_egress: Option<bool>) {
     assert_eq!(binding.allow_egress, allow_egress.unwrap_or(false));
     assert_eq!(client_config.project_id, "acme");
     assert!(client_config.service_overrides.is_none());
-    let alien_core::GcpCredentials::AccessToken { token } = client_config.credentials else {
+    let alien_core::GcpCredentials::AccessToken { token, .. } = client_config.credentials else {
         panic!("a GCP sandbox lease carries an access token");
     };
     assert_eq!(token, "SENTINEL_GCP_TOKEN");

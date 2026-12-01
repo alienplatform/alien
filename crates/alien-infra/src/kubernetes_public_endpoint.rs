@@ -4190,6 +4190,7 @@ mod tests {
             AlienError::new(CloudClientErrorData::RemoteAccessDenied {
                 resource_type: "Certificate".to_string(),
                 resource_name: "certificate".to_string(),
+                message: "permission denied".to_string(),
             })
         }
 

@@ -355,6 +355,7 @@ mod tests {
             region: "us-east4".into(),
             credentials: alien_core::GcpCredentials::AccessToken {
                 token: "unused".into(),
+                quota_project_id: None,
             },
             project_number: Some("123456".into()),
             service_overrides: None,
@@ -641,6 +642,7 @@ mod tests {
                     alien_gcp_clients::ErrorData::RemoteAccessDenied {
                         resource_type: "QuotaInfo".into(),
                         resource_name: ROLE_METRIC.into(),
+                        message: "permission denied".to_string(),
                     },
                 ))
             });

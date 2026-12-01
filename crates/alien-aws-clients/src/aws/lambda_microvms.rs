@@ -727,6 +727,7 @@ fn classify(error: &AlienError<ErrorData>, operation: &str) -> ErrorData {
             return ErrorData::RemoteAccessDenied {
                 resource_type: "MicrovmImage".to_string(),
                 resource_name: operation.to_string(),
+                message: "permission denied".to_string(),
             };
         }
         // While any session started from an image is running, the service refuses to delete the

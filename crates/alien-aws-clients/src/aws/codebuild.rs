@@ -184,6 +184,7 @@ impl CodeBuildClient {
             "AccessDeniedException" => ErrorData::RemoteAccessDenied {
                 resource_type: "Project".into(),
                 resource_name: resource.into(),
+                message: "permission denied".to_string(),
             },
             "AccountLimitExceededException" => ErrorData::QuotaExceeded { message },
             "ThrottlingException" | "TooManyRequestsException" => {
@@ -228,6 +229,7 @@ impl CodeBuildClient {
                 StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => ErrorData::RemoteAccessDenied {
                     resource_type: "Project".into(),
                     resource_name: resource.into(),
+                    message: "permission denied".to_string(),
                 },
                 StatusCode::TOO_MANY_REQUESTS => ErrorData::RateLimitExceeded { message },
                 StatusCode::SERVICE_UNAVAILABLE

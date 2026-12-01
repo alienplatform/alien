@@ -398,6 +398,7 @@ impl IamClient {
             | "OptInRequired" => ErrorData::RemoteAccessDenied {
                 resource_type: "IAM Resource".into(),
                 resource_name: resource_name.into(),
+                message: "permission denied".to_string(),
             },
 
             // Rate limiting / throttling
@@ -449,6 +450,7 @@ impl IamClient {
                 StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => ErrorData::RemoteAccessDenied {
                     resource_type: "IAM Resource".into(),
                     resource_name: resource_name.into(),
+                    message: "permission denied".to_string(),
                 },
                 StatusCode::TOO_MANY_REQUESTS => ErrorData::RateLimitExceeded {
                     message: error_message,

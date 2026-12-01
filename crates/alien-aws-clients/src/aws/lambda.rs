@@ -320,6 +320,7 @@ impl LambdaClient {
             | "ExpiredTokenException" => ErrorData::RemoteAccessDenied {
                 resource_type: "Function".into(),
                 resource_name: resource.into(),
+                message: "permission denied".to_string(),
             },
             // Throttling
             "ThrottlingException" | "TooManyRequestsException" => {
@@ -385,6 +386,7 @@ impl LambdaClient {
             | "KMSNotFoundException" => ErrorData::RemoteAccessDenied {
                 resource_type: "KMS Key".into(),
                 resource_name: resource.into(),
+                message: "permission denied".to_string(),
             },
             "RecursiveInvocationException" => ErrorData::InvalidInput {
                 message,
@@ -411,6 +413,7 @@ impl LambdaClient {
                 StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => ErrorData::RemoteAccessDenied {
                     resource_type: "Function".into(),
                     resource_name: resource.into(),
+                    message: "permission denied".to_string(),
                 },
                 StatusCode::TOO_MANY_REQUESTS => ErrorData::RateLimitExceeded { message },
                 StatusCode::SERVICE_UNAVAILABLE

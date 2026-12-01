@@ -189,6 +189,7 @@ impl CloudWatchClient {
                 Some(ErrorData::RemoteAccessDenied {
                     resource_type: "CloudWatch".to_string(),
                     resource_name: resource.to_string(),
+                    message: "permission denied".to_string(),
                 })
             }
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
@@ -944,7 +945,7 @@ mod tests {
         assert!(
             matches!(
                 &error.error,
-                Some(ErrorData::RemoteAccessDenied { resource_type, resource_name })
+                Some(ErrorData::RemoteAccessDenied { resource_type, resource_name, .. })
                     if resource_type == "CloudWatch"
                         && resource_name == "demo-api-alb-unhealthy-hosts"
             ),

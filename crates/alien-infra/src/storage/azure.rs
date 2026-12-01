@@ -1464,6 +1464,7 @@ mod tests {
                                 CloudClientErrorData::RemoteAccessDenied {
                                     resource_type: "role assignment".into(),
                                     resource_name: id,
+                                    message: "permission denied".to_string(),
                                 }
                             }));
                         }
@@ -2231,6 +2232,7 @@ mod tests {
                                 CloudClientErrorData::RemoteAccessDenied {
                                     resource_type: "policy".into(),
                                     resource_name: "default".into(),
+                                    message: "permission denied".to_string(),
                                 },
                             ));
                         }

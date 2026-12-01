@@ -10,6 +10,9 @@ use serde::Deserialize;
 pub struct GcpAuthConfig {
     /// A valid OAuth 2.0 bearer token (e.g. generated from a service account JWT).
     pub bearer_token: String,
+    /// Project to bill and check API enablement against (`x-goog-user-project`). Set only for
+    /// a signed-in user's OAuth token; see `GcpCredentials::AccessToken`.
+    pub quota_project_id: Option<String>,
     /// The client's endpoint key (`cloudsql`, `storage`), the service interceptors match on.
     pub service: String,
     /// The deployment's interceptors.
@@ -110,6 +113,19 @@ impl GcpRequestAuthenticator for reqwest::RequestBuilder {
                 })?,
         );
 
+        // Added after the interceptors ran, which may not change it.
+        if let Some(project) = &config.quota_project_id {
+            reqwest_request.headers_mut().insert(
+                reqwest::header::HeaderName::from_static("x-goog-user-project"),
+                reqwest::header::HeaderValue::from_str(project)
+                    .into_alien_error()
+                    .context(ErrorData::InvalidClientConfig {
+                        message: "Invalid quota project id".to_string(),
+                        errors: None,
+                    })?,
+            );
+        }
+
         // debug!(
         //     "GCP Request - Method: {}, URL: {}, Headers: {:?}, Body: {:?}",
         //     reqwest_request.method(),
@@ -188,6 +204,7 @@ pub fn map_gcp_error(
             resource_name,
         },
         403 => ErrorData::RemoteAccessDenied {
+            message: gcp_error_message.unwrap_or_else(|| "Google gave no details".to_string()),
             resource_type,
             resource_name,
         },
@@ -352,6 +369,7 @@ mod iam_policy_write_error_tests {
                 region: "us-central1".into(),
                 credentials: GcpCredentials::AccessToken {
                     token: "test-token".into(),
+                    quota_project_id: None,
                 },
                 service_overrides: Some(ServiceOverrides {
                     endpoints: HashMap::from([("storage".into(), server.base_url())]),

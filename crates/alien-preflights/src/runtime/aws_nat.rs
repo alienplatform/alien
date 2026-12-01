@@ -377,6 +377,7 @@ mod tests {
                 alien_error::AlienError::new(alien_aws_clients::ErrorData::RemoteAccessDenied {
                     resource_type: "quota observation".into(),
                     resource_name: "test".into(),
+                    message: "permission denied".to_string(),
                 })
             };
             let mut ec2 = MockEc2Api::new();

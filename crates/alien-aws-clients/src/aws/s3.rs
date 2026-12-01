@@ -398,6 +398,7 @@ impl S3Client {
                     Some(ErrorData::RemoteAccessDenied {
                         resource_type: "Bucket".into(),
                         resource_name: resource_name.into(),
+                        message: "permission denied".to_string(),
                     })
                 }
                 StatusCode::TOO_MANY_REQUESTS => Some(ErrorData::RateLimitExceeded {
@@ -433,6 +434,7 @@ impl S3Client {
                         Some(ErrorData::RemoteAccessDenied {
                             resource_type: "Bucket".into(),
                             resource_name: resource_name.into(),
+                            message: "permission denied".to_string(),
                         })
                     }
                     StatusCode::TOO_MANY_REQUESTS => Some(ErrorData::RateLimitExceeded {
@@ -468,6 +470,7 @@ impl S3Client {
             | "SignatureDoesNotMatch" => ErrorData::RemoteAccessDenied {
                 resource_type: "Bucket".into(),
                 resource_name: resource_name.into(),
+                message: "permission denied".to_string(),
             },
             "SlowDown" => ErrorData::RateLimitExceeded { message },
             "ServiceUnavailable" | "InternalError" => {
@@ -486,6 +489,7 @@ impl S3Client {
                 StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => ErrorData::RemoteAccessDenied {
                     resource_type: "Bucket".into(),
                     resource_name: resource_name.into(),
+                    message: "permission denied".to_string(),
                 },
                 StatusCode::TOO_MANY_REQUESTS => ErrorData::RateLimitExceeded { message },
                 StatusCode::SERVICE_UNAVAILABLE

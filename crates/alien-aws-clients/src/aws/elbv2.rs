@@ -282,6 +282,7 @@ impl Elbv2Client {
                     Some(ErrorData::RemoteAccessDenied {
                         resource_type: "LoadBalancer".into(),
                         resource_name: resource.into(),
+                        message: "permission denied".to_string(),
                     })
                 }
                 StatusCode::TOO_MANY_REQUESTS => Some(ErrorData::RateLimitExceeded {
@@ -310,6 +311,7 @@ impl Elbv2Client {
             "AccessDenied" | "UnauthorizedAccess" => ErrorData::RemoteAccessDenied {
                 resource_type: "LoadBalancer".into(),
                 resource_name: resource.into(),
+                message: "permission denied".to_string(),
             },
             // Throttling
             "Throttling" | "RequestLimitExceeded" => ErrorData::RateLimitExceeded { message },
@@ -402,6 +404,7 @@ impl Elbv2Client {
                 StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => ErrorData::RemoteAccessDenied {
                     resource_type: "LoadBalancer".into(),
                     resource_name: resource.into(),
+                    message: "permission denied".to_string(),
                 },
                 StatusCode::TOO_MANY_REQUESTS => ErrorData::RateLimitExceeded { message },
                 StatusCode::SERVICE_UNAVAILABLE

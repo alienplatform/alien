@@ -277,6 +277,7 @@ mod tests {
         .context(ClientErrorData::RemoteAccessDenied {
             resource_type: "Microvm".to_string(),
             resource_name: "RunMicrovm".to_string(),
+            message: "permission denied".to_string(),
         });
         assert!(!error.internal, "the fixture's head has to be a public one");
 

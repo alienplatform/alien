@@ -819,6 +819,7 @@ pub fn create_azure_http_error_with_context(
         (StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED, _) => ErrorData::RemoteAccessDenied {
             resource_type: res_type.into(),
             resource_name: res_name.into(),
+            message: "permission denied".to_string(),
         },
         (StatusCode::TOO_MANY_REQUESTS, _) => ErrorData::RateLimitExceeded {
             message: format!("Rate limit exceeded for {res_type} '{res_name}': {azure_error_body}"),

@@ -14,6 +14,7 @@ fn client(server: &MockServer) -> GcsClient {
             region: "us-central1".into(),
             credentials: GcpCredentials::AccessToken {
                 token: "test-token".into(),
+                quota_project_id: None,
             },
             service_overrides: Some(ServiceOverrides {
                 endpoints: HashMap::from([("storage".into(), server.base_url())]),

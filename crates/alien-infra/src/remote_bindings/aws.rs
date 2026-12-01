@@ -645,6 +645,7 @@ mod tests {
                 alien_client_core::ErrorData::RemoteAccessDenied {
                     resource_type: "IAM Role Policy".to_string(),
                     resource_name: "alien-agents-remote-access".to_string(),
+                    message: "permission denied".to_string(),
                 },
             ))
         };

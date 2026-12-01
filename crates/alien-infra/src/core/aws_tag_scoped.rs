@@ -144,6 +144,7 @@ mod tests {
         AlienError::new(CloudClientErrorData::RemoteAccessDenied {
             resource_type: "Lambda function".to_string(),
             resource_name: "stack-api".to_string(),
+            message: "permission denied".to_string(),
         })
     }
 
@@ -241,6 +242,7 @@ pub(crate) mod logs_access_denied {
         .context(CloudClientErrorData::RemoteAccessDenied {
             resource_type: "CloudWatch Logs log group".to_string(),
             resource_name: log_group_name.to_string(),
+            message: "permission denied".to_string(),
         })
     }
 

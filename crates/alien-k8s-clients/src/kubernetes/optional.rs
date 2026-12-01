@@ -269,6 +269,7 @@ mod tests {
                 fail(ErrorData::RemoteAccessDenied {
                     resource_type: source.as_str().to_string(),
                     resource_name: "api".to_string(),
+                    message: "permission denied".to_string(),
                 }),
             )
             .await

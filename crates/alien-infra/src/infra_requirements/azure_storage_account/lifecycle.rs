@@ -389,6 +389,7 @@ mod tests {
                 Err(AlienError::new(CloudClientErrorData::RemoteAccessDenied {
                     resource_type: "injected response".into(),
                     resource_name: "default".into(),
+                    message: "permission denied".to_string(),
                 }))
             });
         let api = Arc::new(api);
@@ -461,6 +462,7 @@ mod tests {
                     Err(AlienError::new(CloudClientErrorData::RemoteAccessDenied {
                         resource_type: "policy".into(),
                         resource_name: "default".into(),
+                        message: "permission denied".to_string(),
                     }))
                 });
             blob.expect_set_management_policy().times(0);

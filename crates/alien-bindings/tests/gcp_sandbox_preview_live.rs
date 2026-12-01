@@ -72,7 +72,10 @@ fn config(token: String) -> GcpClientConfig {
     GcpClientConfig {
         project_id: env("GCP_PROJECT"),
         region: env("GCP_REGION"),
-        credentials: GcpCredentials::AccessToken { token },
+        credentials: GcpCredentials::AccessToken {
+            token,
+            quota_project_id: None,
+        },
         service_overrides: None,
         project_number: None,
     }
@@ -96,7 +99,9 @@ fn provider(
         Arc::new(client(token));
     // `GCP_PRIVATE_ENDPOINT` (`address:port`) is the PSC endpoint of a template with a network
     // attachment: its sandboxes answer only there, for `:execute` and for interactive commands.
-    let private = std::env::var("GCP_PRIVATE_ENDPOINT").ok().filter(|v| !v.is_empty());
+    let private = std::env::var("GCP_PRIVATE_ENDPOINT")
+        .ok()
+        .filter(|v| !v.is_empty());
     if let Some(endpoint) = &private {
         api = Arc::new(
             alien_bindings::providers::sandbox::gcp_private_ingress::PrivateIngressClient::new(
@@ -107,14 +112,10 @@ fn provider(
             ),
         );
     }
-    let provider = GcpAgentPlatformSandbox::new(
-        api,
-        engine.to_string(),
-        template.to_string(),
-        Some(3600),
-    )
-    .with_preview_signer(signer)
-    .with_preview_ports(ports.to_vec());
+    let provider =
+        GcpAgentPlatformSandbox::new(api, engine.to_string(), template.to_string(), Some(3600))
+            .with_preview_signer(signer)
+            .with_preview_ports(ports.to_vec());
     match private {
         Some(endpoint) => provider.with_private_endpoint(endpoint),
         None => provider,
@@ -439,7 +440,9 @@ impl Live {
                         extra: Default::default(),
                     }),
                     egress_control_config: Some(EgressControlConfig {
-                        internet_access: Some(std::env::var("GCP_INTERNET").is_ok_and(|v| v == "1")),
+                        internet_access: Some(
+                            std::env::var("GCP_INTERNET").is_ok_and(|v| v == "1"),
+                        ),
                         network_attachment: std::env::var("GCP_NETWORK_ATTACHMENT")
                             .ok()
                             .filter(|v| !v.is_empty()),
@@ -448,10 +451,12 @@ impl Live {
                     ingress_control_config: std::env::var("GCP_NETWORK_ATTACHMENT")
                         .ok()
                         .filter(|v| !v.is_empty())
-                        .map(|_| alien_gcp_clients::gcp::agent_platform::IngressControlConfig {
-                            enable_private_service_connect: Some(true),
-                            extra: Default::default(),
-                        }),
+                        .map(
+                            |_| alien_gcp_clients::gcp::agent_platform::IngressControlConfig {
+                                enable_private_service_connect: Some(true),
+                                extra: Default::default(),
+                            },
+                        ),
                     state: None,
                     extra: Default::default(),
                 },

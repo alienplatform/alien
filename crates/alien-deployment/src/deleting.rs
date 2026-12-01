@@ -1552,6 +1552,7 @@ mod tests {
                             alien_client_core::ErrorData::RemoteAccessDenied {
                                 resource_type: "IAM role policy".to_string(),
                                 resource_name: "last-inline".to_string(),
+                                message: "permission denied".to_string(),
                             },
                         ))
                     });
@@ -1648,6 +1649,7 @@ mod tests {
                             alien_client_core::ErrorData::RemoteAccessDenied {
                                 resource_type: "IAM role".to_string(),
                                 resource_name: "test-execution-sa".to_string(),
+                                message: "permission denied".to_string(),
                             },
                         ))
                     } else {
@@ -2047,7 +2049,10 @@ mod tests {
             "nat-gateway",
             "elastic-ip",
         ] {
-            assert!(last(dependent) < first("vpc"), "{dependent} after vpc: {calls:?}");
+            assert!(
+                last(dependent) < first("vpc"),
+                "{dependent} after vpc: {calls:?}"
+            );
         }
     }
 

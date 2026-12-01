@@ -300,7 +300,10 @@ fn the_ledger_waits_for_the_callers_vault_grant() {
         .and_then(|rest| rest.split("\n}\n").next())
         .expect("the wait");
     assert!(sleep.contains("triggers"), "{sleep}");
-    assert!(sleep.contains("azurerm_key_vault.management_signing.id"), "{sleep}");
+    assert!(
+        sleep.contains("azurerm_key_vault.management_signing.id"),
+        "{sleep}"
+    );
     assert!(
         sleep.contains("azurerm_role_assignment.management_signing_setup.principal_id"),
         "{sleep}"

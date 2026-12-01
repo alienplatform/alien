@@ -76,8 +76,11 @@ fn handshake_with_a_post_quantum_server_uses_the_hybrid_group() {
 #[test]
 fn handshake_with_a_classical_server_falls_back_to_x25519() {
     let mut classical = aws_lc_rs::default_provider();
-    classical
-        .kx_groups
-        .retain(|group| !matches!(group.name(), NamedGroup::X25519MLKEM768 | NamedGroup::secp256r1MLKEM768 | NamedGroup::MLKEM768));
+    classical.kx_groups.retain(|group| {
+        !matches!(
+            group.name(),
+            NamedGroup::X25519MLKEM768 | NamedGroup::secp256r1MLKEM768 | NamedGroup::MLKEM768
+        )
+    });
     assert_eq!(negotiated_group(classical), NamedGroup::X25519);
 }
