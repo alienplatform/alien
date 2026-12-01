@@ -361,12 +361,20 @@ async fn stack_import_as(
     if let Some(existing) = existing_deployment.as_ref().filter(|existing| {
         existing.import_source.is_some()
             && state.authz.can_import_setup(&subject, existing)
+            // A still-pending update keeps the installed-setup answer below: there the installed
+            // setup is the previous setup, so the rollback changes nothing.
+            && existing
+                .runtime_metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata.setup_update_authorization.is_none())
             && previous_setup_to_restore(existing, &req).is_some()
     }) {
         if !(can_reconcile_after_import(existing) || existing.status == "update-pending") {
-            return AlienError::new(ErrorData::ImportedDeploymentConflict {
+            // A 5xx, because the control plane retries those until its deadline and refuses a 4xx
+            // for good, which would fail the stack's rollback.
+            return AlienError::new(ErrorData::ImportedDeploymentBusy {
                 reason: format!(
-                    "Imported deployment '{}' is currently reconciling; retry setup after it reaches a stable state",
+                    "Imported deployment '{}' is applying a setup update; the rollback retries until it settles",
                     existing.id
                 ),
             })

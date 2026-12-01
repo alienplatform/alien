@@ -2038,14 +2038,6 @@ async fn a_rollback_to_the_installed_setup_is_accepted_while_an_update_is_pendin
         .unwrap()
         .deployment_id;
     mark_imported_deployment_running(&fixture, &deployment_id, stack_with_storage("assets")).await;
-    let installed_fingerprint = fixture
-        .deployment_store
-        .get_deployment(&alien_manager::auth::Subject::system(), &deployment_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .setup_fingerprint;
-
     let next_release_id = fixture
         .state
         .release_store
@@ -2098,28 +2090,23 @@ async fn a_rollback_to_the_installed_setup_is_accepted_while_an_update_is_pendin
         .await
         .unwrap()
         .unwrap();
-    // The update's apply may be starting or in flight, so the rollback returns the deployment to
-    // the installed setup instead of leaving the update to apply over a stack that no longer
-    // holds its resources.
-    let _ = authorization;
-    let metadata = after.runtime_metadata.as_ref().expect("runtime metadata");
-    assert!(metadata.setup_update_authorization.is_none());
-    assert!(metadata.previous_setup.is_none());
     assert_eq!(
-        after.current_release_id.as_deref(),
-        fixture.release_id.as_deref()
-    );
-    assert_eq!(after.setup_fingerprint, installed_fingerprint);
-    assert_eq!(after.status, "update-pending");
-    assert!(
-        !after
-            .stack_state
+        after
+            .runtime_metadata
             .as_ref()
-            .unwrap()
-            .resources
-            .contains_key("extras"),
-        "the update's resource is gone from the state"
+            .and_then(|metadata| metadata.setup_update_authorization.clone()),
+        Some(authorization),
+        "the rollback keeps the pending authorization"
     );
+    assert_eq!(
+        serde_json::to_value(&after.stack_state).unwrap(),
+        serde_json::to_value(&pending.stack_state).unwrap()
+    );
+    // Nothing else changed either: the same release and setup lane, and no previous-setup restore.
+    assert_eq!(after.current_release_id, pending.current_release_id);
+    assert_eq!(after.setup_fingerprint, pending.setup_fingerprint);
+    assert_eq!(after.status, pending.status);
+    assert_eq!(after.updated_at, pending.updated_at);
 }
 
 /// Reports the deployment as the deployment loop would at `status`, running `release_id`, after
@@ -2313,7 +2300,7 @@ fn applied_setup_fingerprint(request: &StackImportRequest) -> Option<String> {
 }
 
 /// While the deployment is still running the update (its apply is in flight), the rollback cannot
-/// be written under the running step: it is refused as retryable and nothing changes. Once the
+/// be written under the running step: it is refused with a retryable 503 and nothing changes. Once the
 /// step finished, the same registration returns to the previous setup.
 #[tokio::test]
 async fn a_rollback_while_the_update_is_applying_waits_for_the_step() {
@@ -2329,7 +2316,11 @@ async fn a_rollback_while_the_update_is_applying_waits_for_the_step() {
     .await;
     let before = stored(&fixture, &deployment_id).await;
     let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
-    assert_eq!(status, StatusCode::CONFLICT, "body = {json:#}");
+    // A 5xx: the control plane retries those until CloudFormation's deadline, and fails the
+    // registration for good on a 4xx.
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body = {json:#}");
+    assert_eq!(json["code"], "IMPORTED_DEPLOYMENT_BUSY");
+    assert_eq!(json["retryable"], true);
     let after = stored(&fixture, &deployment_id).await;
     assert_eq!(after.runtime_metadata, before.runtime_metadata);
     assert_eq!(after.current_release_id, before.current_release_id);
