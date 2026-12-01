@@ -971,6 +971,7 @@ async fn stack_import_as(
                     .runtime_metadata
                     .as_ref()
                     .is_some_and(|metadata| metadata.setup_update_authorization.is_none())
+                && is_update_or_provisioning_status(&existing.status)
             {
                 return AlienError::new(ErrorData::ImportedDeploymentBusy {
                     reason: format!(
