@@ -1,7 +1,7 @@
 //! The digest a setup registration records for a release's target stack equals the digest the
-//! update's deployment-time preflights compute for the same release, for an installed stack.
-//! The registration prepares the target from an empty stack state; the update prepares it from
-//! the installed one.
+//! update's deployment-time preflights compute for the same release, whatever order the release
+//! lists its permission profiles in. The generated service accounts, and the dependencies of the
+//! resources they are granted on, follow that order.
 
 use alien_core::{
     ClientConfig, SetupUpdateAuthorization,
@@ -13,10 +13,10 @@ use alien_core::{
 };
 use alien_preflights::runner::PreflightRunner;
 
-fn container() -> Container {
-    Container::new("api".to_string())
+fn container(id: &str, profile: &str) -> Container {
+    Container::new(id.to_string())
         .code(ContainerCode::Image {
-            image: "api:1".to_string(),
+            image: format!("{id}:1"),
         })
         .cpu(ResourceSpec {
             min: "1".to_string(),
@@ -27,33 +27,29 @@ fn container() -> Container {
             desired: "1Gi".to_string(),
         })
         .port(8080)
-        .permissions("star".to_string())
+        .permissions(profile.to_string())
         .build()
 }
 
-/// The installed release, or the next one that adds Frozen storage and a service account and
-/// widens the `star` profile.
-fn release(next: bool) -> Stack {
-    let mut star = PermissionProfile::new().global(["storage/data-read"]);
-    let mut builder = Stack::new("test-stack".to_string())
-        .add(container(), ResourceLifecycle::Live);
-    if next {
-        star = PermissionProfile::new()
-            .global(["storage/data-read", "storage/data-write"])
-            .resource("files", ["storage/data-write"]);
-        builder = builder
-            .add(Storage::new("files".into()).build(), ResourceLifecycle::Frozen)
-            .add(
-                ServiceAccount::new("prefect-worker-sa".into()).build(),
-                ResourceLifecycle::Frozen,
-            );
+/// A release whose Frozen storage is granted to two workloads' profiles, listed in `profiles`
+/// order.
+fn release(profiles: [&str; 2]) -> Stack {
+    let mut permissions = PermissionsConfig::new();
+    for name in profiles {
+        permissions = permissions.with_profile(
+            name,
+            PermissionProfile::new().resource("files", ["storage/data-write"]),
+        );
     }
-    builder
-        .permissions(PermissionsConfig::new().with_profile("star", star))
+    Stack::new("test-stack".to_string())
+        .add(Storage::new("files".into()).build(), ResourceLifecycle::Frozen)
+        .add(container("api", "api"), ResourceLifecycle::Live)
+        .add(container("worker", "worker"), ResourceLifecycle::Live)
+        .permissions(permissions)
         .build()
 }
 
-fn config(machine: &str) -> DeploymentConfig {
+fn config() -> DeploymentConfig {
     DeploymentConfig::builder()
         .stack_settings(StackSettings {
             compute: Some(ComputeSettings {
@@ -62,7 +58,7 @@ fn config(machine: &str) -> DeploymentConfig {
                     ComputePoolSelection::Autoscale {
                         min: 1,
                         max: 2,
-                        machine: Some(machine.to_string()),
+                        machine: Some("m6g.large".to_string()),
                         failure_domains: None,
                         data_disk_gib: None,
                     },
@@ -108,27 +104,32 @@ fn installed_state(prepared: &Stack) -> StackState {
     state
 }
 
-/// An AWS install from before machine workloads read secrets from the vault has no grant for
-/// them. The release's setup registration prepares its target as a setup re-run, with the
-/// grant; the update it authorizes must prepare the same target.
+/// The registration prepares the release in the order it was registered with; the update
+/// receives the same release with its permission profiles in another order. Both prepare the
+/// same setup, so the digest the registration recorded authorizes the update.
 #[tokio::test]
-async fn an_authorized_setup_update_passes_the_deployment_time_preflights() {
+async fn an_authorized_setup_update_passes_whatever_order_the_release_lists_its_profiles_in() {
     let runner = PreflightRunner::new();
-    let cfg = config("m6g.large");
-    let legacy_state = installed_state(
-        &Stack::new("legacy".to_string())
-            .add(Storage::new("legacy".into()).build(), ResourceLifecycle::Frozen)
-            .build(),
-    );
+    let cfg = config();
+    let installed_release = Stack::new("test-stack".to_string())
+        .add(container("api", "api"), ResourceLifecycle::Live)
+        .permissions(PermissionsConfig::new().with_profile("api", PermissionProfile::new()))
+        .build();
     let installed = runner
-        .apply_mutations(release(false), &legacy_state, &cfg)
+        .apply_mutations(installed_release, &StackState::new(Platform::Aws), &cfg)
         .await
         .expect("install prepares");
     let state = installed_state(&installed);
+
     let recorded = runner
-        .apply_mutations(release(true), &StackState::new(Platform::Aws), &cfg)
+        .apply_mutations(
+            release(["api", "worker"]),
+            &StackState::new(Platform::Aws),
+            &cfg,
+        )
         .await
         .expect("recording prepares");
+    let reordered = release(["worker", "api"]);
     let authorization = SetupUpdateAuthorization {
         nonce: "n".into(),
         baseline_frozen_digest: installed.setup_update_digest(),
@@ -143,7 +144,7 @@ async fn an_authorized_setup_update_passes_the_deployment_time_preflights() {
     };
     let (prepared, _, authorized) = runner
         .run_deployment_time_preflights(
-            release(true),
+            reordered,
             &state,
             &cfg,
             &client,

@@ -306,6 +306,15 @@ impl Stack {
                     }
                 }
                 canonicalize_json(&mut value);
+                // Dependencies are a set. Their order follows the order the release listed its
+                // permission profiles in, which one source of the same release can change, and
+                // two digests of the same setup would then differ.
+                if let Some(dependencies) = value
+                    .get_mut("dependencies")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    dependencies.sort_by_cached_key(|dependency| dependency.to_string());
+                }
                 // Bind setup approval to derived queue settings too. Preserve old digests
                 // for stacks without explicit batching.
                 if entry.config.downcast_ref::<crate::Queue>().is_some()
@@ -1125,6 +1134,31 @@ mod tests {
                 ..Default::default()
             })
             .build()
+    }
+
+    /// The order of an entry's dependencies follows the order a release lists its permission
+    /// profiles in. The same setup must hash the same in either order.
+    #[test]
+    fn setup_update_digest_ignores_the_order_of_dependencies() {
+        let with = |dependencies: Vec<ResourceRef>| {
+            Stack::new("deps".to_string())
+                .add_with_dependencies(
+                    Storage::new("files".to_string()).build(),
+                    ResourceLifecycle::Frozen,
+                    dependencies,
+                )
+                .build()
+        };
+        let a = ResourceRef::new(crate::ServiceAccount::RESOURCE_TYPE, "a-sa".to_string());
+        let b = ResourceRef::new(crate::ServiceAccount::RESOURCE_TYPE, "b-sa".to_string());
+        assert_eq!(
+            with(vec![a.clone(), b.clone()]).setup_update_digest(),
+            with(vec![b.clone(), a.clone()]).setup_update_digest()
+        );
+        assert_ne!(
+            with(vec![a.clone(), b]).setup_update_digest(),
+            with(vec![a]).setup_update_digest()
+        );
     }
 
     /// Stored setup authorizations carry this digest, so its bytes must not move for any stack
