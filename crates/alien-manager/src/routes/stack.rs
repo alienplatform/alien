@@ -347,37 +347,6 @@ async fn stack_import_as(
             }
         }
     }
-    let deferred_resource_ids = std::collections::HashSet::new();
-    let delivered_resource_ids: std::collections::HashSet<String> = req
-        .resources
-        .iter()
-        .map(|resource| resource.id.clone())
-        .collect();
-    let imported_gate_answers = match alien_deployment::resolve_frozen_gate_answers_from_presence(
-        source_stack,
-        if automatic {
-            &deferred_resource_ids
-        } else {
-            &delivered_resource_ids
-        },
-        &req.input_values,
-        req.platform,
-    ) {
-        Ok(answers) => answers,
-        Err(e) => return e.into_response(),
-    };
-    let frozen_gating = alien_deployment::frozen_gating_inputs(source_stack, req.platform);
-    if let Err(e) =
-        alien_deployment::enforce_frozen_gate_fixity(alien_deployment::FrozenGateFixityCheck {
-            persisted: &imported_gate_answers,
-            stack: source_stack,
-            still_frozen_gating: &frozen_gating,
-            existing_resource_ids: &delivered_resource_ids,
-            input_values: &req.input_values,
-        })
-    {
-        return e.into_response();
-    }
     let existing_deployment =
         match lookup_import_deployment(&state, &subject, &deployment_group_id, &deployment_name)
             .await
@@ -385,6 +354,8 @@ async fn stack_import_as(
             Ok(existing) => existing,
             Err(error) => return error.into_response(),
         };
+    // Decided before the target release's gates are resolved: a rollback delivers the installed
+    // setup's resources only, which a gate shared with an added resource would contradict.
     // A cloud stack that rolls a failed setup update back registers the setup it had before. The
     // installation is already that setup, so nothing is imported: refusing it would fail the
     // rollback and leave the customer's stack in a failed state.
@@ -420,6 +391,37 @@ async fn stack_import_as(
             }),
         )
             .into_response();
+    }
+    let deferred_resource_ids = std::collections::HashSet::new();
+    let delivered_resource_ids: std::collections::HashSet<String> = req
+        .resources
+        .iter()
+        .map(|resource| resource.id.clone())
+        .collect();
+    let imported_gate_answers = match alien_deployment::resolve_frozen_gate_answers_from_presence(
+        source_stack,
+        if automatic {
+            &deferred_resource_ids
+        } else {
+            &delivered_resource_ids
+        },
+        &req.input_values,
+        req.platform,
+    ) {
+        Ok(answers) => answers,
+        Err(e) => return e.into_response(),
+    };
+    let frozen_gating = alien_deployment::frozen_gating_inputs(source_stack, req.platform);
+    if let Err(e) =
+        alien_deployment::enforce_frozen_gate_fixity(alien_deployment::FrozenGateFixityCheck {
+            persisted: &imported_gate_answers,
+            stack: source_stack,
+            still_frozen_gating: &frozen_gating,
+            existing_resource_ids: &delivered_resource_ids,
+            input_values: &req.input_values,
+        })
+    {
+        return e.into_response();
     }
     // Deployment credentials cannot read group configuration. A re-registration
     // replaces the input map, so saved answers cannot satisfy missing required values.
@@ -878,6 +880,8 @@ async fn stack_import_as(
         let activation_status = activates_setup_reservation
             .then(|| initial_import_status(&prepared_stack, &stack_state));
         let setup_metadata = merge_setup_metadata(&existing.setup_metadata, setup_metadata);
+        let setup_metadata =
+            record_installed_setup_lane(&existing, &runtime_metadata, setup_metadata);
         let params = UpdateImportedDeploymentParams {
             stack_settings: req.stack_settings.clone(),
             stack_state: stack_state.clone(),
@@ -1426,9 +1430,71 @@ fn is_rollback_to_installed_setup(existing: &DeploymentRecord, req: &StackImport
     ) else {
         return false;
     };
-    setup_contract_lane_matches(existing, req)
+    // Exactly the installed artifact: a corrected update is a different artifact, even when it
+    // keeps every resource id.
+    existing.setup_target.as_deref() == Some(req.setup_target.as_str())
+        && installed_setup_lane(existing)
+            == Some((
+                req.setup_fingerprint.as_str(),
+                u64::from(req.setup_fingerprint_version),
+            ))
         && req.setup_fingerprint != authorization.setup_fingerprint
         && validate_import_handoff(req, baseline).is_ok()
+}
+
+const INSTALLED_SETUP_FINGERPRINT: &str = "installedSetupFingerprint";
+const INSTALLED_SETUP_FINGERPRINT_VERSION: &str = "installedSetupFingerprintVersion";
+
+/// Remembers which setup artifact the installation is running while an update is pending.
+///
+/// Registering an update replaces the deployment's recorded setup lane with the update's, so the
+/// installed artifact would otherwise be lost, and a rollback could not be told from a corrected
+/// update. The first update records the lane the deployment had; a later update registered while
+/// one is already pending keeps it.
+fn record_installed_setup_lane(
+    existing: &DeploymentRecord,
+    runtime_metadata: &RuntimeMetadata,
+    setup_metadata: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let mut metadata = match setup_metadata {
+        Some(serde_json::Value::Object(metadata)) => metadata,
+        Some(other) => return Some(other),
+        None => serde_json::Map::new(),
+    };
+    let pending_before = existing
+        .runtime_metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.setup_update_authorization.is_some());
+    if runtime_metadata.setup_update_authorization.is_none() {
+        metadata.remove(INSTALLED_SETUP_FINGERPRINT);
+        metadata.remove(INSTALLED_SETUP_FINGERPRINT_VERSION);
+    } else if !pending_before {
+        // No update was pending, so the recorded lane is the installed one. A pending update
+        // registered before this was recorded keeps none, and has no rollback shortcut.
+        metadata.remove(INSTALLED_SETUP_FINGERPRINT);
+        metadata.remove(INSTALLED_SETUP_FINGERPRINT_VERSION);
+        if let (Some(fingerprint), Some(version)) = (
+            existing.setup_fingerprint.as_ref(),
+            existing.setup_fingerprint_version,
+        ) {
+            metadata.insert(
+                INSTALLED_SETUP_FINGERPRINT.into(),
+                fingerprint.clone().into(),
+            );
+            metadata.insert(INSTALLED_SETUP_FINGERPRINT_VERSION.into(), version.into());
+        }
+    }
+    (!metadata.is_empty()).then_some(serde_json::Value::Object(metadata))
+}
+
+fn installed_setup_lane(existing: &DeploymentRecord) -> Option<(&str, u64)> {
+    let metadata = existing.setup_metadata.as_ref()?;
+    Some((
+        metadata.get(INSTALLED_SETUP_FINGERPRINT)?.as_str()?,
+        metadata
+            .get(INSTALLED_SETUP_FINGERPRINT_VERSION)?
+            .as_u64()?,
+    ))
 }
 
 fn setup_contract_lane_matches(existing: &DeploymentRecord, req: &StackImportRequest) -> bool {
@@ -2944,6 +3010,10 @@ mod setup_update_authorization_tests {
             setup_fingerprint: "new-artifact".into(),
             setup_fingerprint_version: 1,
         });
+        existing.setup_metadata = Some(serde_json::json!({
+            INSTALLED_SETUP_FINGERPRINT: "old-artifact",
+            INSTALLED_SETUP_FINGERPRINT_VERSION: 1,
+        }));
         let mut rollback = request();
         rollback.setup_fingerprint = "old-artifact".into();
         rollback.resources = vec![ImportedResource {
@@ -2957,6 +3027,16 @@ mod setup_update_authorization_tests {
         let mut update = rollback.clone();
         update.setup_fingerprint = "new-artifact".into();
         assert!(!is_rollback_to_installed_setup(&existing, &update));
+
+        // A corrected update keeps every resource id but is not the installed artifact.
+        let mut corrected = rollback.clone();
+        corrected.setup_fingerprint = "corrected-artifact".into();
+        assert!(!is_rollback_to_installed_setup(&existing, &corrected));
+
+        // An update registered before the installed artifact was recorded has no rollback shortcut.
+        let mut unrecorded = existing.clone();
+        unrecorded.setup_metadata = None;
+        assert!(!is_rollback_to_installed_setup(&unrecorded, &rollback));
 
         // Resources the installed setup does not own, or missing ones, still go through the import.
         let mut other = rollback.clone();

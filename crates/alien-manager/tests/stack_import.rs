@@ -2105,6 +2105,61 @@ async fn a_rollback_to_the_installed_setup_is_accepted_while_an_update_is_pendin
     );
 }
 
+/// The update adds a resource behind a gate the installed setup already answered. The rollback
+/// delivers only the installed resources, which contradicts the target release's shared gate if it
+/// were resolved first; it is still accepted, or CloudFormation ends in UPDATE_ROLLBACK_FAILED.
+#[tokio::test]
+async fn a_rollback_is_accepted_when_the_update_added_a_resource_behind_an_answered_gate() {
+    let installed_stack = stack_with_gated_storage("assets", "extras");
+    let fixture = make_fixture(Some(installed_stack.clone())).await;
+    let installed = aws_two_store_import_request("acme-prod", "us-east-1", "assets", "extras");
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::CREATED, "body = {json:#}");
+    let deployment_id = serde_json::from_value::<StackImportResponse>(json)
+        .unwrap()
+        .deployment_id;
+    mark_imported_deployment_running(&fixture, &deployment_id, installed_stack).await;
+
+    let next_release_id = fixture
+        .state
+        .release_store
+        .create_release(
+            &alien_manager::auth::Subject::system(),
+            CreateReleaseParams {
+                project_id: "default".to_string(),
+                stacks: HashMap::from([(Platform::Aws, stack_with_two_gated_stores())]),
+                git_commit_sha: None,
+                git_commit_ref: None,
+                git_commit_message: None,
+                signed_stacks: Default::default(),
+                setup_templates: Default::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+
+    let mut update = installed.clone();
+    update.release_id = Some(next_release_id.clone());
+    update.setup_fingerprint = "updated".to_string();
+    update.resources.push(ImportedResource {
+        id: "extras-replica".to_string(),
+        resource_type: alien_core::Storage::RESOURCE_TYPE.into(),
+        import_data: serde_json::to_value(AwsStorageImportData {
+            bucket_name: "acme-extras-replica".to_string(),
+            bucket_arn: "arn:aws:s3:::acme-extras-replica".to_string(),
+        })
+        .unwrap(),
+    });
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &update).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+
+    let mut rollback = installed.clone();
+    rollback.release_id = Some(next_release_id);
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &rollback).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+}
+
 /// A CloudFormation create-new network registration: the stack names its VPC and
 /// subnets but never their availability zones, which the controller discovers.
 fn aws_create_new_network_import_request(
