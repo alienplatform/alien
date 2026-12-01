@@ -134,6 +134,18 @@ impl Backend {
         }
     }
 
+    /// The key type a new key on this backend gets when none is asked for.
+    /// Software keys are P-256 + ML-DSA-65. Secure Enclave and YubiKey keys
+    /// are P-256: that hardware can't hold an ML-DSA key. A TPM key stays
+    /// P-256 too until its ML-DSA-65 half has been used on more machines;
+    /// `--algorithm ecdsa-p256+mldsa65` asks for it.
+    pub fn default_algorithm(self) -> Algorithm {
+        match self {
+            Backend::Software => Algorithm::EcdsaP256MlDsa65,
+            Backend::SecureEnclave | Backend::Tpm | Backend::Yubikey => Algorithm::EcdsaP256,
+        }
+    }
+
     /// Whether this machine has what the backend needs.
     pub fn available(self) -> bool {
         match self {
@@ -964,5 +976,27 @@ mod tests {
         }
         assert!(Backend::Tpm.supports(Algorithm::EcdsaP256MlDsa65));
         assert!(Backend::Software.supports(Algorithm::EcdsaP256MlDsa65));
+    }
+
+    /// Without `--algorithm`, hardware keys are P-256 (Secure Enclave and
+    /// YubiKey can't hold ML-DSA; a TPM key stays P-256 for now) and software
+    /// keys are the composite. Every default is one the backend can make.
+    #[test]
+    fn hardware_keys_default_to_p256_and_software_keys_to_the_composite() {
+        for backend in [Backend::SecureEnclave, Backend::Yubikey, Backend::Tpm] {
+            assert_eq!(
+                backend.default_algorithm(),
+                Algorithm::EcdsaP256,
+                "{}",
+                backend.as_str()
+            );
+        }
+        assert_eq!(
+            Backend::Software.default_algorithm(),
+            Algorithm::EcdsaP256MlDsa65
+        );
+        for backend in Backend::ALL.into_iter().chain([Backend::Software]) {
+            assert!(backend.supports(backend.default_algorithm()));
+        }
     }
 }
