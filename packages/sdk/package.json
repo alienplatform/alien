@@ -1,6 +1,6 @@
 {
   "name": "@alienplatform/sdk",
-  "version": "3.3.79",
+  "version": "3.3.80",
   "type": "module",
   "files": [
     "dist"
