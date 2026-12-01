@@ -324,6 +324,18 @@ fn aws_s3_import_request(
 }
 
 /// Build a Stack with one Storage resource matching `aws_s3_import_request`.
+trait AddExtraStorage {
+    fn add_extra_storage(self, resource_id: &str) -> Self;
+}
+
+impl AddExtraStorage for Stack {
+    fn add_extra_storage(mut self, resource_id: &str) -> Self {
+        let entry = stack_with_storage(resource_id).resources[resource_id].clone();
+        self.resources.insert(resource_id.to_string(), entry);
+        self
+    }
+}
+
 fn stack_with_storage(resource_id: &str) -> Stack {
     Stack::new("imported".to_string())
         .add(
@@ -2010,6 +2022,87 @@ async fn a_reimport_changing_management_permissions_through_settings_is_refused(
     let accepted_settings = accepted.stack_settings.expect("stack settings");
     assert_eq!(accepted_settings.updates, UpdatesMode::ApprovalRequired);
     assert_eq!(accepted_settings.heartbeats, HeartbeatsMode::On);
+}
+
+/// A CloudFormation stack update that adds a setup-owned resource registers the new setup, and
+/// when the update fails, CloudFormation rolls the registration back to the properties it had
+/// before. The installed setup is unchanged, so the rollback is accepted and nothing is imported;
+/// the update's authorization stays pending for the next attempt.
+#[tokio::test]
+async fn a_rollback_to_the_installed_setup_is_accepted_while_an_update_is_pending() {
+    let fixture = make_fixture(Some(stack_with_storage("assets"))).await;
+    let installed = aws_s3_import_request("acme-prod", "us-east-1", "assets", "acme-imports");
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::CREATED, "body = {json:#}");
+    let deployment_id = serde_json::from_value::<StackImportResponse>(json)
+        .unwrap()
+        .deployment_id;
+    mark_imported_deployment_running(&fixture, &deployment_id, stack_with_storage("assets")).await;
+
+    let next_release_id = fixture
+        .state
+        .release_store
+        .create_release(
+            &alien_manager::auth::Subject::system(),
+            CreateReleaseParams {
+                project_id: "default".to_string(),
+                stacks: HashMap::from([(
+                    Platform::Aws,
+                    stack_with_storage("assets").add_extra_storage("extras"),
+                )]),
+                git_commit_sha: None,
+                git_commit_ref: None,
+                git_commit_message: None,
+                signed_stacks: Default::default(),
+                setup_templates: Default::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+
+    // The update registers a setup that also delivers `extras`.
+    let mut update = aws_two_store_import_request("acme-prod", "us-east-1", "assets", "extras");
+    update.release_id = Some(next_release_id.clone());
+    update.setup_fingerprint = "updated".to_string();
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &update).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let pending = fixture
+        .deployment_store
+        .get_deployment(&alien_manager::auth::Subject::system(), &deployment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let authorization = pending
+        .runtime_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.setup_update_authorization.clone())
+        .expect("the update records its authorization");
+
+    // The update fails and CloudFormation registers the properties it had before, for the same
+    // release the deployment now targets.
+    let mut rollback = installed.clone();
+    rollback.release_id = Some(next_release_id);
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &rollback).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let after = fixture
+        .deployment_store
+        .get_deployment(&alien_manager::auth::Subject::system(), &deployment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after
+            .runtime_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.setup_update_authorization.clone()),
+        Some(authorization),
+        "the rollback keeps the pending authorization"
+    );
+    assert_eq!(
+        serde_json::to_value(&after.stack_state).unwrap(),
+        serde_json::to_value(&pending.stack_state).unwrap()
+    );
 }
 
 /// A CloudFormation create-new network registration: the stack names its VPC and
