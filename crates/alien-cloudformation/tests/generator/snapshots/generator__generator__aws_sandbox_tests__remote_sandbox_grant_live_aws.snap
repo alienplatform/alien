@@ -24,7 +24,7 @@ Metadata:
       HeartbeatsMode:
         default: Heartbeats
       ManagementExternalId:
-        default: ExternalId
+        default: Management ExternalId (ManagementExternalId)
       ManagingAccountId:
         default: Image account ID
       ManagingRoleArn:

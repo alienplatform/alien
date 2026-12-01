@@ -48,7 +48,7 @@ Metadata:
       HostedZoneId:
         default: Hosted zone ID
       ManagementExternalId:
-        default: ExternalId
+        default: Management ExternalId (ManagementExternalId)
       ManagingAccountId:
         default: Image account ID
       ManagingRoleArn:

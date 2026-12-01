@@ -3216,7 +3216,12 @@ fn add_console_interface_metadata(
         );
     }
     for (parameter, label) in compute_parameter_labels(stack, settings.compute.as_ref()) {
-        insert_parameter_label(&mut parameter_labels, &parameter, &label);
+        // Setup-update instructions name these by key; the label shows it too.
+        insert_parameter_label(
+            &mut parameter_labels,
+            &parameter,
+            &format!("{label} ({parameter})"),
+        );
     }
     if !bindings_only && profile == alien_core::SetupConfigurationProfile::Advanced {
         insert_parameter_label(&mut parameter_labels, PARAM_UPDATES_MODE, "Updates");
@@ -3557,7 +3562,7 @@ fn add_management_external_id_parameter(template: &mut CfTemplate) {
         if let Some(Value::Object(labels)) = interface.get_mut("ParameterLabels") {
             labels.insert(
                 PARAM_MANAGEMENT_EXTERNAL_ID.to_string(),
-                json!({ "default": "ExternalId" }),
+                json!({ "default": format!("Management ExternalId ({PARAM_MANAGEMENT_EXTERNAL_ID})") }),
             );
         }
     }

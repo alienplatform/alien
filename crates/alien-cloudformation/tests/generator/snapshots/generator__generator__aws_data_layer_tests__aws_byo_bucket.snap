@@ -14,7 +14,7 @@ Metadata:
       - ManagementExternalId
     ParameterLabels:
       ManagementExternalId:
-        default: ExternalId
+        default: Management ExternalId (ManagementExternalId)
       ManagingRoleArn:
         default: Management role ARN
 Parameters:
