@@ -354,6 +354,20 @@ async fn stack_import_as(
             Ok(existing) => existing,
             Err(error) => return error.into_response(),
         };
+    // A deployer secret lives only in the customer's own secret store; the import never carries
+    // its value. Refused before the rollback branch, as on the normal path below.
+    if let Some(input) = source_stack.inputs.iter().find(|input| {
+        alien_core::is_deployer_secret_input(input)
+            && req
+                .input_values
+                .get(&input.id)
+                .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
+    }) {
+        return AlienError::new(ErrorData::BadRequest {
+            reason: alien_core::deployer_secret_value_refusal(&input.label),
+        })
+        .into_response();
+    }
     // Decided before the target release's gates are resolved: a rollback delivers the installed
     // setup's resources only, which a gate shared with an added resource would contradict.
     // A cloud stack that rolls back a setup update after its setup was imported registers the
@@ -393,7 +407,7 @@ async fn stack_import_as(
             Err(error) => return error.into_response(),
         };
         let (runtime_metadata, stack_state) =
-            match restore_previous_setup(existing, previous, restore_request_digest(&req)) {
+            match restore_previous_setup(existing, previous, restore_request_digest(&req, &previous.prepared_stack.inputs)) {
                 Ok(restored) => restored,
                 Err(error) => return error.into_response(),
             };
@@ -1667,13 +1681,29 @@ fn previous_setup_is_fresh(previous: &alien_core::PreviousSetup) -> bool {
 
 /// Hash of what a registration asks for, so a resend of the request the restore accepted is told
 /// from a fresh registration that changes inputs or settings. Values are hashed, never stored.
-fn restore_request_digest(req: &StackImportRequest) -> String {
+fn restore_request_digest(
+    req: &StackImportRequest,
+    inputs: &[alien_core::StackInputDefinition],
+) -> String {
+    // Secret and generated inputs are left out, so no hash of a secret value is stored.
+    let input_values: std::collections::BTreeMap<_, _> = req
+        .input_values
+        .iter()
+        .filter(|(id, _)| {
+            inputs
+                .iter()
+                .find(|input| input.id == **id)
+                .is_none_or(|input| {
+                    input.kind != alien_core::StackInputKind::Secret && !input.is_generated()
+                })
+        })
+        .collect();
     let request = serde_json::json!({
         "setupTarget": req.setup_target,
         "setupFingerprint": req.setup_fingerprint,
         "setupFingerprintVersion": req.setup_fingerprint_version,
         "releaseId": req.release_id,
-        "inputValues": req.input_values,
+        "inputValues": input_values,
         "stackSettings": req.stack_settings,
     });
     format!("{:x}", Sha256::digest(canonical_json(&request).as_bytes()))
@@ -1698,7 +1728,7 @@ fn restored_setup_registered_again(existing: &DeploymentRecord, req: &StackImpor
         && existing.setup_fingerprint.as_deref() == Some(previous.setup_fingerprint.as_str())
         && existing.setup_fingerprint_version == Some(previous.setup_fingerprint_version)
         && existing.current_release_id.as_deref() == previous.release_id.as_deref()
-        && previous.restored_request_digest.as_deref() == Some(restore_request_digest(req).as_str())
+        && previous.restored_request_digest.as_deref() == Some(restore_request_digest(req, &previous.prepared_stack.inputs).as_str())
         && metadata
             .prepared_stack
             .as_ref()
@@ -2976,6 +3006,48 @@ mod setup_update_authorization_tests {
             resources: vec![],
         }
     }
+
+    fn digest_input(id: &str, kind: alien_core::StackInputKind) -> alien_core::StackInputDefinition {
+        alien_core::StackInputDefinition {
+            id: id.to_string(),
+            kind,
+            when: None,
+            provided_by: vec![alien_core::StackInputProvider::Deployer],
+            required: false,
+            label: id.to_string(),
+            description: id.to_string(),
+            placeholder: None,
+            default: None,
+            generate: None,
+            platforms: None,
+            validation: None,
+            env: vec![],
+        }
+    }
+
+    #[test]
+    fn restore_request_digest_ignores_secret_input_values() {
+        let inputs = vec![
+            digest_input("plain", alien_core::StackInputKind::String),
+            digest_input("token", alien_core::StackInputKind::Secret),
+        ];
+        let mut with_secret = request();
+        with_secret.input_values.insert("plain".into(), "a".into());
+        with_secret.input_values.insert("token".into(), "s3cret".into());
+        let mut without_secret = request();
+        without_secret.input_values.insert("plain".into(), "a".into());
+        assert_eq!(
+            restore_request_digest(&with_secret, &inputs),
+            restore_request_digest(&without_secret, &inputs)
+        );
+        let mut changed = request();
+        changed.input_values.insert("plain".into(), "b".into());
+        assert_ne!(
+            restore_request_digest(&changed, &inputs),
+            restore_request_digest(&without_secret, &inputs)
+        );
+    }
+
 
     #[test]
     fn verified_setup_authority_binds_exact_request_and_release() {
