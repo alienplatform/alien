@@ -87,6 +87,23 @@ check "unverified in an archive of a text file fails" 1 "$(finding unverified "$
 check "verified in an archive fails without a rescan" 1 "$(finding verified "$tmp/bin.tgz")"
 check "archive whose contents show nothing fails" 1 "$(finding unverified "$tmp/clean.tgz")"
 check "nested archive of an executable warns" 0 "$(finding unverified "$tmp/nested.tgz")"
+# A nested archive whose name is shell or sed syntax is only ever data.
+# A command it could run would create scan-pwned in the working directory.
+rm -f scan-pwned
+cp "$tmp/bin.tgz" "$tmp/pack/x|;e touch scan-pwned;#.tgz"
+(cd "$tmp/pack" && tar -czf "$tmp/tricky.tgz" "x|;e touch scan-pwned;#.tgz")
+check "nested archive with a hostile name warns" 0 "$(finding unverified "$tmp/tricky.tgz")"
+[ ! -e scan-pwned ] || { rm -f scan-pwned; echo "FAIL an archive name ran a command"; failures=$((failures + 1)); }
+(cd "$tmp/pack" && tar -cf "$tmp/bin.tar" app && tar -cf "$tmp/text.tar" config.env)
+check "unverified in a tar of an executable warns" 0 "$(finding unverified "$tmp/bin.tar")"
+check "unverified in a tar of a text file fails" 1 "$(finding unverified "$tmp/text.tar")"
+if command -v zip >/dev/null && command -v unzip >/dev/null; then
+  (cd "$tmp/pack" && zip -q "$tmp/bin.zip" app && zip -q "$tmp/text.zip" config.env)
+  check "unverified in a zip of an executable warns" 0 "$(finding unverified "$tmp/bin.zip")"
+  check "unverified in a zip of a text file fails" 1 "$(finding unverified "$tmp/text.zip")"
+else
+  echo "skip zip cases: zip or unzip not installed"
+fi
 check "archive with a .. member fails" 1 "$(finding unverified "$tmp/escape.tgz")"
 check "unextractable archive fails" 1 "$(finding unverified "$tmp/bundle.zip")"
 ARCHIVE_MAX_BYTES=10 check "archive over the size cap fails" 1 "$(finding unverified "$tmp/bin.tgz")"

@@ -109,9 +109,16 @@ rescan_archive() { # file
   crc=0
   CLASSIFY_DEPTH=$((depth + 1)) bash "$0" "$sub/findings.json" "$sub/report" "$sub/warnings" || crc=$?
   [ "$crc" -eq 2 ] && return 1
-  # Name findings inside the archive by archive path plus member path.
-  sed "s|$out/|$file!|" "$sub/warnings" >> "$warnings"
-  sed "s|$out/|$file!|" "$sub/report" >> "$report"
+  # Name findings inside the archive by archive path plus member path. A literal string
+  # replacement: paths come from archive contents and must never become program text.
+  OUT_PREFIX="$out/" ARCHIVE_NAME="$file!" awk '
+    { i = index($0, ENVIRON["OUT_PREFIX"])
+      if (i) $0 = substr($0, 1, i - 1) ENVIRON["ARCHIVE_NAME"] substr($0, i + length(ENVIRON["OUT_PREFIX"]))
+      print }' "$sub/warnings" >> "$warnings"
+  OUT_PREFIX="$out/" ARCHIVE_NAME="$file!" awk '
+    { i = index($0, ENVIRON["OUT_PREFIX"])
+      if (i) $0 = substr($0, 1, i - 1) ENVIRON["ARCHIVE_NAME"] substr($0, i + length(ENVIRON["OUT_PREFIX"]))
+      print }' "$sub/report" >> "$report"
   [ "$crc" -eq 0 ]
 }
 
