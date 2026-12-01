@@ -2,8 +2,9 @@ name: Scan artifact paths for secrets
 description: >
   Runs TruffleHog on the exact paths an `actions/upload-artifact` step is about to upload. It fails
   on any finding (verified, unknown or unverified; a dead-looking key in a public artifact is still
-  a leak), except in compiled executables (ELF, Mach-O, PE), where only a verified finding fails
-  and other hits are printed as warnings. See classify.sh. Put it directly before the upload with the same `path`.
+  a leak), except in compiled executables (ELF, Mach-O, PE), including executables inside
+  archives, where only a verified finding fails and other hits are printed as warnings. See
+  classify.sh. Put it directly before the upload with the same `path`.
 
 inputs:
   path:
@@ -111,7 +112,8 @@ runs:
         echo "report-file=$report" >> "$GITHUB_OUTPUT"
         # Fail closed: output that does not parse is an error, not "no findings".
         crc=0
-        bash "$CLASSIFY" "$findings" "$report" "$dir/warnings.txt" || crc=$?
+        # TRUFFLEHOG_BIN lets the classifier look inside archives (npm packages of native binaries).
+        TRUFFLEHOG_BIN="$bin" bash "$CLASSIFY" "$findings" "$report" "$dir/warnings.txt" || crc=$?
         if [ "$crc" -eq 2 ]; then
           echo "::error::Could not parse TruffleHog output (exit code $rc)"
           exit 1
