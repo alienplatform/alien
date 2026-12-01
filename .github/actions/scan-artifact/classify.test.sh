@@ -14,7 +14,8 @@ finding() { # status file
   local verified=false err=""
   [ "$1" = verified ] && verified=true
   [ "$1" = unknown ] && err='"VerificationError":"unexpected status code 403",'
-  printf '{"DetectorName":"Box","Verified":%s,%s"SourceMetadata":{"Data":{"Filesystem":{"file":"%s","line":1}}}}\n' "$verified" "$err" "$2"
+  # Raw, RawV2 and Redacted carry the matched value in real output; the classifier must never print them.
+  printf '{"DetectorName":"Box","Verified":%s,%s"Raw":"rawvalue-sentinel","RawV2":"rawv2value-sentinel","Redacted":"redacted-sentinel","SourceMetadata":{"Data":{"Filesystem":{"file":"%s","line":1}}}}\n' "$verified" "$err" "$2"
 }
 
 failures=0
@@ -23,6 +24,9 @@ check() { # name expected-exit json
   printf '%s' "$3" > "$tmp/findings.json"
   bash "$classify" "$tmp/findings.json" "$tmp/report" "$tmp/warnings" || got=$?
   if [ "$got" -eq "$2" ]; then echo "ok   $1"; else echo "FAIL $1: expected exit $2, got $got"; failures=$((failures + 1)); fi
+  if cat "$tmp/report" "$tmp/warnings" 2>/dev/null | grep -qE '0123456789abcdef|sentinel'; then
+    echo "FAIL $1: a value was printed"; failures=$((failures + 1))
+  fi
 }
 
 for status in verified unknown unverified; do
@@ -39,7 +43,6 @@ check "executable warning plus text finding fails" 1 "$(finding unverified "$tmp
 $(finding unverified "$tmp/config.env")"
 
 grep -q "status=unverified (executable)" "$tmp/warnings" || { echo "FAIL warning line format"; failures=$((failures + 1)); }
-if grep -rq 0123456789abcdef "$tmp/report" "$tmp/warnings"; then echo "FAIL a value was printed"; failures=$((failures + 1)); fi
 
 [ "$failures" -eq 0 ] || { echo "$failures failed"; exit 1; }
 echo "all passed"
