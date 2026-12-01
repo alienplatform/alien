@@ -23,7 +23,7 @@
 //! also imported, the handler merges setup state. A collision
 //! with a native deployment returns 409.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::{
     extract::{Json, State},
@@ -361,13 +361,8 @@ async fn stack_import_as(
     if let Some(existing) = existing_deployment.as_ref().filter(|existing| {
         existing.import_source.is_some()
             && state.authz.can_import_setup(&subject, existing)
-            // A still-pending update keeps the installed-setup answer below: there the installed
-            // setup is the previous setup, so the rollback changes nothing.
-            && existing
-                .runtime_metadata
-                .as_ref()
-                .is_some_and(|metadata| metadata.setup_update_authorization.is_none())
-            && previous_setup_to_restore(existing, &req).is_some()
+            && previous_setup_to_restore(existing, &req)
+                .is_some_and(|previous| update_setup_was_imported(existing, previous))
     }) {
         if !(can_reconcile_after_import(existing) || existing.status == "update-pending") {
             // A 5xx, because the control plane retries those until its deadline and refuses a 4xx
@@ -414,7 +409,7 @@ async fn stack_import_as(
             activation_status: None,
             schedule_reconciliation: true,
             expected_updated_at: existing.updated_at,
-            input_values: existing.input_values.clone(),
+            input_values: previous.input_values.clone().into_iter().collect(),
         };
         let update = if let Some(authority) = &verified {
             if !authority.is_current() {
@@ -1573,6 +1568,39 @@ fn previous_setup_to_restore<'a>(
     .then_some(previous)
 }
 
+/// Whether the deployment holds the update's setup: its authorization was consumed by an apply,
+/// or the update's setup-owned resources were imported into the stack state.
+///
+/// A still-pending update whose setup was never imported leaves the installed setup's resources
+/// in place, so a rollback registration changes nothing and keeps the pending update offered.
+fn update_setup_was_imported(
+    existing: &DeploymentRecord,
+    previous: &alien_core::PreviousSetup,
+) -> bool {
+    let pending = existing
+        .runtime_metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.setup_update_authorization.is_some());
+    if !pending {
+        return true;
+    }
+    let Some(stack_state) = existing.stack_state.as_ref() else {
+        return false;
+    };
+    let held: BTreeMap<_, _> = stack_state
+        .resources
+        .iter()
+        .filter(|(_, resource)| resource.lifecycle == Some(ResourceLifecycle::Frozen))
+        .map(|(id, resource)| (id.clone(), serde_json::to_value(resource).ok()))
+        .collect();
+    let previous: BTreeMap<_, _> = previous
+        .frozen_resources
+        .iter()
+        .map(|(id, value)| (id.clone(), Some(value.clone())))
+        .collect();
+    held != previous
+}
+
 /// The runtime metadata and stack state of a deployment returned to its previous setup. Live
 /// resource state stays as it is; the previous setup's frozen resources replace the update's.
 fn restore_previous_setup(
@@ -1631,6 +1659,11 @@ fn previous_setup_before_update(
         prepared_stack: baseline.clone(),
         frozen_resources,
         persisted_gate_answers,
+        input_values: existing
+            .input_values
+            .iter()
+            .map(|(id, value)| (id.clone(), value.clone()))
+            .collect(),
     })
 }
 
@@ -3374,6 +3407,7 @@ mod setup_update_authorization_tests {
                 prepared_stack: baseline,
                 frozen_resources: Default::default(),
                 persisted_gate_answers: Default::default(),
+                input_values: Default::default(),
             });
         let mut rollback = request();
         rollback.setup_fingerprint = "old-artifact".into();
@@ -3383,6 +3417,51 @@ mod setup_update_authorization_tests {
             import_data: serde_json::json!({}),
         }];
         (existing, rollback)
+    }
+
+    /// A pending update whose setup was never imported leaves the installed resources in the stack
+    /// state, so its rollback is the no-op; once the update's resources were imported it restores.
+    #[test]
+    fn a_pending_update_is_restored_only_after_its_setup_was_imported() {
+        let (mut existing, _) = previous_setup_record();
+        let previous = existing
+            .runtime_metadata
+            .as_ref()
+            .unwrap()
+            .previous_setup
+            .clone()
+            .unwrap();
+        // Applied (no authorization): always the update's setup.
+        assert!(update_setup_was_imported(&existing, &previous));
+
+        let metadata = existing.runtime_metadata.as_mut().unwrap();
+        metadata.setup_update_authorization = Some(SetupUpdateAuthorization {
+            nonce: "n".into(),
+            baseline_frozen_digest: "a".into(),
+            target_frozen_digest: "b".into(),
+            release_id: "update-release".into(),
+            setup_target: "target".into(),
+            setup_fingerprint: "new-artifact".into(),
+            setup_fingerprint_version: 1,
+        });
+        // The stack state still holds exactly the previous setup's frozen resources.
+        let mut previous = previous;
+        previous.frozen_resources = Default::default();
+        assert!(!update_setup_was_imported(&existing, &previous));
+        // A frozen resource only the update holds.
+        let extra = alien_core::StackResourceState::new_pending(
+            "storage".into(),
+            alien_core::Resource::new(Storage::new("update-only".to_string()).build()),
+            Some(ResourceLifecycle::Frozen),
+            Vec::new(),
+        );
+        existing
+            .stack_state
+            .as_mut()
+            .unwrap()
+            .resources
+            .insert("update-only".into(), extra);
+        assert!(update_setup_was_imported(&existing, &previous));
     }
 
     /// The previous setup is accepted after its update was applied and while it is applying, from a

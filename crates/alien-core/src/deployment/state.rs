@@ -74,6 +74,10 @@ pub struct PreviousSetup {
     /// Frozen-gate answers of the previous setup.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub persisted_gate_answers: GateAnswers,
+    /// Input values of the previous setup. The reconcile holds them against the gate answers, so
+    /// they return together.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub input_values: BTreeMap<String, serde_json::Value>,
 }
 
 /// A setup report the manager declined, for display next to the waiting update.
