@@ -754,6 +754,19 @@ impl PreflightRunner {
             }
         }
         let platform = stack_state.platform;
+        // A registered setup update is a re-run of the installation's setup. The registration
+        // recorded its authorization for a target prepared as a setup run prepares it, from an
+        // empty state, so an installed AWS stack takes the machine workload secret grants there.
+        // Prepare the target the same way here, or its digest differs from the recorded one for
+        // every install made before those grants and the update is refused. An ordinary release
+        // has no authorization and keeps the installed stack's own grants. A direct setup's
+        // runtime keeps its own comparison and is left as it is.
+        if setup_update_authorization.is_some()
+            && platform == Platform::Aws
+            && setup_authority != Some(alien_core::InitialSetupAuthority::DirectSetup)
+        {
+            effective_config.setup_run = true;
+        }
         validate_installed_gate_platform_changes(
             stack_state.resources.iter().filter_map(|(id, resource)| {
                 (resource.status != alien_core::ResourceStatus::Deleted).then_some(id)
