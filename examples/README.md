@@ -25,6 +25,8 @@ Each example is a self-contained template you can initialize with `alien init`.
 | [extensions/budget-alert](./extensions/budget-alert) | An extension that adds an AWS budget alert, a custom resource with no controller. | Rust |
 | [extensions/dns-zone](./extensions/dns-zone) | An extension that adds a DNS zone, a custom resource with its own controllers. | Rust |
 
+Python workloads use the `alienplatform` SDK (`pip install alienplatform`). See [python-container](./python-container) for a Container built from a `uv` project, and [python-bindings](./python-bindings) for every resource call.
+
 Some repository directories are supporting projects or advanced source examples. `alien init`
 only lists directories with a valid `template.toml`, so every option it shows can be scaffolded.
 
