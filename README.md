@@ -115,6 +115,8 @@ export default new alien.Stack("files")
 
 The same resources map to each platform's native services: Storage becomes S3, Google Cloud Storage, Azure Blob Storage, or an S3-compatible store (MinIO, Ceph) on Kubernetes. Workers, queues, key-value stores and vaults work the same way. See [Infrastructure](https://alien.dev/docs/infrastructure).
 
+Your code reaches those resources through an SDK, not through hand-parsed environment variables: `@alienplatform/sdk` for TypeScript (`npm install @alienplatform/sdk`), `alienplatform` for Python (`pip install alienplatform`) and `alien-sdk` for Rust. See [Using resources](https://alien.dev/docs/infrastructure/using-resources).
+
 ## After one install
 
 Once a customer installs, you don't need access to their environment again:
@@ -170,6 +172,7 @@ More in [examples/](examples/).
 | [`crates/alien-operator`](crates/alien-operator) | The Operator that runs in pull-mode environments |
 | [`crates/alien-deploy-cli`](crates/alien-deploy-cli) | `alien-deploy`, run by a customer's admin |
 | [`packages/`](packages) | TypeScript SDKs |
+| [`crates/alien-bindings-python`](crates/alien-bindings-python) | The `alienplatform` Python SDK (on PyPI) |
 | [`infra/`](infra) | Helm chart and Terraform for running the manager, and cloud modules it uses |
 
 ## Documentation
