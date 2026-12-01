@@ -2102,7 +2102,7 @@ async fn a_rollback_while_the_imported_update_is_pending_returns_to_the_previous
     let metadata = after.runtime_metadata.as_ref().unwrap();
     assert!(metadata.setup_update_authorization.is_none());
     assert!(metadata.pending_prepared_stack.is_none());
-    assert!(metadata.previous_setup.is_none());
+    assert!(metadata.previous_setup.as_ref().is_some_and(|p| p.restored));
     assert_eq!(after.current_release_id, c_release);
     assert_eq!(
         after.setup_fingerprint,
@@ -2120,6 +2120,18 @@ async fn report_deployment(
     release_id: &str,
     edit: impl FnOnce(&mut alien_core::RuntimeMetadata),
 ) {
+    report_deployment_state(fixture, deployment_id, status, release_id, edit, |_| {}).await
+}
+
+/// Like `report_deployment`, also letting `edit_state` change the reported stack state.
+async fn report_deployment_state(
+    fixture: &Fixture,
+    deployment_id: &str,
+    status: DeploymentStatus,
+    release_id: &str,
+    edit: impl FnOnce(&mut alien_core::RuntimeMetadata),
+    edit_state: impl FnOnce(&mut Option<StackState>),
+) {
     let imported = fixture
         .deployment_store
         .get_deployment(&alien_manager::auth::Subject::system(), deployment_id)
@@ -2128,6 +2140,8 @@ async fn report_deployment(
         .expect("deployment must persist");
     let mut metadata = imported.runtime_metadata.clone().expect("runtime metadata");
     edit(&mut metadata);
+    let mut reported_state = imported.stack_state.clone();
+    edit_state(&mut reported_state);
     fixture
         .deployment_store
         .reconcile(
@@ -2148,7 +2162,7 @@ async fn report_deployment(
                         signer_lists: Vec::new(),
                     }),
                     target_release: None,
-                    stack_state: imported.stack_state,
+                    stack_state: reported_state,
                     error: None,
                     environment_info: imported.environment_info,
                     runtime_metadata: Some(metadata),
@@ -2287,7 +2301,7 @@ async fn a_rollback_after_the_update_was_applied_returns_to_the_previous_setup()
     );
     let metadata = after.runtime_metadata.as_ref().unwrap();
     assert_eq!(metadata.prepared_stack.as_ref(), Some(&c_prepared));
-    assert!(metadata.previous_setup.is_none());
+    assert!(metadata.previous_setup.as_ref().is_some_and(|p| p.restored));
     assert!(metadata.setup_update_authorization.is_none());
     let resources = &after.stack_state.as_ref().unwrap().resources;
     assert!(resources.contains_key("assets"));
@@ -5888,4 +5902,130 @@ async fn import_refuses_endpoint_source_ranges_the_manager_cannot_enforce() {
     let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &body).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "body = {json:#}");
     assert!(json.to_string().contains("does not enforce"), "{json:#}");
+}
+
+/// CloudFormation can send C's registration again after the one that already returned the
+/// deployment (the 200 was lost). It never gets a 4xx: it waits while the deployment reconciles
+/// and is accepted unchanged once it settled.
+#[tokio::test]
+async fn a_rollback_registered_twice_is_never_refused() {
+    let (fixture, deployment_id, installed, update) = install_then_register_update().await;
+    let update_release = update.release_id.clone().unwrap();
+    report_deployment(
+        &fixture,
+        &deployment_id,
+        DeploymentStatus::Running,
+        &update_release,
+        |metadata| metadata.setup_update_authorization = None,
+    )
+    .await;
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let restored = stored(&fixture, &deployment_id).await;
+
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    assert_eq!(
+        stored(&fixture, &deployment_id).await.updated_at,
+        restored.updated_at,
+        "the re-sent registration writes nothing"
+    );
+    report_deployment(
+        &fixture,
+        &deployment_id,
+        DeploymentStatus::Running,
+        fixture.release_id.as_deref().unwrap(),
+        |_| {},
+    )
+    .await;
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let after = stored(&fixture, &deployment_id).await;
+    assert_eq!(after.current_release_id, restored.current_release_id);
+    assert!(!after.stack_state.unwrap().resources.contains_key("extras"));
+}
+
+/// The way back is kept only while a CloudFormation rollback can still be running, and only
+/// with the release the deployment ran: otherwise the rollback is refused as before.
+#[tokio::test]
+async fn a_rollback_is_not_accepted_late_or_without_the_previous_release() {
+    for expire in [true, false] {
+        let (fixture, deployment_id, installed, update) = install_then_register_update().await;
+        let update_release = update.release_id.clone().unwrap();
+        report_deployment(
+            &fixture,
+            &deployment_id,
+            DeploymentStatus::Running,
+            &update_release,
+            |metadata| {
+                metadata.setup_update_authorization = None;
+                let previous = metadata.previous_setup.as_mut().unwrap();
+                if expire {
+                    previous.recorded_at = chrono::Utc::now() - chrono::Duration::hours(3);
+                } else {
+                    previous.release_id = None;
+                }
+            },
+        )
+        .await;
+        let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+        assert!(
+            status.is_client_error(),
+            "expire={expire}: {status} {json:#}"
+        );
+        let after = stored(&fixture, &deployment_id).await;
+        assert_eq!(
+            after.current_release_id.as_deref(),
+            Some(update_release.as_str())
+        );
+        assert!(after.stack_state.unwrap().resources.contains_key("extras"));
+    }
+}
+
+/// A rollback registered while the update is pending but its setup was never imported keeps the
+/// pending update: nothing was imported, so there is nothing to undo. Refreshes and heartbeats
+/// that change the held resources' status or outputs do not make it look imported.
+#[tokio::test]
+async fn a_rollback_of_a_never_imported_pending_update_changes_nothing() {
+    let (fixture, deployment_id, installed, _update) = install_then_register_update().await;
+    // The hosted product registers the update without importing its resources into the manager's
+    // state: report the state as it was before, with a refreshed status on what it holds.
+    report_deployment_state(
+        &fixture,
+        &deployment_id,
+        DeploymentStatus::Running,
+        fixture.release_id.as_deref().unwrap(),
+        |_| {},
+        |state| {
+            let state = state.as_mut().unwrap();
+            state.resources.remove("extras");
+            for resource in state.resources.values_mut() {
+                resource.retry_attempt += 1;
+            }
+        },
+    )
+    .await;
+    let before = stored(&fixture, &deployment_id).await;
+    assert!(before
+        .runtime_metadata
+        .as_ref()
+        .unwrap()
+        .setup_update_authorization
+        .is_some());
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let after = stored(&fixture, &deployment_id).await;
+    assert!(
+        after
+            .runtime_metadata
+            .as_ref()
+            .unwrap()
+            .setup_update_authorization
+            .is_some(),
+        "the pending update is kept"
+    );
+    assert_eq!(
+        serde_json::to_value(&after.stack_state).unwrap(),
+        serde_json::to_value(&before.stack_state).unwrap()
+    );
 }

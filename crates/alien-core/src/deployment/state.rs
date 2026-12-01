@@ -74,6 +74,13 @@ pub struct PreviousSetup {
     /// Frozen-gate answers of the previous setup.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub persisted_gate_answers: GateAnswers,
+    /// When the update's setup was imported. A rollback is accepted only within a bounded window
+    /// of this time.
+    pub recorded_at: chrono::DateTime<chrono::Utc>,
+    /// Set once the deployment returned to this setup, so a registration CloudFormation sends
+    /// again is recognised instead of refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restored: bool,
 }
 
 /// A setup report the manager declined, for display next to the waiting update.

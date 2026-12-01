@@ -409,7 +409,7 @@ async fn stack_import_as(
             activation_status: None,
             schedule_reconciliation: true,
             expected_updated_at: existing.updated_at,
-            input_values: restored_input_values(existing, previous),
+            input_values: restored_input_values(existing, previous, &req),
         };
         let update = if let Some(authority) = &verified {
             if !authority.is_current() {
@@ -428,6 +428,17 @@ async fn stack_import_as(
         };
         let updated = match update {
             Ok(updated) => updated,
+            // A sync or the loop wrote the row between the read and this write. A 4xx would fail
+            // the stack's rollback for good, so ask the control plane to retry.
+            Err(error) if error.code == "DEPLOYMENT_CHANGED_CONCURRENTLY" => {
+                return AlienError::new(ErrorData::ImportedDeploymentBusy {
+                    reason: format!(
+                        "Imported deployment '{}' changed while its rollback registered; retry",
+                        existing.id
+                    ),
+                })
+                .into_response();
+            }
             Err(error) => return error.into_response(),
         };
         let (deployment_token, deployment_token_expires_at) =
@@ -443,6 +454,37 @@ async fn stack_import_as(
                 deployment_token_expires_at,
                 stack_settings,
                 stack_state,
+            }),
+        )
+            .into_response();
+    }
+    // The registration of the setup the deployment was already returned to, sent again because
+    // the answer was lost: nothing to write.
+    if let Some(existing) = existing_deployment.as_ref().filter(|existing| {
+        existing.import_source.is_some()
+            && state.authz.can_import_setup(&subject, existing)
+            && restored_setup_registered_again(existing, &req)
+    }) {
+        let (deployment_token, deployment_token_expires_at) =
+            match response_token(&state, &subject, &req, existing).await {
+                Ok(token) => token,
+                Err(response) => return response,
+            };
+        let Some(stack_settings) = existing.stack_settings.clone() else {
+            return ErrorData::internal("imported deployment is missing stack_settings")
+                .into_response();
+        };
+        return (
+            StatusCode::OK,
+            Json(StackImportResponse {
+                deployment_id: existing.id.clone(),
+                deployment_token,
+                deployment_token_expires_at,
+                stack_settings,
+                stack_state: existing
+                    .stack_state
+                    .clone()
+                    .unwrap_or_else(|| StackState::new(req.platform)),
             }),
         )
             .into_response();
@@ -904,6 +946,26 @@ async fn stack_import_as(
                 .into_response();
         }
         if !activates_setup_reservation && !can_reconcile_after_import(&existing) {
+            // The same setup and release as the installed ones, such as a rollback registration
+            // CloudFormation sends again after one that already returned the deployment: it
+            // settles into an unchanged import, so it waits (a 5xx is retried) instead of failing.
+            if existing.setup_target.as_deref() == Some(req.setup_target.as_str())
+                && existing.setup_fingerprint.as_deref() == Some(req.setup_fingerprint.as_str())
+                && existing.setup_fingerprint_version == Some(req.setup_fingerprint_version)
+                && existing.current_release_id.as_deref() == Some(release.id.as_str())
+                && existing
+                    .runtime_metadata
+                    .as_ref()
+                    .is_some_and(|metadata| metadata.setup_update_authorization.is_none())
+            {
+                return AlienError::new(ErrorData::ImportedDeploymentBusy {
+                    reason: format!(
+                        "Imported deployment '{}' is reconciling; the registration retries until it settles",
+                        existing.id
+                    ),
+                })
+                .into_response();
+            }
             return AlienError::new(ErrorData::ImportedDeploymentConflict {
                     reason: format!(
                         "Imported deployment '{}' is currently reconciling; retry setup after it reaches a stable state",
@@ -1554,6 +1616,12 @@ fn previous_setup_to_restore<'a>(
     let version = req.setup_fingerprint_version;
     let row_fingerprint = existing.setup_fingerprint.as_deref()?;
     let current_release = existing.current_release_id.as_deref()?;
+    // Without the release it ran, a restore would pair the previous stack with the update's
+    // release, so it is refused. A stack rollback finishes within the control plane's registration
+    // window; after that the record is stale.
+    previous.release_id.as_ref()?;
+    previous_setup_is_fresh(previous).then_some(())?;
+    (!previous.restored).then_some(())?;
     (req.setup_target == previous.setup_target
         && req.setup_fingerprint == previous.setup_fingerprint
         && version == previous.setup_fingerprint_version
@@ -1566,6 +1634,44 @@ fn previous_setup_to_restore<'a>(
             || previous.release_id.as_deref() == Some(current_release))
         && validate_import_handoff(req, &previous.prepared_stack).is_ok())
     .then_some(previous)
+}
+
+/// Longest a CloudFormation rollback can still be registering after the update's setup was
+/// imported: the control plane's registration window (`serviceTimeoutSeconds`, 3300s by default)
+/// with room to spare.
+const PREVIOUS_SETUP_WINDOW: chrono::Duration = chrono::Duration::hours(2);
+
+fn previous_setup_is_fresh(previous: &alien_core::PreviousSetup) -> bool {
+    chrono::Utc::now() - previous.recorded_at <= PREVIOUS_SETUP_WINDOW
+}
+
+/// Whether `req` is the registration of the setup the deployment was returned to, which is still
+/// what it runs: the same setup artifact, the release it ran, no update pending, and exactly the
+/// setup-owned resources of its prepared stack. Only within the same window as the restore.
+fn restored_setup_registered_again(existing: &DeploymentRecord, req: &StackImportRequest) -> bool {
+    let Some(metadata) = existing.runtime_metadata.as_ref() else {
+        return false;
+    };
+    let Some(previous) = metadata.previous_setup.as_ref().filter(|p| p.restored) else {
+        return false;
+    };
+    metadata.setup_update_authorization.is_none()
+        && previous_setup_is_fresh(previous)
+        && req.setup_target == previous.setup_target
+        && req.setup_fingerprint == previous.setup_fingerprint
+        && req.setup_fingerprint_version == previous.setup_fingerprint_version
+        && existing.setup_target.as_deref() == Some(previous.setup_target.as_str())
+        && existing.setup_fingerprint.as_deref() == Some(previous.setup_fingerprint.as_str())
+        && existing.setup_fingerprint_version == Some(previous.setup_fingerprint_version)
+        && existing.current_release_id.as_deref() == previous.release_id.as_deref()
+        && req
+            .release_id
+            .as_deref()
+            .is_none_or(|release| Some(release) == previous.release_id.as_deref())
+        && metadata
+            .prepared_stack
+            .as_ref()
+            .is_some_and(|stack| validate_import_handoff(req, stack).is_ok())
 }
 
 /// Whether the deployment holds the update's setup: its authorization was consumed by an apply,
@@ -1587,16 +1693,26 @@ fn update_setup_was_imported(
     let Some(stack_state) = existing.stack_state.as_ref() else {
         return false;
     };
+    // Only what the import writes: the resource ids and their configuration. Status, outputs and
+    // internal state change with every refresh and heartbeat.
+    let config_of = |value: &serde_json::Value| value.get("config").cloned();
     let held: BTreeMap<_, _> = stack_state
         .resources
         .iter()
         .filter(|(_, resource)| resource.lifecycle == Some(ResourceLifecycle::Frozen))
-        .map(|(id, resource)| (id.clone(), serde_json::to_value(resource).ok()))
+        .map(|(id, resource)| {
+            (
+                id.clone(),
+                serde_json::to_value(resource)
+                    .ok()
+                    .and_then(|value| config_of(&value)),
+            )
+        })
         .collect();
     let previous: BTreeMap<_, _> = previous
         .frozen_resources
         .iter()
-        .map(|(id, value)| (id.clone(), Some(value.clone())))
+        .map(|(id, value)| (id.clone(), config_of(value)))
         .collect();
     held != previous
 }
@@ -1613,7 +1729,11 @@ fn restore_previous_setup(
     metadata.pending_prepared_stack = None;
     metadata.pending_prepared_release_id = None;
     metadata.setup_update_authorization = None;
-    metadata.previous_setup = None;
+    // Kept, marked, so the same registration sent again is recognised.
+    metadata.previous_setup = Some(alien_core::PreviousSetup {
+        restored: true,
+        ..previous.clone()
+    });
     let mut stack_state = existing.stack_state.clone().ok_or_else(|| {
         AlienError::new(ErrorData::ImportedDeploymentConflict {
             reason: format!("Imported deployment '{}' has no stack state", existing.id),
@@ -1659,16 +1779,20 @@ fn previous_setup_before_update(
         prepared_stack: baseline.clone(),
         frozen_resources,
         persisted_gate_answers,
+        recorded_at: chrono::Utc::now(),
+        restored: false,
     })
 }
 
-/// The deployment's input values after a rollback: the current ones, with the inputs that gate a
+/// The deployment's input values after a rollback: the current ones, with the non-secret inputs the
+/// rollback delivers taken from it, and the inputs that gate a
 /// setup resource returned to the previous setup's recorded answers, which the reconcile holds
 /// them against. Nothing else about the inputs is stored in the previous setup, so no secret
 /// or generated value is copied into the deployment record's metadata.
 fn restored_input_values(
     existing: &DeploymentRecord,
     previous: &alien_core::PreviousSetup,
+    req: &StackImportRequest,
 ) -> std::collections::HashMap<String, serde_json::Value> {
     let mut values: std::collections::HashMap<_, _> = existing
         .input_values
@@ -1676,8 +1800,13 @@ fn restored_input_values(
         .map(|(id, value)| (id.clone(), value.clone()))
         .collect();
     for input in &previous.prepared_stack.inputs {
-        if input.kind == alien_core::StackInputKind::Secret {
+        if input.kind == alien_core::StackInputKind::Secret || input.is_generated() {
             continue;
+        }
+        // The inputs the stack carries come back as the rollback delivers them, so a parameter the
+        // update changed returns to the previous value; gate inputs follow the recorded answers.
+        if let Some(value) = req.input_values.get(&input.id) {
+            values.insert(input.id.clone(), value.clone());
         }
         if let Some(answer) = previous.persisted_gate_answers.get(&input.id) {
             values.insert(input.id.clone(), serde_json::Value::Bool(*answer));
@@ -2138,14 +2267,19 @@ fn reimport_runtime_metadata(
             .is_some_and(|fingerprint| fingerprint == req.setup_fingerprint)
             .then(|| metadata.previous_setup.take())
             .flatten()
+            .filter(previous_setup_is_fresh)
     } else if pending_before {
         // A corrected update registered while one is pending still returns to the setup the
         // installation ran before either.
-        metadata.previous_setup.take().map(|mut previous| {
-            previous.update_release_id = release_id.to_string();
-            previous.update_setup_fingerprint = req.setup_fingerprint.clone();
-            previous
-        })
+        metadata
+            .previous_setup
+            .take()
+            .filter(previous_setup_is_fresh)
+            .map(|mut previous| {
+                previous.update_release_id = release_id.to_string();
+                previous.update_setup_fingerprint = req.setup_fingerprint.clone();
+                previous
+            })
     } else {
         previous_setup_before_update(existing, baseline_stack, release_id, req, answers_before)
     };
@@ -3426,6 +3560,8 @@ mod setup_update_authorization_tests {
                 prepared_stack: baseline,
                 frozen_resources: Default::default(),
                 persisted_gate_answers: Default::default(),
+                recorded_at: chrono::Utc::now(),
+                restored: false,
             });
         let mut rollback = request();
         rollback.setup_fingerprint = "old-artifact".into();
@@ -3585,7 +3721,7 @@ mod setup_update_authorization_tests {
             .clone()
             .unwrap();
         let (metadata, restored) = restore_previous_setup(&existing, &previous).unwrap();
-        assert!(metadata.previous_setup.is_none());
+        assert!(metadata.previous_setup.as_ref().is_some_and(|p| p.restored));
         assert!(metadata.pending_prepared_release_id.is_none());
         assert_eq!(
             metadata.prepared_stack.as_ref(),
