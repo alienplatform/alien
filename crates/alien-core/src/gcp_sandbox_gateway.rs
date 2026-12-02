@@ -8,16 +8,15 @@
 //! description in this file (names, ranges, ports, role permissions and firewall rules), and a
 //! differential test compares the two, so the two setup surfaces cannot drift apart.
 
-/// The one switch for Google Cloud internet egress through the gateway, on since the on-demand
-/// live test (`alien-test`, `gcp_sandbox_internet_live`) passed. Set to `false`, every plan-time
-/// path (build, release, the Terraform and CloudFormation render, deployment preparation)
+/// The one switch for Google Cloud internet egress through the gateway. Set to `false`, every
+/// plan-time path (build, release, the Terraform and CloudFormation render, deployment preparation)
 /// refuses a Google Cloud sandbox with egress `internet`, so no setup creates the network
 /// attachment, the gateway VMs or Private Service Connect resources, and no template pins a
 /// project to Private Service Connect.
 pub const INTERNET_EGRESS_AVAILABLE: bool = true;
 
-/// The refusal while [`INTERNET_EGRESS_AVAILABLE`] is off. Build, render and deployment checks
-/// all give this text.
+/// The refusal while [`INTERNET_EGRESS_AVAILABLE`] is off, or while the stack's gateway image does
+/// not serve the admin protocol. Build, render and deployment checks all give this text.
 pub const INTERNET_SANDBOX_UNAVAILABLE: &str = "Google Cloud internet egress through the egress \
      gateway is not available yet. Use egress none, or deploy the sandbox on another cloud.";
 
@@ -30,7 +29,7 @@ pub const DEFAULT_PLACEMENT_IS_PERMANENT: &str = "this sandbox uses Google's def
      deleted. To use egress `internet` later, deploy to a new project.";
 
 /// Whether Google Cloud sandboxes may declare egress `internet`: the switch, or a test that
-/// turned it on for its own thread or its whole process.
+/// turned it on for its own thread.
 pub fn internet_egress_available() -> bool {
     INTERNET_EGRESS_AVAILABLE || test_switch::forced()
 }

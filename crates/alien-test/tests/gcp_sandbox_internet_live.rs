@@ -1,9 +1,8 @@
 //! Google Cloud sandbox egress `internet` through the egress gateway, proven against a real
-//! project. `INTERNET_EGRESS_AVAILABLE` was turned on once this test passed; run it again before
-//! any change to the Google Cloud gateway path ships.
+//! project. Run it before any change to the Google Cloud gateway path ships.
 //!
-//! The test turns the switch on for its own process (the override exists only in test builds),
-//! then deploys `test-apps/sandbox-internet` with direct setup through the in-process manager:
+//! The test runs the shipped switch and gateway pin with no override. It deploys
+//! `test-apps/sandbox-internet` with direct setup through the in-process manager:
 //! the network attachment, the gateway subnet, NAT, firewall rules, both gateway VMs and the
 //! template that names the attachment are all created by the product's own setup. It then opens
 //! sandboxes and proves, from inside them:

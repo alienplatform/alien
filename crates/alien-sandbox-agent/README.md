@@ -620,8 +620,8 @@ used the default network can never run gateway-backed `internet` sandboxes, even
 sandbox is deleted. To use `internet` later, deploy to a new project. The plan also needs the
 gateway image setup installs to serve the gateway's admin protocol, as on Azure; the image this
 release pins does. The code path is behind one switch
-(`alien_core::gcp_sandbox_gateway::INTERNET_EGRESS_AVAILABLE`), turned on once the on-demand live
-test (`alien-test`, `gcp_sandbox_internet_live`) passed; set to `false`, the plan refuses a GCP
+(`alien_core::gcp_sandbox_gateway::INTERNET_EGRESS_AVAILABLE`), proven by the on-demand live test
+(`alien-test`, `gcp_sandbox_internet_live`); set to `false`, the plan refuses a GCP
 sandbox declared `internet` at build, release, setup render and deployment.
 
 Deleting a deployment with an `internet` sandbox leaves its network attachment, the attachment's

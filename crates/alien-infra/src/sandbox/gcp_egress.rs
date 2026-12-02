@@ -227,10 +227,9 @@ mod tests {
     }
 }
 
-/// Removes the deployment's shared signing key, gateway configuration and gateway replica secret
-/// from its own vault when the last Internet sandbox goes. They are written by the first Internet
-/// sandbox and used by every other one and by the gateway VMs, so a sandbox removed while others
-/// remain leaves them. The vault is only a name prefix in Secret Manager, so nothing else removes
+/// Removes the deployment's shared signing key and gateway configuration from its own vault
+/// when the last Internet sandbox goes. They are written by the first Internet sandbox and used
+/// by every other one and by the gateway VMs, so a sandbox removed while others remain leaves
 /// them. A vault the deployment only binds to is not Alien's to empty.
 pub(super) async fn delete_shared_secrets(
     ctx: &ResourceControllerContext<'_>,
@@ -246,11 +245,7 @@ pub(super) async fn delete_shared_secrets(
     }
     use alien_error::Context;
     let vault = egress::deployment_vault(ctx).await?;
-    for name in [
-        egress::GATEWAY_CONFIG,
-        egress::SIGNING_KEY,
-        egress::REPLICA_SECRET,
-    ] {
+    for name in [egress::GATEWAY_CONFIG, egress::SIGNING_KEY] {
         vault
             .delete_secret(name)
             .await

@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::core::ResourceControllerContext;
 use crate::error::{ErrorData, Result};
@@ -556,17 +556,18 @@ fn gateway_attachment(
 
 /// Refuses a template the project's placement cannot host, before it is created.
 ///
-/// Reading placement needs `compute.networkAttachments.list`, which setup grants with the gateway.
-/// A default-placement sandbox on a deployment that predates it cannot be read, and must not start
-/// failing for that, so there the check is best effort. For `internet` it is required.
+/// Reading placement needs `aiplatform.reasoningEngines.list` and `compute.networkAttachments.list`,
+/// which management holds only on a stack with an `internet` sandbox. A default-placement sandbox
+/// on any other stack is denied the read and is created without the check; any other read error
+/// is returned so the step runs again. For `internet` the read is required.
 async fn check_project_placement(
     ctx: &ResourceControllerContext<'_>,
     client: &std::sync::Arc<dyn alien_gcp_clients::gcp::agent_platform::AgentPlatformApi>,
     sandbox_id: &str,
     attachment: Option<&str>,
 ) -> Result<()> {
-    // While Google Cloud `internet` is not available no template asks for Private Service
-    // Connect, so a default-network template is created exactly as before, with no extra reads.
+    // With Google Cloud `internet` switched off no template asks for Private Service Connect,
+    // so a default-network template is created with no placement read.
     if attachment.is_none() && !alien_core::gcp_sandbox_gateway::internet_egress_available() {
         return Ok(());
     }
@@ -603,8 +604,12 @@ async fn check_project_placement(
     };
     let (templates, attachments) = match read.await {
         Ok(facts) => facts,
-        Err(error) if wanted == Placement::Default => {
-            warn!(id=%sandbox_id, error=%error, "could not read the project's sandbox placement; creating the template anyway");
+        Err(error)
+            if wanted == Placement::Default
+                && (error.code == "REMOTE_ACCESS_DENIED"
+                    || matches!(error.http_status_code, Some(401 | 403))) =>
+        {
+            debug!(id=%sandbox_id, error=%error, "not allowed to read the project's sandbox placement; creating the template without the check");
             return Ok(());
         }
         Err(error) => {
@@ -1790,9 +1795,9 @@ mod tests {
         assert_eq!(executor.status(), ResourceStatus::Deleted);
     }
 
-    /// An existing deployment's identity may not read the project's sandbox placement. A
-    /// default-network sandbox is still created: the read only guards a placement change, and a
-    /// denied read must not stop a template that worked before.
+    /// Management may read the project's sandbox placement only on a stack with an `internet`
+    /// sandbox. A default-network sandbox on any other stack is denied the read and is still
+    /// created, as before the read existed.
     #[tokio::test]
     async fn a_default_network_sandbox_is_created_when_the_placement_read_is_denied() {
         let mut m = MockAgentPlatformApi::new();
@@ -3217,8 +3222,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_default_sandbox_is_refused_before_the_template_in_a_psc_project() {
-        // A default template is checked against the project's placement once `internet` is
-        // available; before that nothing can have pinned a project to Private Service Connect.
+        // A default template is checked against the project's placement before it is created.
         use alien_gcp_clients::gcp::compute::{
             NetworkAttachment, NetworkAttachmentConnectedEndpoint,
         };
