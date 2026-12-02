@@ -178,6 +178,7 @@ pub fn step_client_config(
             region: region.clone(),
             credentials: GcpCredentials::AccessToken {
                 token: access_token.clone(),
+                quota_project_id: None,
             },
             service_overrides: None,
             project_number: None,

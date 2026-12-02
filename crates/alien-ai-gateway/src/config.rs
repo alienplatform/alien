@@ -55,7 +55,7 @@ async fn gcp_access_token() -> Result<Option<String>> {
         return Ok(None);
     };
     Ok(config.gcp_config().and_then(|g| match &g.credentials {
-        GcpCredentials::AccessToken { token } => Some(token.clone()),
+        GcpCredentials::AccessToken { token, .. } => Some(token.clone()),
         _ => None,
     }))
 }
@@ -194,7 +194,7 @@ pub async fn route_from_remote_ai_lease(
             .await?,
         ),
         (AiBinding::Vertex(_), ClientConfig::Gcp(config)) => match &config.credentials {
-            GcpCredentials::AccessToken { token } => {
+            GcpCredentials::AccessToken { token, .. } => {
                 AmbientCred::Bearer(BearerTokenCred::static_token(token.clone()))
             }
             _ => {

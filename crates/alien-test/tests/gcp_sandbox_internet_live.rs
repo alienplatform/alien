@@ -629,6 +629,7 @@ async fn act_as_workload(
                 let mut config = gcp_config();
                 config.credentials = GcpCredentials::AccessToken {
                     token: token.access_token,
+                    quota_project_id: None,
                 };
                 return Ok(config);
             }

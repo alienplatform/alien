@@ -2908,6 +2908,7 @@ users:
             region: "us-central1".to_string(),
             credentials: alien_core::GcpCredentials::AccessToken {
                 token: "test-token".to_string(),
+                quota_project_id: None,
             },
             service_overrides: None,
             project_number: None,

@@ -102,7 +102,10 @@ pub(crate) async fn materialize_remote_binding_lease(
                 client_config: ClientConfig::Gcp(Box::new(GcpClientConfig {
                     project_id: config.project_id,
                     region: config.region,
-                    credentials: GcpCredentials::AccessToken { token },
+                    credentials: GcpCredentials::AccessToken {
+                        token,
+                        quota_project_id: None,
+                    },
                     service_overrides: None,
                     project_number: config.project_number,
                 })),
@@ -212,6 +215,7 @@ mod tests {
             region: "us-central1".to_string(),
             credentials: GcpCredentials::AccessToken {
                 token: "opaque-token".to_string(),
+                quota_project_id: None,
             },
             service_overrides: None,
             project_number: None,

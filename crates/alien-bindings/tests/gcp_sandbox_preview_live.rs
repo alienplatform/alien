@@ -72,7 +72,10 @@ fn config(token: String) -> GcpClientConfig {
     GcpClientConfig {
         project_id: env("GCP_PROJECT"),
         region: env("GCP_REGION"),
-        credentials: GcpCredentials::AccessToken { token },
+        credentials: GcpCredentials::AccessToken {
+            token,
+            quota_project_id: None,
+        },
         service_overrides: None,
         project_number: None,
     }

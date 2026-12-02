@@ -722,7 +722,7 @@ impl TryFrom<GcpClientConfig> for RemoteGcpClientConfig {
                 "Remote Bindings GCP response contains service endpoint overrides",
             ));
         }
-        let GcpCredentials::AccessToken { token } = config.credentials else {
+        let GcpCredentials::AccessToken { token, .. } = config.credentials else {
             return Err(ErrorData::internal(
                 "Remote Bindings GCP response credentials are not a short-lived access token",
             ));

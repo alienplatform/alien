@@ -15,6 +15,7 @@ async fn reads_target_project_applied_quota_and_preserves_access_denied() {
             region: "us-central1".into(),
             credentials: GcpCredentials::AccessToken {
                 token: "test-token".into(),
+                quota_project_id: None,
             },
             service_overrides: Some(ServiceOverrides {
                 endpoints: HashMap::from([("cloudquotas".into(), server.base_url())]),

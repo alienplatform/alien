@@ -6843,6 +6843,7 @@ mod tests {
                 region: "us-central1".to_string(),
                 credentials: GcpCredentials::AccessToken {
                     token: "test-token".to_string(),
+                    quota_project_id: None,
                 },
                 service_overrides: Some(GcpServiceOverrides {
                     endpoints: HashMap::from([("compute".to_string(), endpoint)]),
@@ -6974,6 +6975,7 @@ mod tests {
                 region: "us-central1".to_string(),
                 credentials: GcpCredentials::AccessToken {
                     token: "test-token".to_string(),
+                    quota_project_id: None,
                 },
                 service_overrides: Some(GcpServiceOverrides {
                     endpoints: std::collections::HashMap::from([("compute".to_string(), endpoint)]),
