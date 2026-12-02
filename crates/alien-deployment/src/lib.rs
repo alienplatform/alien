@@ -209,8 +209,22 @@ pub async fn step(
         })
     {
         info!("A newer target release is available; starting update reconciliation");
+        // An authorization recorded for an earlier release is stale. One issued for this
+        // target is what lets its setup change through, and the manager sends it only once.
+        let target_release_id = current
+            .target_release
+            .as_ref()
+            .and_then(|target| target.release_id.clone());
         if let Some(metadata) = current.runtime_metadata.as_mut() {
-            metadata.setup_update_authorization = None;
+            if metadata
+                .setup_update_authorization
+                .as_ref()
+                .is_some_and(|authorization| {
+                    target_release_id.as_deref() != Some(authorization.release_id.as_str())
+                })
+            {
+                metadata.setup_update_authorization = None;
+            }
         }
         current.status = DeploymentStatus::UpdatePending;
     }

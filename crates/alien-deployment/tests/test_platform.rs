@@ -1606,6 +1606,82 @@ async fn a_setup_authorization_carries_to_a_newer_release_with_the_same_setup() 
     );
 }
 
+/// An Operator holds a `Running` deployment when the target release arrives. The authorization
+/// the manager issued for that release must survive the move to `UpdatePending`, so the update
+/// passes the setup check; one issued for another release is dropped there.
+async fn running_deployment_with_setup_target(
+    authorized_release: &str,
+) -> (DeploymentState, DeploymentConfig) {
+    let config = create_test_config("hash_v1", false);
+    let running = run_to_completion(
+        create_initial_state(create_test_stack("test-stack", "test-function")),
+        config.clone(),
+    )
+    .await;
+    assert_eq!(running.status, DeploymentStatus::Running);
+    let baseline = running
+        .runtime_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.prepared_stack.as_ref())
+        .expect("running deployment has prepared stack")
+        .setup_update_digest();
+    let with_storage = create_test_stack_with_storage("test-stack", "setup-storage", "test-function");
+    let target = run_to_completion(create_initial_state(with_storage.clone()), config.clone())
+        .await
+        .runtime_metadata
+        .and_then(|metadata| metadata.prepared_stack)
+        .expect("a deployment of the target stack has a prepared stack")
+        .setup_update_digest();
+    let mut state = running;
+    // Unlike `start_update`, the status stays `Running`: the step itself notices the target.
+    state.target_release = Some(ReleaseInfo {
+        release_id: Some("rel_v3".to_string()),
+        version: None,
+        description: None,
+        stack: with_storage,
+        signed: None,
+        signer_lists: Vec::new(),
+    });
+    state
+        .runtime_metadata
+        .as_mut()
+        .unwrap()
+        .setup_update_authorization = Some(SetupUpdateAuthorization {
+        nonce: "setup-revision".to_string(),
+        baseline_frozen_digest: baseline,
+        target_frozen_digest: target,
+        release_id: authorized_release.to_string(),
+        setup_target: "target".to_string(),
+        setup_fingerprint: "fingerprint".to_string(),
+        setup_fingerprint_version: 1,
+    });
+    (state, config)
+}
+
+#[tokio::test]
+async fn a_running_deployment_keeps_the_authorization_issued_for_its_target_release() {
+    let (state, config) = running_deployment_with_setup_target("rel_v3").await;
+    let step = alien_deployment::step(state, config, ClientConfig::Test, None)
+        .await
+        .expect("the authorized setup update passes the setup check");
+    assert_eq!(step.state.status, DeploymentStatus::Updating);
+}
+
+#[tokio::test]
+async fn a_running_deployment_drops_an_authorization_issued_for_another_release() {
+    let (state, config) = running_deployment_with_setup_target("rel_v2").await;
+    let error = alien_deployment::step(state, config, ClientConfig::Test, None)
+        .await
+        .expect_err("an authorization for another release does not cover this one");
+    let mut source = error.source.as_deref();
+    let mut codes = vec![error.code.clone()];
+    while let Some(inner) = source {
+        codes.push(inner.code.clone());
+        source = inner.source.as_deref();
+    }
+    assert!(codes.iter().any(|c| c == "DEPLOYMENT_SETUP_REQUIRED"), "{codes:?}");
+}
+
 #[tokio::test]
 /// A release that omits a setup-owned resource needs setup, exactly like one that adds one: the
 /// update stops for setup before changing anything, instead of completing with the resource and
