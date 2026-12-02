@@ -78,7 +78,10 @@ test("the dev channel reaches only the npm dev build workflow and its publish jo
   // Every other job hangs off resolve, which only runs for the stable channel.
   assert.match(jobs.get("resolve").if, /inputs\.channel == 'stable'/)
   for (const [name, job] of jobs) {
-    if (["publish-npm-dev", "publish-npm-dev-packages", "resolve"].includes(name)) continue
+    if (
+      ["publish-npm-dev", "publish-npm-dev-packages", "check-dev-source", "resolve"].includes(name)
+    )
+      continue
     assert.match(
       stableWorkflow
         .slice(stableWorkflow.indexOf(`\n  ${name}:\n`))
