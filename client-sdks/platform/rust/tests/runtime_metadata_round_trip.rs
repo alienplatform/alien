@@ -207,9 +207,22 @@ fn fully_populated_metadata() -> RuntimeMetadata {
             name: "my-app".to_string(),
             namespace: "my-app".to_string(),
         }),
-        // The generated platform spec learns `previousSetup` with the platform schema change that
-        // follows this one; until then a populated value would not survive the round trip.
-        previous_setup: None,
+        previous_setup: Some(alien_core::PreviousSetup {
+            setup_target: "aws".to_string(),
+            setup_fingerprint: "previous-fingerprint".to_string(),
+            setup_fingerprint_version: 1,
+            release_id: Some("rel_eeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string()),
+            update_release_id: "rel_ffffffffffffffffffffffffffff".to_string(),
+            update_setup_fingerprint: "update-fingerprint".to_string(),
+            prepared_stack: stack.clone(),
+            frozen_resources: [("assets".to_string(), json!({"status": "running"}))]
+                .into_iter()
+                .collect(),
+            persisted_gate_answers: [("gate".to_string(), true)].into_iter().collect(),
+            recorded_at: at,
+            restored: true,
+            restored_request_digest: Some("digest".to_string()),
+        }),
         deletion_policy: DeletionPolicy::Erase,
         airgapped_report: Some(AirgappedReportMetadata {
             written_at: Some(at),
