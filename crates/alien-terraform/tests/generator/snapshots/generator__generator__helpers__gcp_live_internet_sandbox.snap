@@ -745,9 +745,9 @@ resource "google_artifact_registry_repository" "agents_image" {
     google_project_iam_member.gcp_role_sandbox_heartbeat_management_binding_0,
     google_project_iam_custom_role.gcp_role_sandbox_management,
     google_project_iam_member.gcp_role_sandbox_management_management_binding_0,
-    google_project_iam_custom_role.gcp_role_use_sandbox_private_endpoint_network,
+    google_project_iam_custom_role.gcp_role_probe_and_register_sandbox_endpoint,
     google_project_iam_custom_role.gcp_role_manage_sandbox_private_endpoint,
-    google_project_iam_member.gcp_role_use_sandbox_private_endpoint_network_management_binding_0,
+    google_project_iam_member.gcp_role_probe_and_register_sandbox_endpoint_management_binding_0,
     google_project_iam_member.gcp_role_manage_sandbox_private_endpoint_management_binding_1,
     google_project_iam_custom_role.gcp_role_service_account_quota_metadata,
     google_project_iam_member.gcp_role_service_account_quota_metadata_management_binding_0,
@@ -869,9 +869,9 @@ resource "google_service_account" "agents_preview" {
     google_project_iam_member.gcp_role_sandbox_heartbeat_management_binding_0,
     google_project_iam_custom_role.gcp_role_sandbox_management,
     google_project_iam_member.gcp_role_sandbox_management_management_binding_0,
-    google_project_iam_custom_role.gcp_role_use_sandbox_private_endpoint_network,
+    google_project_iam_custom_role.gcp_role_probe_and_register_sandbox_endpoint,
     google_project_iam_custom_role.gcp_role_manage_sandbox_private_endpoint,
-    google_project_iam_member.gcp_role_use_sandbox_private_endpoint_network_management_binding_0,
+    google_project_iam_member.gcp_role_probe_and_register_sandbox_endpoint_management_binding_0,
     google_project_iam_member.gcp_role_manage_sandbox_private_endpoint_management_binding_1,
     google_project_iam_custom_role.gcp_role_service_account_quota_metadata,
     google_project_iam_member.gcp_role_service_account_quota_metadata_management_binding_0,
@@ -1538,12 +1538,12 @@ resource "google_project_iam_member" "gcp_role_sandbox_management_management_bin
   member  = "serviceAccount:${google_service_account.management.email}"
 }
 
-resource "google_project_iam_custom_role" "gcp_role_use_sandbox_private_endpoint_network" {
+resource "google_project_iam_custom_role" "gcp_role_probe_and_register_sandbox_endpoint" {
   count       = var.gcp_manage_custom_roles ? 1 : 0
   project     = var.gcp_project
-  role_id     = format("role_%s_use_sandbox_private_endpoint_network", local.gcp_custom_role_prefix)
-  title       = "${local.deployment_name}: Use Sandbox Private Endpoint Network"
-  description = "Used by ${local.deployment_name}. Read the project's sandbox placement, run the probe sandbox and register the private endpoint Internet sandboxes are reached through. Resource prefix: ${local.resource_prefix}."
+  role_id     = format("role_%s_probe_and_register_sandbox_endpoint", local.gcp_custom_role_prefix)
+  title       = "${local.deployment_name}: Probe And Register Sandbox Endpoint"
+  description = "Used by ${local.deployment_name}. Create, read, list and delete sandboxes in the project (never run code in them) to find the private endpoint's target, use the workload network, and register the endpoint in Service Directory. Resource prefix: ${local.resource_prefix}."
   stage       = "GA"
   permissions = [
     "aiplatform.reasoningEngines.list",
@@ -1584,9 +1584,9 @@ resource "google_project_iam_custom_role" "gcp_role_manage_sandbox_private_endpo
   ]
 }
 
-resource "google_project_iam_member" "gcp_role_use_sandbox_private_endpoint_network_management_binding_0" {
+resource "google_project_iam_member" "gcp_role_probe_and_register_sandbox_endpoint_management_binding_0" {
   project = var.gcp_project
-  role    = var.gcp_manage_custom_roles ? google_project_iam_custom_role.gcp_role_use_sandbox_private_endpoint_network[0].name : format("projects/%s/roles/role_%s_use_sandbox_private_endpoint_network", var.gcp_project, local.gcp_custom_role_prefix)
+  role    = var.gcp_manage_custom_roles ? google_project_iam_custom_role.gcp_role_probe_and_register_sandbox_endpoint[0].name : format("projects/%s/roles/role_%s_probe_and_register_sandbox_endpoint", var.gcp_project, local.gcp_custom_role_prefix)
   member  = "serviceAccount:${google_service_account.management.email}"
 }
 
@@ -1817,9 +1817,9 @@ resource "google_vertex_ai_reasoning_engine" "agents_engine" {
     google_project_iam_member.gcp_role_sandbox_heartbeat_management_binding_0,
     google_project_iam_custom_role.gcp_role_sandbox_management,
     google_project_iam_member.gcp_role_sandbox_management_management_binding_0,
-    google_project_iam_custom_role.gcp_role_use_sandbox_private_endpoint_network,
+    google_project_iam_custom_role.gcp_role_probe_and_register_sandbox_endpoint,
     google_project_iam_custom_role.gcp_role_manage_sandbox_private_endpoint,
-    google_project_iam_member.gcp_role_use_sandbox_private_endpoint_network_management_binding_0,
+    google_project_iam_member.gcp_role_probe_and_register_sandbox_endpoint_management_binding_0,
     google_project_iam_member.gcp_role_manage_sandbox_private_endpoint_management_binding_1,
     google_project_iam_custom_role.gcp_role_service_account_quota_metadata,
     google_project_iam_member.gcp_role_service_account_quota_metadata_management_binding_0,
@@ -1921,7 +1921,7 @@ resource "time_sleep" "gcp_iam_propagation" {
     google_project_iam_member.gcp_role_network_heartbeat_management_binding_0,
     google_project_iam_member.gcp_role_sandbox_heartbeat_management_binding_0,
     google_project_iam_member.gcp_role_sandbox_management_management_binding_0,
-    google_project_iam_member.gcp_role_use_sandbox_private_endpoint_network_management_binding_0,
+    google_project_iam_member.gcp_role_probe_and_register_sandbox_endpoint_management_binding_0,
     google_project_iam_member.gcp_role_manage_sandbox_private_endpoint_management_binding_1,
     google_project_iam_member.gcp_role_service_account_quota_metadata_management_binding_0,
     google_project_iam_member.iam_serviceaccountviewer_management_binding_1,
@@ -2002,9 +2002,9 @@ resource "terraform_data" "deployment_registration" {
     google_project_iam_member.gcp_role_sandbox_heartbeat_management_binding_0,
     google_project_iam_custom_role.gcp_role_sandbox_management,
     google_project_iam_member.gcp_role_sandbox_management_management_binding_0,
-    google_project_iam_custom_role.gcp_role_use_sandbox_private_endpoint_network,
+    google_project_iam_custom_role.gcp_role_probe_and_register_sandbox_endpoint,
     google_project_iam_custom_role.gcp_role_manage_sandbox_private_endpoint,
-    google_project_iam_member.gcp_role_use_sandbox_private_endpoint_network_management_binding_0,
+    google_project_iam_member.gcp_role_probe_and_register_sandbox_endpoint_management_binding_0,
     google_project_iam_member.gcp_role_manage_sandbox_private_endpoint_management_binding_1,
     google_project_iam_custom_role.gcp_role_service_account_quota_metadata,
     google_project_iam_member.gcp_role_service_account_quota_metadata_management_binding_0,
@@ -2120,7 +2120,7 @@ Names and purpose are authored documentation. Setup components below are derived
 | agents | agents |  | Frozen | google\_project\_iam\_custom\_role.gcp\_role\_sandbox\_templates, google\_vertex\_ai\_reasoning\_engine\_iam\_member.gcp\_role\_sandbox\_templates\_agents\_engine\_templates\_0, google\_artifact\_registry\_repository.agents\_image, google\_project\_iam\_custom\_role.gcp\_role\_sandbox\_image\_write, google\_artifact\_registry\_repository\_iam\_member.agents\_image\_write, google\_service\_account.agents\_preview, google\_project\_iam\_custom\_role.gcp\_role\_sandbox\_preview\_edge, google\_vertex\_ai\_reasoning\_engine\_iam\_member.gcp\_role\_sandbox\_preview\_edge\_agents\_engine\_preview\_0, google\_project\_iam\_custom\_role.gcp\_role\_sandbox\_preview\_sign, google\_service\_account\_iam\_member.agents\_preview\_sign\_operator\_sa |
 | Network | default-network | Provides the network and subnet connections used by application resources. | Frozen | google\_compute\_network.default\_network, google\_compute\_subnetwork.default\_network\_workload, google\_compute\_router.default\_network\_router, google\_compute\_router\_nat.default\_network\_nat, google\_compute\_firewall.default\_network\_internal, google\_compute\_subnetwork.default\_network\_sbx\_attachment, google\_compute\_network\_attachment.default\_network\_sbx\_attachment, google\_project\_service\_identity.default\_network\_sbx\_aiplatform\_agent, google\_project\_iam\_custom\_role.default\_network\_sbx\_attachment, google\_project\_iam\_member.default\_network\_sbx\_attachment\_agent, time\_sleep.default\_network\_sbx\_role\_propagation, google\_compute\_subnetwork.default\_network\_sbx\_gateway, google\_compute\_router.default\_network\_sbx\_gateway\_router, google\_compute\_router\_nat.default\_network\_sbx\_gateway\_nat, google\_compute\_firewall.default\_network\_sbx\_allow\_proxy, google\_compute\_firewall.default\_network\_sbx\_allow\_admin, google\_compute\_firewall.default\_network\_sbx\_deny\_attachment, google\_service\_account.default\_network\_sbx\_gateway, google\_project\_iam\_member.default\_network\_sbx\_gateway\_secrets, google\_compute\_instance.default\_network\_sbx\_gateway\_0, google\_compute\_instance.default\_network\_sbx\_gateway\_1 |
 | Sandbox egress gateway | sandbox-egress-gateway | Routes sandbox internet traffic through the configured egress policy. | Live |  |
-| Management identity | management | Grants ongoing management access within the deployment boundary. | Frozen | google\_service\_account.management, google\_project\_iam\_custom\_role.gcp\_role\_container\_heartbeat, google\_project\_iam\_member.gcp\_role\_container\_heartbeat\_management\_binding\_0, google\_project\_iam\_custom\_role.gcp\_role\_container\_provision\_inspect\_clo\_810962d4, google\_project\_iam\_custom\_role.gcp\_role\_container\_provision\_inspect\_clo\_57427f21, google\_project\_iam\_custom\_role.gcp\_role\_container\_provision\_inspect\_clo\_931128e1, google\_project\_iam\_member.gcp\_role\_container\_provision\_inspect\_clo\_810962d4\_management\_binding\_0, google\_project\_iam\_member.gcp\_role\_container\_provision\_inspect\_clo\_57427f21\_management\_binding\_1, google\_project\_iam\_member.gcp\_role\_container\_provision\_inspect\_clo\_931128e1\_management\_binding\_2, google\_project\_iam\_custom\_role.gcp\_role\_network\_heartbeat, google\_project\_iam\_member.gcp\_role\_network\_heartbeat\_management\_binding\_0, google\_project\_iam\_custom\_role.gcp\_role\_sandbox\_heartbeat, google\_project\_iam\_member.gcp\_role\_sandbox\_heartbeat\_management\_binding\_0, google\_project\_iam\_custom\_role.gcp\_role\_sandbox\_management, google\_project\_iam\_member.gcp\_role\_sandbox\_management\_management\_binding\_0, google\_project\_iam\_custom\_role.gcp\_role\_use\_sandbox\_private\_endpoint\_network, google\_project\_iam\_custom\_role.gcp\_role\_manage\_sandbox\_private\_endpoint, google\_project\_iam\_member.gcp\_role\_use\_sandbox\_private\_endpoint\_network\_management\_binding\_0, google\_project\_iam\_member.gcp\_role\_manage\_sandbox\_private\_endpoint\_management\_binding\_1, google\_project\_iam\_custom\_role.gcp\_role\_service\_account\_quota\_metadata, google\_project\_iam\_member.gcp\_role\_service\_account\_quota\_metadata\_management\_binding\_0, google\_project\_iam\_member.iam\_serviceaccountviewer\_management\_binding\_1, google\_project\_iam\_member.iam\_roleviewer\_management\_binding\_2, google\_project\_iam\_member.serviceusage\_serviceusageviewer\_management\_binding\_0, google\_project\_iam\_member.secretmanager\_viewer\_management\_binding\_0, google\_iam\_workload\_identity\_pool.management\_manager, google\_iam\_workload\_identity\_pool\_provider.management\_manager, google\_service\_account\_iam\_member.management\_manager |
+| Management identity | management | Grants ongoing management access within the deployment boundary. | Frozen | google\_service\_account.management, google\_project\_iam\_custom\_role.gcp\_role\_container\_heartbeat, google\_project\_iam\_member.gcp\_role\_container\_heartbeat\_management\_binding\_0, google\_project\_iam\_custom\_role.gcp\_role\_container\_provision\_inspect\_clo\_810962d4, google\_project\_iam\_custom\_role.gcp\_role\_container\_provision\_inspect\_clo\_57427f21, google\_project\_iam\_custom\_role.gcp\_role\_container\_provision\_inspect\_clo\_931128e1, google\_project\_iam\_member.gcp\_role\_container\_provision\_inspect\_clo\_810962d4\_management\_binding\_0, google\_project\_iam\_member.gcp\_role\_container\_provision\_inspect\_clo\_57427f21\_management\_binding\_1, google\_project\_iam\_member.gcp\_role\_container\_provision\_inspect\_clo\_931128e1\_management\_binding\_2, google\_project\_iam\_custom\_role.gcp\_role\_network\_heartbeat, google\_project\_iam\_member.gcp\_role\_network\_heartbeat\_management\_binding\_0, google\_project\_iam\_custom\_role.gcp\_role\_sandbox\_heartbeat, google\_project\_iam\_member.gcp\_role\_sandbox\_heartbeat\_management\_binding\_0, google\_project\_iam\_custom\_role.gcp\_role\_sandbox\_management, google\_project\_iam\_member.gcp\_role\_sandbox\_management\_management\_binding\_0, google\_project\_iam\_custom\_role.gcp\_role\_probe\_and\_register\_sandbox\_endpoint, google\_project\_iam\_custom\_role.gcp\_role\_manage\_sandbox\_private\_endpoint, google\_project\_iam\_member.gcp\_role\_probe\_and\_register\_sandbox\_endpoint\_management\_binding\_0, google\_project\_iam\_member.gcp\_role\_manage\_sandbox\_private\_endpoint\_management\_binding\_1, google\_project\_iam\_custom\_role.gcp\_role\_service\_account\_quota\_metadata, google\_project\_iam\_member.gcp\_role\_service\_account\_quota\_metadata\_management\_binding\_0, google\_project\_iam\_member.iam\_serviceaccountviewer\_management\_binding\_1, google\_project\_iam\_member.iam\_roleviewer\_management\_binding\_2, google\_project\_iam\_member.serviceusage\_serviceusageviewer\_management\_binding\_0, google\_project\_iam\_member.secretmanager\_viewer\_management\_binding\_0, google\_iam\_workload\_identity\_pool.management\_manager, google\_iam\_workload\_identity\_pool\_provider.management\_manager, google\_service\_account\_iam\_member.management\_manager |
 | Application secrets | secrets | Stores secrets delivered to application workloads. | Frozen | google\_project\_iam\_member.secretmanager\_secretaccessor\_operator\_sa\_secrets\_vault\_sandbox\_egress\_signing\_key\_read\_binding\_0, google\_project\_iam\_custom\_role.gcp\_role\_create\_secret\_manager\_secrets, google\_project\_iam\_custom\_role.gcp\_role\_write\_secret\_manager\_values, google\_project\_iam\_member.gcp\_role\_create\_secret\_manager\_secrets\_management\_secrets\_vault\_data\_write\_binding\_0, google\_project\_iam\_member.secretmanager\_secretversionadder\_management\_secrets\_vault\_data\_write\_binding\_1, google\_project\_iam\_member.gcp\_role\_write\_secret\_manager\_values\_management\_secrets\_vault\_data\_write\_binding\_2, google\_project\_iam\_member.secretmanager\_viewer\_management\_secrets\_vault\_heartbeat\_binding\_0 |
 | Service account (operator) | operator-sa | Grants application workloads the permissions declared by their permission profile. | Frozen | google\_service\_account.operator\_sa, google\_project\_iam\_custom\_role.gcp\_role\_sandbox\_execute, google\_project\_iam\_member.gcp\_role\_sandbox\_execute\_operator\_sa\_binding\_0, google\_project\_iam\_member.gcp\_role\_sandbox\_management\_operator\_sa\_binding\_0 |
 | Agent Platform engine (agents) | agents-engine | Hosts this sandbox in Google Cloud Agent Platform. | Frozen | google\_vertex\_ai\_reasoning\_engine.agents\_engine |

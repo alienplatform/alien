@@ -23,13 +23,14 @@
         // update: nothing here runs code in a session or reads its contents (a test holds this).
         //
         // Scope: the whole project. Service Directory ignores a resource-name condition on this
-        // path (measured: denied under a condition naming the exact namespace and service). A
-        // Frozen sandbox's engine already gets the same sandbox verbs project-wide from
-        // `sandbox/management`, and a Live sandbox's engine does not exist at setup, so an engine
-        // binding would narrow nothing. The address and forwarding rule verbs are in the next
-        // grant, limited to the deployment's own endpoint.
-        "label": "use-sandbox-private-endpoint-network",
-        "description": "Read the project's sandbox placement, run the probe sandbox and register the private endpoint Internet sandboxes are reached through.",
+        // path: create and delete stayed denied for over 8 minutes under a condition naming the
+        // namespace and service with the project number, with the project id, and by `endsWith`
+        // (measured). For a Frozen sandbox, management already holds these sandbox verbs
+        // project-wide through `sandbox/management`; a Live sandbox's engine does not exist at
+        // setup, so no setup binding can name it. The address and forwarding rule verbs are in
+        // the next grant, limited to the deployment's own endpoint.
+        "label": "probe-and-register-sandbox-endpoint",
+        "description": "Create, read, list and delete sandboxes in the project (never run code in them) to find the private endpoint's target, use the workload network, and register the endpoint in Service Directory.",
         "grant": {
           "permissions": [
             "aiplatform.reasoningEngines.list",

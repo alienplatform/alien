@@ -386,6 +386,10 @@ mod tests {
         ConnectionInfo, MockAgentPlatformApi, SandboxEnvironment,
     };
     use alien_gcp_clients::compute::{MockComputeApi, Operation};
+    use alien_permissions::{
+        generators::GcpRuntimePermissionsGenerator, get_permission_set, BindingTarget,
+        PermissionContext,
+    };
 
     /// The management grant that lets this controller create and delete the endpoint is limited
     /// to the address and rule `names` gives. A rename on either side fails here instead of as a
@@ -393,22 +397,27 @@ mod tests {
     /// project-wide grant, where it would reach another deployment's endpoint.
     #[test]
     fn the_endpoint_grant_covers_exactly_this_deployments_address_and_rule() {
-        use alien_permissions::generators::GcpRuntimePermissionsGenerator;
-        use alien_permissions::{get_permission_set, BindingTarget, PermissionContext};
-
         let context = PermissionContext::new()
             .with_stack_prefix("p")
             .with_project_name("proj")
             .with_project_number("123")
             .with_region("us-central1")
+            .with_resource_id("box")
+            .with_resource_name("p-box")
             .with_service_account_name("manager");
-        let plan = GcpRuntimePermissionsGenerator::new()
-            .generate_grant_plan(
-                get_permission_set("sandbox/private-endpoint").expect("set exists"),
-                BindingTarget::Stack,
-                &context,
-            )
-            .expect("plan");
+        for target in [BindingTarget::Stack, BindingTarget::Resource] {
+            let plan = GcpRuntimePermissionsGenerator::new()
+                .generate_grant_plan(
+                    get_permission_set("sandbox/private-endpoint").expect("set exists"),
+                    target,
+                    &context,
+                )
+                .expect("plan");
+            check_endpoint_grant(&plan);
+        }
+    }
+
+    fn check_endpoint_grant(plan: &alien_permissions::generators::GcpGrantPlan) {
         let (address, rule) = names("p");
         let endpoint_verb = |permission: &String| {
             permission.starts_with("compute.addresses.")
