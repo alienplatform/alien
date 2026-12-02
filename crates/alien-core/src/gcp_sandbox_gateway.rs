@@ -28,6 +28,14 @@ pub const DEFAULT_PLACEMENT_IS_PERMANENT: &str = "this sandbox uses Google's def
      with egress `internet` through the deployment's egress gateway, even after every sandbox is \
      deleted. To use egress `internet` later, deploy to a new project.";
 
+/// Said at plan time for a Google Cloud sandbox on Google's default network in a stack that also
+/// has an `internet` sandbox. A project's first sandbox template fixes the network all its
+/// sandboxes use, so the two can never run in one deployment.
+pub const MIXED_PLACEMENT_IS_REFUSED: &str = "this sandbox uses Google's default network and \
+     the stack also has a sandbox with egress `internet`. A Google Cloud project runs all its \
+     sandboxes on one network, so they cannot be deployed together. Declare this sandbox with \
+     egress `internet`, or deploy it to another project.";
+
 /// Whether Google Cloud sandboxes may declare egress `internet`: the switch, or a test that
 /// turned it on for its own thread.
 pub fn internet_egress_available() -> bool {

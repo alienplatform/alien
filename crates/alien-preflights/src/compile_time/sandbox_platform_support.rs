@@ -28,7 +28,7 @@ impl CompileTimeCheck for SandboxPlatformSupportCheck {
     }
 
     async fn check(&self, stack: &Stack, platform: Platform) -> Result<CheckResult> {
-        let errors: Vec<String> = stack
+        let mut errors: Vec<String> = stack
             .resources()
             .filter_map(|(_, entry)| {
                 entry
@@ -161,6 +161,24 @@ impl CompileTimeCheck for SandboxPlatformSupportCheck {
                     .map(|error| format!("Sandbox '{}': {error}", sandbox.id()))
             })
             .collect();
+        // A Google Cloud project's first sandbox template fixes the network all its sandboxes
+        // use: Private Service Connect for `internet`, Google's default network for the others.
+        // A stack with both could never run all of them, so it is refused before setup.
+        if platform == Platform::Gcp && alien_core::sandbox_egress::has_internet_sandbox(stack) {
+            errors.extend(
+                stack
+                    .resources()
+                    .filter_map(|(_, entry)| entry.config.downcast_ref::<Sandbox>())
+                    .filter(|sandbox| sandbox.egress != SandboxEgress::Internet)
+                    .map(|sandbox| {
+                        format!(
+                            "Sandbox '{}': {}",
+                            sandbox.id(),
+                            alien_core::gcp_sandbox_gateway::MIXED_PLACEMENT_IS_REFUSED
+                        )
+                    }),
+            );
+        }
 
         let mut warnings = stack
             .resources()
@@ -914,6 +932,52 @@ mod tests {
         );
         drop(on);
 
+        let allowed = SandboxPlatformSupportCheck
+            .check(&stack, Platform::Gcp)
+            .await
+            .unwrap();
+        assert!(allowed.success, "{:?}", allowed.errors);
+    }
+
+    /// A Google Cloud stack with an `internet` sandbox and a default-network one is refused,
+    /// naming the default-network sandbox: one project cannot host both. Each alone passes.
+    #[tokio::test]
+    async fn a_gcp_stack_mixing_internet_and_default_network_sandboxes_is_refused() {
+        let mut stack = stack_with(sandbox("agent", None, SandboxEgress::Internet));
+        stack.permissions.profiles.insert(
+            "worker".to_string(),
+            alien_core::permissions::PermissionProfile::new()
+                .resource("agent", ["sandbox/execute"]),
+        );
+        for egress in [SandboxEgress::None, SandboxEgress::Allow] {
+            let mut mixed = stack.clone();
+            let other = sandbox("tools", None, egress.clone());
+            mixed.resources.insert(
+                "tools".to_string(),
+                ResourceEntry {
+                    config: alien_core::Resource::new(other),
+                    lifecycle: ResourceLifecycle::Frozen,
+                    dependencies: Vec::new(),
+                    display_name: None,
+                    description: None,
+                    remote_access: false,
+                    enabled_when: None,
+                },
+            );
+            let refused = SandboxPlatformSupportCheck
+                .check(&mixed, Platform::Gcp)
+                .await
+                .unwrap();
+            assert!(!refused.success, "{egress:?}");
+            assert_eq!(
+                refused.errors,
+                vec![format!(
+                    "Sandbox 'tools': {}",
+                    alien_core::gcp_sandbox_gateway::MIXED_PLACEMENT_IS_REFUSED
+                )],
+                "{egress:?}"
+            );
+        }
         let allowed = SandboxPlatformSupportCheck
             .check(&stack, Platform::Gcp)
             .await
