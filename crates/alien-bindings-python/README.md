@@ -2,11 +2,17 @@
 
 `alienplatform` gives async Python applications typed access to resources linked by Alien. Provider selection, short-lived credential refresh, error metadata, and cloud behavior stay in the shared Rust binding core.
 
-The package is under development and is not published to a package registry yet.
+Install it from PyPI:
+
+```bash
+pip install alienplatform
+```
+
+Python 3.10 or newer. Add the `worker` extra (`pip install "alienplatform[worker]"`) for a Python Worker that receives queue events. Use the SDK instead of parsing `ALIEN_<ID>_BINDING` variables by hand: it reads them, authenticates with the workload's cloud identity, and returns ready-to-use clients. Docs: <https://alien.dev/docs/reference/sdk/python>.
 
 ## Local development
 
-Build an editable local-provider package from the repository root:
+To work on the package itself, build an editable local-provider package from the repository root:
 
 ```bash
 python -m venv .venv

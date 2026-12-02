@@ -66,11 +66,27 @@ pub(crate) fn signer_marker(
     ))
 }
 
-/// Account id of the signing identity: readable, at most 30 characters, deterministic.
-pub(crate) fn preview_signer_account_id(resource_prefix: &str, sandbox_id: &str) -> String {
-    let full = format!("{resource_prefix}-{sandbox_id}-preview")
-        .to_lowercase()
-        .replace('_', "-");
+/// Account id of the signing identity: readable, at most 30 characters, and different for every
+/// install. Google's sandbox edge keeps the keys it fetched for a signer's email and does not fetch
+/// them again for a key it does not know, so a signer that reused the email of one an earlier
+/// install deleted would have every credential it signs refused for hours. The deployment id is
+/// new for each install and the same for every retry and update of one.
+pub(crate) fn preview_signer_account_id(
+    resource_prefix: &str,
+    sandbox_id: &str,
+    deployment_id: &str,
+) -> String {
+    let full = signer_base(resource_prefix, sandbox_id);
+    let digest = Sha256::digest(format!("{full}/{deployment_id}").as_bytes());
+    let hash: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    let head: String = full.chars().take(21).collect();
+    format!("{}-{hash}", head.trim_matches('-'))
+}
+
+/// The name signers had before it carried the deployment. An install made then keeps its signer
+/// under this name, and teardown still finds it.
+pub(crate) fn earlier_preview_signer_account_id(resource_prefix: &str, sandbox_id: &str) -> String {
+    let full = signer_base(resource_prefix, sandbox_id);
     if full.len() <= 30 {
         return full.trim_matches('-').to_string();
     }
@@ -78,6 +94,40 @@ pub(crate) fn preview_signer_account_id(resource_prefix: &str, sandbox_id: &str)
     let hash: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
     let head: String = full.chars().take(21).collect();
     format!("{}-{hash}", head.trim_matches('-'))
+}
+
+fn signer_base(resource_prefix: &str, sandbox_id: &str) -> String {
+    format!("{resource_prefix}-{sandbox_id}-preview")
+        .to_lowercase()
+        .replace('_', "-")
+}
+
+/// Whether `email` is a service account this deployment's setup made: it exists and its
+/// description carries `owner`. A missing account is `false`.
+async fn signer_is_ours(
+    iam: &dyn alien_gcp_clients::iam::IamApi,
+    email: &str,
+    owner: &str,
+    sandbox_id: &str,
+) -> Result<bool> {
+    match iam.get_service_account(email.to_string()).await {
+        Ok(account) => Ok(account
+            .description
+            .as_deref()
+            .is_some_and(|text| crate::setup_owner::description_names_owner(text, owner))),
+        Err(error)
+            if matches!(
+                error.error,
+                Some(alien_client_core::ErrorData::RemoteResourceNotFound { .. })
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error).context(ErrorData::CloudPlatformError {
+            message: format!("Failed to read service account {email} to check ownership"),
+            resource_id: Some(sandbox_id.to_string()),
+        })?,
+    }
 }
 
 fn missing(config_id: &str, what: &str) -> AlienError<ErrorData> {
@@ -178,16 +228,37 @@ pub(crate) async fn set_up_engine_access(
     let mut signer_email = None;
 
     let iam = ctx.service_provider.get_gcp_iam_client(gcp_config)?;
-    let account_id = preview_signer_account_id(ctx.resource_prefix, &sandbox.id);
-    let email = format!(
-        "{account_id}@{}.iam.gserviceaccount.com",
-        gcp_config.project_id
-    );
-    let owner = crate::setup_owner::owner_value(
-        ctx.resource_prefix,
-        &sandbox.id,
-        ctx.setup_owner_deployment_id()?,
-    );
+    let deployment_id = ctx.setup_owner_deployment_id()?;
+    let owner = crate::setup_owner::owner_value(ctx.resource_prefix, &sandbox.id, deployment_id);
+    let email_of = |account_id: &str| {
+        format!(
+            "{account_id}@{}.iam.gserviceaccount.com",
+            gcp_config.project_id
+        )
+    };
+    // An install keeps the signer it already has: the one it recorded, else one made under the
+    // earlier name that carries this deployment's marker (an install made before names carried
+    // the deployment, whose record an older manager may have dropped). Otherwise the signer gets
+    // this install's own name.
+    let email = match &record.signer_created {
+        Some(recorded) => recorded.clone(),
+        None => {
+            let earlier = email_of(&earlier_preview_signer_account_id(
+                ctx.resource_prefix,
+                &sandbox.id,
+            ));
+            if signer_is_ours(iam.as_ref(), &earlier, &owner, &sandbox.id).await? {
+                earlier
+            } else {
+                email_of(&preview_signer_account_id(
+                    ctx.resource_prefix,
+                    &sandbox.id,
+                    deployment_id,
+                ))
+            }
+        }
+    };
+    let account_id = email.split('@').next().unwrap_or_default().to_string();
     let marker = crate::setup_owner::description_marker(&owner);
     let created = iam
         .create_service_account(
@@ -457,45 +528,30 @@ pub(crate) async fn tear_down_engine_access(
     Ok(())
 }
 
-/// Deletes the preview signer when its description carries this deployment's marker, for a
-/// teardown whose state lost `EngineSetupRecord`. An account without the marker (made by the
-/// Terraform package or by somebody else) is left alone.
+/// Deletes each preview signer, under either name, whose description carries this deployment's
+/// marker, so teardown also removes one the setup record does not name. An account without the
+/// marker (made by the Terraform package or by somebody else) is left alone.
 pub(crate) async fn remove_marked_signer(
     ctx: &ResourceControllerContext<'_>,
     sandbox_id: &str,
 ) -> Result<()> {
     let gcp_config = ctx.get_gcp_config()?;
     let iam = ctx.service_provider.get_gcp_iam_client(gcp_config)?;
-    let account_id = preview_signer_account_id(ctx.resource_prefix, sandbox_id);
-    let email = format!(
-        "{account_id}@{}.iam.gserviceaccount.com",
-        gcp_config.project_id
-    );
-    let owner = crate::setup_owner::owner_value(
-        ctx.resource_prefix,
-        sandbox_id,
-        ctx.setup_owner_deployment_id()?,
-    );
-    let existing = match iam.get_service_account(email.clone()).await {
-        Ok(account) => account,
-        Err(error)
-            if matches!(
-                error.error,
-                Some(alien_client_core::ErrorData::RemoteResourceNotFound { .. })
-            ) =>
-        {
-            return Ok(());
+    let deployment_id = ctx.setup_owner_deployment_id()?;
+    let owner = crate::setup_owner::owner_value(ctx.resource_prefix, sandbox_id, deployment_id);
+    // Both names: an older manager rerunning setup on this deployment makes a signer under the
+    // earlier name next to this install's, and both carry the marker.
+    for account_id in [
+        preview_signer_account_id(ctx.resource_prefix, sandbox_id, deployment_id),
+        earlier_preview_signer_account_id(ctx.resource_prefix, sandbox_id),
+    ] {
+        let email = format!(
+            "{account_id}@{}.iam.gserviceaccount.com",
+            gcp_config.project_id
+        );
+        if !signer_is_ours(iam.as_ref(), &email, &owner, sandbox_id).await? {
+            continue;
         }
-        Err(error) => Err(error).context(ErrorData::CloudPlatformError {
-            message: format!("Failed to read service account {email} to check ownership"),
-            resource_id: Some(sandbox_id.to_string()),
-        })?,
-    };
-    if existing
-        .description
-        .as_deref()
-        .is_some_and(|text| crate::setup_owner::description_names_owner(text, &owner))
-    {
         if let Err(error) = iam.delete_service_account(email.clone()).await {
             if !matches!(
                 error.error,
@@ -516,18 +572,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn signer_account_id_fits_the_limit_and_is_stable() {
-        let short = preview_signer_account_id("r0ea24e8", "box");
-        assert_eq!(short, "r0ea24e8-box-preview");
-        let long = preview_signer_account_id("r0ea24e8", "a-very-long-sandbox-identifier");
-        assert!(long.len() <= 30, "{long}");
-        assert_eq!(
-            long,
-            preview_signer_account_id("r0ea24e8", "a-very-long-sandbox-identifier")
-        );
+    fn signer_account_id_fits_the_limit_and_differs_per_install() {
+        for sandbox in ["box", "a-very-long-sandbox-identifier"] {
+            let first = preview_signer_account_id("r0ea24e8", sandbox, "dep_first");
+            assert!(first.len() <= 30, "{first}");
+            assert!(first.starts_with("r0ea24e8-"), "{first}");
+            // A retry or an update of the same install keeps the name.
+            assert_eq!(
+                first,
+                preview_signer_account_id("r0ea24e8", sandbox, "dep_first")
+            );
+            // Another install under the same prefix gets another name, so it never reuses an
+            // email the sandbox edge still holds keys for.
+            assert_ne!(
+                first,
+                preview_signer_account_id("r0ea24e8", sandbox, "dep_second")
+            );
+        }
         assert_ne!(
-            long,
-            preview_signer_account_id("r0ea24e8", "a-very-long-sandbox-identifieR2")
+            preview_signer_account_id("r0ea24e8", "a-very-long-sandbox-identifier", "dep_first"),
+            preview_signer_account_id("r0ea24e8", "a-very-long-sandbox-identifieR2", "dep_first")
+        );
+    }
+
+    #[test]
+    fn the_earlier_name_is_unchanged() {
+        assert_eq!(
+            earlier_preview_signer_account_id("r0ea24e8", "box"),
+            "r0ea24e8-box-preview"
+        );
+        assert_eq!(
+            earlier_preview_signer_account_id("r0ea24e8", "a-very-long-sandbox-identifier"),
+            "r0ea24e8-a-very-long-affb916e"
         );
     }
 }

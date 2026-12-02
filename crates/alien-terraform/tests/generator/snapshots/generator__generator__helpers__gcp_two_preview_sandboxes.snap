@@ -584,9 +584,16 @@ resource "google_artifact_registry_repository" "agents_image" {
 
 resource "google_service_account" "agents_preview" {
   project      = var.gcp_project
-  account_id   = format("%s-%s", trim(substr(replace(lower(format("a-%s-agents_preview", local.resource_prefix)), "_", "-"), 0, 21), "-"), substr(sha1(replace(lower(format("%s-agents_preview", local.resource_prefix)), "_", "-")), 0, 8))
+  account_id   = format("%s-%s", trim(substr(replace(lower(format("a-%s-agents_preview", local.resource_prefix)), "_", "-"), 0, 21), "-"), substr(sha1(format("%s/%s", replace(lower(format("%s-agents_preview", local.resource_prefix)), "_", "-"), random_id.resource_prefix.hex)), 0, 8))
   display_name = "${local.deployment_name}: Preview edge signer (agents)"
   description  = "Signs the short-lived credential the Agent Platform edge checks for preview. Holds the execute verb on this deployment's engine and nothing else."
+
+  lifecycle {
+    ignore_changes = [
+      account_id
+    ]
+  }
+
   depends_on = [
     google_vertex_ai_reasoning_engine.agents_engine
   ]
@@ -671,9 +678,16 @@ resource "google_artifact_registry_repository" "jobs_image" {
 
 resource "google_service_account" "jobs_preview" {
   project      = var.gcp_project
-  account_id   = format("%s-%s", trim(substr(replace(lower(format("a-%s-jobs_preview", local.resource_prefix)), "_", "-"), 0, 21), "-"), substr(sha1(replace(lower(format("%s-jobs_preview", local.resource_prefix)), "_", "-")), 0, 8))
+  account_id   = format("%s-%s", trim(substr(replace(lower(format("a-%s-jobs_preview", local.resource_prefix)), "_", "-"), 0, 21), "-"), substr(sha1(format("%s/%s", replace(lower(format("%s-jobs_preview", local.resource_prefix)), "_", "-"), random_id.resource_prefix.hex)), 0, 8))
   display_name = "${local.deployment_name}: Preview edge signer (jobs)"
   description  = "Signs the short-lived credential the Agent Platform edge checks for preview. Holds the execute verb on this deployment's engine and nothing else."
+
+  lifecycle {
+    ignore_changes = [
+      account_id
+    ]
+  }
+
   depends_on = [
     google_vertex_ai_reasoning_engine.jobs_engine
   ]

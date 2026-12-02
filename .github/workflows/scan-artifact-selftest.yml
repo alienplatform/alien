@@ -1,7 +1,7 @@
 name: Scan action self-test
 
 # Proves the scan-artifact action runs on every runner OS it is used on (including the bash 3.2
-# of macOS runners) and fails on a planted fake key.
+# of macOS runners), fails on a planted fake key, and sorts findings in executables correctly.
 on:
   pull_request:
     paths:
@@ -30,6 +30,10 @@ jobs:
       - name: Show bash versions
         shell: bash
         run: bash --version | head -1; /bin/bash --version | head -1
+
+      - name: Classifier fails text findings and warns on unverified ones in executables
+        shell: bash
+        run: bash .github/actions/scan-artifact/classify.test.sh
 
       - name: Plant a clean file and a fake key
         shell: bash
