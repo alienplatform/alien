@@ -614,20 +614,24 @@ the signed digest. Egress changes always need the customer's setup.
 
 ## Egress on GCP
 
-**`internet` on GCP is not available yet.** Today the plan refuses a GCP sandbox declared
-`internet` with "Google Cloud internet egress through the egress gateway is not available yet", at
-build, release, setup render and deployment, so no setup creates the network attachment, the
-gateway VMs or any Private Service Connect resource. `none` works as described below. The rest of
-this section is how `internet` will work once it is available; the code is in place and behind
-one switch (`alien_core::gcp_sandbox_gateway::INTERNET_EGRESS_AVAILABLE`), which is turned on once
-the on-demand live test (`alien-test`, `gcp_sandbox_internet_live`) passes. The plan also needs the
-gateway image setup installs to serve the gateway's admin protocol, as on Azure: the image this
-release pins does not, so the release that turns the switch on also moves the gateway pin to one
-that does.
+`internet` on GCP needs a project whose first sandbox did not use Google's default network, and
+a stack with an `internet` sandbox cannot also have a sandbox on the default network (`none` or
+`allow`): the plan refuses it, because one project runs all its sandboxes on one network.
+The plan warns on every GCP sandbox that uses the default network: a project whose first sandbox
+used the default network can never run gateway-backed `internet` sandboxes, even after every
+sandbox is deleted. To use `internet` later, deploy to a new project. The plan also needs the
+gateway image setup installs to serve the gateway's admin protocol, as on Azure; the image this
+release pins does. The code path is behind one switch
+(`alien_core::gcp_sandbox_gateway::INTERNET_EGRESS_AVAILABLE`), proven by the on-demand live test
+(`alien-test`, `gcp_sandbox_internet_live`); set to `false`, the plan refuses a GCP
+sandbox declared `internet` at build, release, setup render and deployment.
 
-Once `internet` is available, the plan warns on every GCP sandbox that uses the default network:
-a project whose first sandbox used the default network can never run gateway-backed `internet`
-sandboxes, even after every sandbox is deleted. To use `internet` later, deploy to a new project.
+Deleting a direct-setup deployment with an `internet` sandbox leaves its network attachment, the
+attachment's subnet and the VPC in the project: Google does not delete an attachment Agent Platform
+has connected to, and setup teardown logs a warning naming it. A new direct-setup deployment with
+the same resource prefix adopts them. Every sandbox in a project leaves through the first attachment
+that connected, so a deployment with any other prefix cannot run sandboxes in that project; delete
+the project to start over.
 
 `internet` sends the sandbox's outbound traffic through the deployment's egress gateway, as on AWS
 and Azure, with the same per-sandbox host:port rules and the same `update_egress`. The template is

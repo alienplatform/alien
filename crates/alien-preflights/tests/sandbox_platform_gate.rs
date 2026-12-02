@@ -266,7 +266,6 @@ fn with_installed_gateway(mut stack: Stack, image: &str) -> Stack {
 /// gateway, so a default policy that names hosts is accepted at plan time too.
 #[tokio::test]
 async fn gcp_plans_internet_and_an_allowlist_default() {
-    let _on = alien_core::gcp_sandbox_gateway::enable_internet_egress_for_test();
     let mut declared = sandbox(None);
     declared.egress = SandboxEgress::Internet;
     // A Google Cloud internet sandbox needs a profile that holds execute on it.

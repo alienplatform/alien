@@ -286,7 +286,7 @@ impl DeploymentPrerequisiteCheck for GcpInternetSandboxUnavailableCheck {
     }
 
     fn description(&self) -> &'static str {
-        "Google Cloud internet sandboxes go through the egress gateway, which is not available yet"
+        "Google Cloud internet sandboxes need an egress gateway that serves the sandbox binding"
     }
 
     fn should_run(&self, stack: &Stack, state: &StackState, _config: &DeploymentConfig) -> bool {
@@ -1822,26 +1822,27 @@ mod tests {
         }
     }
 
-    /// The deployment backstop of the Google Cloud switch: a prepared internet stack is refused
-    /// with the message while the switch is off, and with it on the full gateway path (the
-    /// gateway Container) is planned and passes. Other modes and clouds are not looked at.
+    /// The deployment backstop of the Google Cloud switch: with the switch on, a prepared
+    /// internet stack plans the full gateway path (the gateway Container with the released image)
+    /// and passes; the same stack with a gateway image that predates the admin protocol is
+    /// refused with the message. Other modes and clouds are not looked at.
     #[tokio::test]
-    async fn gcp_internet_deploys_only_once_the_switch_flips() {
+    async fn gcp_internet_deploys_with_a_gateway_that_serves_the_admin_protocol() {
         let check = GcpInternetSandboxUnavailableCheck;
         let config = deployment_config();
         let gcp = stack_state(Platform::Gcp);
-        let internet = prepared(
+        let mut internet = prepared(
             sandbox_stack(alien_core::SandboxEgress::Internet),
             Platform::Gcp,
         )
         .await;
         assert!(check.should_run(&internet, &gcp, &config));
-        let refused = check.check(&internet, &gcp, &config).await.unwrap();
-        assert!(!refused.success);
+        assert!(alien_core::sandbox_egress::has_sandbox_gateway(&internet));
         assert_eq!(
-            refused.errors,
-            vec![alien_core::gcp_sandbox_gateway::INTERNET_SANDBOX_UNAVAILABLE.to_string()]
+            alien_core::sandbox_egress::planned_gateway_image(&internet),
+            alien_core::sandbox_egress::SANDBOX_EGRESS_GATEWAY_IMAGE
         );
+        assert!(check.check(&internet, &gcp, &config).await.unwrap().success);
         for egress in [
             alien_core::SandboxEgress::None,
             alien_core::SandboxEgress::Allow,
@@ -1853,28 +1854,17 @@ mod tests {
             assert!(!check.should_run(&internet, &stack_state(platform), &config));
         }
 
-        // The switch alone is not the flip: a stack prepared with the gateway image this release
-        // pins is still refused, because that gateway cannot serve the sandbox binding.
-        let _on = alien_core::gcp_sandbox_gateway::enable_internet_egress_for_test();
-        assert!(alien_core::sandbox_egress::has_sandbox_gateway(&internet));
-        let old_gateway = check.check(&internet, &gcp, &config).await.unwrap();
-        assert_eq!(
-            old_gateway.success,
-            alien_core::sandbox_egress::gateway_image_serves_admin_protocol(
-                alien_core::sandbox_egress::SANDBOX_EGRESS_GATEWAY_IMAGE
-            )
+        // A released gateway image that predates the admin protocol.
+        set_gateway_image(
+            &mut internet,
+            "ghcr.io/alienplatform/alien-egress-gateway@sha256:d29e0abb15bcf05d3c50d87d8ebc7e8f474e668304aad4a8396daabbaafd53f1",
         );
-        // The flip: the switch on and the gateway pin bumped to an image that serves it.
-        let flipped = prepared(
-            sandbox_stack(alien_core::SandboxEgress::Internet),
-            Platform::Gcp,
-        )
-        .await;
+        let refused = check.check(&internet, &gcp, &config).await.unwrap();
+        assert!(!refused.success);
         assert_eq!(
-            alien_core::sandbox_egress::planned_gateway_image(&flipped),
-            alien_core::gcp_sandbox_gateway::FLIPPED_GATEWAY_IMAGE
+            refused.errors,
+            vec![alien_core::gcp_sandbox_gateway::INTERNET_SANDBOX_UNAVAILABLE.to_string()]
         );
-        assert!(check.check(&flipped, &gcp, &config).await.unwrap().success);
     }
 
     async fn azure_protocol_check(stack: &Stack, platform: Platform) -> Option<CheckResult> {

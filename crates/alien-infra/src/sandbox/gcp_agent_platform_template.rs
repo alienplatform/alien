@@ -556,18 +556,19 @@ fn gateway_attachment(
 
 /// Refuses a template the project's placement cannot host, before it is created.
 ///
-/// Reading placement needs `compute.networkAttachments.list`, which setup grants with the gateway.
-/// A default-placement sandbox on a deployment that predates it cannot be read, and must not start
-/// failing for that, so there the check is best effort. For `internet` it is required.
+/// The read needs `aiplatform.reasoningEngines.list` and `compute.networkAttachments.list`, which
+/// management holds only on a stack with an `internet` sandbox, so a default-placement template on
+/// any other stack is created without the read. Where the read is allowed it is best effort for a
+/// default-placement template, whose wrong placement ends in a FAILED template that
+/// `gcp_placement` explains. For `internet` it is required.
 async fn check_project_placement(
     ctx: &ResourceControllerContext<'_>,
     client: &std::sync::Arc<dyn alien_gcp_clients::gcp::agent_platform::AgentPlatformApi>,
     sandbox_id: &str,
     attachment: Option<&str>,
 ) -> Result<()> {
-    // While Google Cloud `internet` is not available no template asks for Private Service
-    // Connect, so a default-network template is created exactly as before, with no extra reads.
-    if attachment.is_none() && !alien_core::gcp_sandbox_gateway::internet_egress_available() {
+    if attachment.is_none() && !alien_core::sandbox_egress::has_internet_sandbox(ctx.desired_stack)
+    {
         return Ok(());
     }
     let gcp_config = ctx.get_gcp_config()?;
@@ -1788,6 +1789,32 @@ mod tests {
             .await
             .expect("delete runs to terminal");
         assert_eq!(executor.status(), ResourceStatus::Deleted);
+    }
+
+    /// Management may read the project's sandbox placement only on a stack with an `internet`
+    /// sandbox, so a default-network sandbox on any other stack is created without the read.
+    #[tokio::test]
+    async fn a_default_network_sandbox_without_an_internet_sandbox_makes_no_placement_read() {
+        let mut m = MockAgentPlatformApi::new();
+        m.expect_list_engines().never();
+        m.expect_get_engine_iam_policy()
+            .returning(|_| Ok(Default::default()));
+        m.expect_set_engine_iam_policy()
+            .returning(|_, policy| Ok(policy));
+        serve_created_egress(&mut m);
+        m.expect_get_operation().returning(|_| Ok(done_op("tpl1")));
+        m.expect_list_templates()
+            .returning(|_| Ok(vec![active_template("tpl1")]));
+        let mut executor = build_executor(
+            sandbox_with(SandboxEgress::None, "ubuntu:24.04", None, None),
+            provider_with(Arc::new(m)),
+        )
+        .await;
+        executor
+            .run_until_terminal()
+            .await
+            .expect("create runs to a steady state");
+        assert_eq!(executor.status(), ResourceStatus::Running);
     }
 
     /// Ready must re-report on every reconcile, not once on the way in: emitting only on entry
@@ -3177,9 +3204,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_default_sandbox_is_refused_before_the_template_in_a_psc_project() {
-        // A default template is checked against the project's placement once `internet` is
-        // available; before that nothing can have pinned a project to Private Service Connect.
-        let _on = alien_core::gcp_sandbox_gateway::enable_internet_egress_for_test();
         use alien_gcp_clients::gcp::compute::{
             NetworkAttachment, NetworkAttachmentConnectedEndpoint,
         };
@@ -3206,11 +3230,37 @@ mod tests {
         provider
             .expect_get_gcp_compute_client()
             .returning(move |_| Ok(compute.clone()));
-        let mut executor = build_executor(
-            sandbox_with(SandboxEgress::None, "ubuntu:24.04", None, None),
-            Arc::new(provider),
-        )
-        .await;
+        // The stack also has an `internet` sandbox, so management may read the placement.
+        let mut executor = SingleControllerExecutor::builder()
+            .resource(sandbox_with(
+                SandboxEgress::None,
+                "ubuntu:24.04",
+                None,
+                None,
+            ))
+            .controller(GcpAgentPlatformTemplateController::default())
+            .platform(Platform::Gcp)
+            .service_provider(Arc::new(provider))
+            .with_test_dependencies()
+            .with_dependency(
+                GcpAgentPlatformEngine::new(GcpAgentPlatformEngine::id_for_sandbox("agent-sbx"))
+                    .build(),
+                GcpAgentPlatformEngineController::mock_ready("eng"),
+            )
+            .with_stack_resource(
+                Sandbox::new("web-sbx".to_string())
+                    .code(SandboxCode::Image {
+                        image: "ubuntu:24.04".to_string(),
+                        bundled_from: None,
+                    })
+                    .egress(SandboxEgress::Internet)
+                    .lifecycle(SandboxLifecyclePolicy::default())
+                    .build(),
+                alien_core::ResourceLifecycle::Frozen,
+            )
+            .build()
+            .await
+            .expect("executor builds");
         let error = executor
             .run_until_terminal()
             .await

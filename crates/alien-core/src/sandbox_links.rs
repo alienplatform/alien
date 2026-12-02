@@ -210,11 +210,8 @@ pub fn platform_refusal(platform: crate::Platform) -> Option<&'static str> {
         | crate::Platform::Kubernetes
         | crate::Platform::Local
         | crate::Platform::Azure => None,
-        // Follows Google Cloud internet sandboxes, which are not available yet.
-        crate::Platform::Gcp => Some(
-            "links are not available on Google Cloud yet: they go through the deployment's \
-             egress gateway, which Google Cloud internet sandboxes do not use yet",
-        ),
+        // Google Cloud has no route from the gateway to a linked container yet.
+        crate::Platform::Gcp => Some("links are not available on Google Cloud yet"),
         _ => Some("links are not available on this platform"),
     }
 }
