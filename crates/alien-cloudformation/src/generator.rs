@@ -378,8 +378,8 @@ pub fn generate_cloudformation_template_with_profile(
             }
         }
     }
-    // CloudFormation packages always register push deployments.
-    stack_settings.deployment_model = DeploymentModel::Push;
+    // A Kubernetes cluster is reconciled by its in-cluster operator (pull); cloud stacks are push.
+    stack_settings.deployment_model = deployment_model_for(options.target);
     if stack_settings.network.is_none() {
         stack_settings.network = Network::preflight_settings(stack).or_else(|| {
             // The existing-VPC emitter reads the VPC from parameters, and those are declared from
@@ -4071,6 +4071,21 @@ fn chunk_registration_entries(entries: &[RegistrationEntry]) -> Result<Vec<&[Reg
     Ok(chunks)
 }
 
+fn deployment_model_for(target: CloudFormationTarget) -> DeploymentModel {
+    if target.is_kubernetes() {
+        DeploymentModel::Pull
+    } else {
+        DeploymentModel::Push
+    }
+}
+
+fn deployment_model_expression(target: CloudFormationTarget) -> CfExpression {
+    match deployment_model_for(target) {
+        DeploymentModel::Pull => CfExpression::from("pull"),
+        DeploymentModel::Push => CfExpression::from("push"),
+    }
+}
+
 fn stack_settings_expression(
     target: CloudFormationTarget,
     stack: &Stack,
@@ -4097,7 +4112,7 @@ fn stack_settings_expression(
     if bindings_only {
         return CfExpression::object(
             [
-                ("deploymentModel", CfExpression::from("push")),
+                ("deploymentModel", deployment_model_expression(target)),
                 ("updates", CfExpression::from("approval-required")),
                 ("telemetry", CfExpression::from("off")),
                 ("heartbeats", CfExpression::from("on")),
@@ -4114,7 +4129,7 @@ fn stack_settings_expression(
         }
     };
     let mut values = vec![
-        ("deploymentModel", CfExpression::from("push")),
+        ("deploymentModel", deployment_model_expression(target)),
         ("endpointAccess", CfExpression::ref_(PARAM_ENDPOINT_ACCESS)),
         (
             "updates",
