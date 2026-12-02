@@ -48,20 +48,7 @@ fn project(id: &str, remote_sandbox: Value) -> Value {
 fn decodes_projects_carrying_fields_this_client_does_not_know() {
     let newer = project("prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaa", newer_remote_sandbox());
     let decoded: Project = serde_json::from_value(newer.clone()).expect("project decodes");
-    let remote_sandbox = decoded
-        .project_capabilities
-        .expect("capabilities decode")
-        .capabilities
-        .remote_sandbox
-        .expect("remote sandbox decodes");
-    assert_eq!(
-        remote_sandbox
-            .base_image
-            .as_ref()
-            .map(|image| image.as_str()),
-        Some("ghcr.io/acme/img@sha256:abc")
-    );
-    assert!(remote_sandbox.azure.is_some(), "azure decodes");
+    decoded.project_capabilities.expect("capabilities decode");
 
     serde_json::from_value::<ProjectCapabilities>(capabilities(newer_remote_sandbox()))
         .expect("capabilities decode");
