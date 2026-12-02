@@ -73,7 +73,8 @@
       "@workflow/core>nanoid": "5.1.16",
       "@workflow/world-local>undici": "7.30.1",
       "@workflow/world-vercel>undici": "7.30.1",
-      "next>postcss": "8.5.28"
+      "next>postcss": "8.5.28",
+      "cross-spawn@>=7.0.0 <7.1.0": "7.1.2"
     }
   }
 }
