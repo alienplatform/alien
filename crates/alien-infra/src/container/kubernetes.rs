@@ -4434,9 +4434,10 @@ mod tests {
                 }));
             });
             // A not-ready period is active, as after a failed health check.
-            controller.not_ready = crate::kubernetes_workload_heartbeat::NotReadyObservations::since(
-                chrono::Utc::now().timestamp() - 5,
-            );
+            controller.not_ready =
+                crate::kubernetes_workload_heartbeat::NotReadyObservations::since(
+                    chrono::Utc::now().timestamp() - 5,
+                );
             let result = controller.step(&ctx).await;
             assert!(result.is_ok(), "{result:?}");
             assert_eq!(
@@ -4599,6 +4600,15 @@ mod tests {
         })
     }
 
+    /// The pod was scheduled onto a node `secs` ago (it may have waited for a node before).
+    fn scheduled_secs_ago(mut pod: serde_json::Value, secs: i64) -> serde_json::Value {
+        let at = (chrono::Utc::now() - chrono::Duration::seconds(secs)).to_rfc3339();
+        pod["status"]["conditions"] = serde_json::json!([
+            {"type":"PodScheduled","status":"True","lastTransitionTime":at}
+        ]);
+        pod
+    }
+
     /// A rollout with old pods and new pods: does the wait fail now (before its budget), and
     /// does it read only the pods of the new revision?
     #[tokio::test]
@@ -4704,6 +4714,36 @@ mod tests {
                         )],
                         vec![],
                         Some("pod web-new is waiting: CreateContainerConfigError"),
+                    ),
+                    (
+                        "image pull back-off just started on a pod that waited for a node",
+                        vec![scheduled_secs_ago(
+                            fail_fast_test_pod(
+                                "web-new",
+                                new_labels.clone(),
+                                900,
+                                "ImagePullBackOff",
+                                0,
+                            ),
+                            30,
+                        )],
+                        vec![],
+                        None,
+                    ),
+                    (
+                        "image pull back-off older than the grace on a late-scheduled pod",
+                        vec![scheduled_secs_ago(
+                            fail_fast_test_pod(
+                                "web-new",
+                                new_labels.clone(),
+                                900,
+                                "ImagePullBackOff",
+                                0,
+                            ),
+                            180,
+                        )],
+                        vec![],
+                        Some("pod web-new is waiting: ImagePullBackOff"),
                     ),
                     (
                         "slow but healthy rollout",

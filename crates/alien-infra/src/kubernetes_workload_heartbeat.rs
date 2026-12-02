@@ -518,7 +518,7 @@ fn crash_loop_reason(
 
 /// The pod reason, from the pods of the new revision of a workload, that makes its rollout fail
 /// now: a crash loop of at least `CRASH_LOOP_FAIL_FAST_RESTARTS` restarts, an image that cannot be
-/// pulled for `START_FAIL_FAST_GRACE_SECS`, or a container whose configuration is rejected.
+/// pulled for `START_FAIL_FAST_GRACE_SECS` after it was scheduled, or a container whose configuration is rejected.
 /// Same wording as `pod_waiting_reason`, so the error reads like the one the time bound gives.
 pub(crate) fn pod_fail_fast_reason(
     pods: &[k8s_openapi::api::core::v1::Pod],
@@ -531,11 +531,20 @@ pub(crate) fn pod_fail_fast_reason(
             if let Some(why) = crash_loop_reason(pod, now_unix, CRASH_LOOP_FAIL_FAST_RESTARTS) {
                 return Some(format!("pod {name} {CRASH_LOOP_MARKER}: {why}"));
             }
-            let age_secs = pod
-                .metadata
-                .creation_timestamp
+            // Images are pulled and configuration is read once the pod is on a node, so the
+            // grace counts from when Kubernetes scheduled it (a pod may wait a long time for a
+            // node first); a pod without that condition counts from its creation.
+            let started = pod
+                .status
                 .as_ref()
-                .map(|created| now_unix - created.0.timestamp())
+                .and_then(|status| status.conditions.as_deref())
+                .into_iter()
+                .flatten()
+                .find(|condition| condition.type_ == "PodScheduled" && condition.status == "True")
+                .and_then(|condition| condition.last_transition_time.as_ref())
+                .or(pod.metadata.creation_timestamp.as_ref());
+            let age_secs = started
+                .map(|time| now_unix - time.0.timestamp())
                 .unwrap_or(0);
             let reason = pod
                 .status
