@@ -1790,6 +1790,40 @@ mod tests {
         assert_eq!(executor.status(), ResourceStatus::Deleted);
     }
 
+    /// An existing deployment's identity may not read the project's sandbox placement. A
+    /// default-network sandbox is still created: the read only guards a placement change, and a
+    /// denied read must not stop a template that worked before.
+    #[tokio::test]
+    async fn a_default_network_sandbox_is_created_when_the_placement_read_is_denied() {
+        let mut m = MockAgentPlatformApi::new();
+        m.expect_list_engines().returning(|| {
+            Err(alien_error::AlienError::new(
+                alien_client_core::ErrorData::RemoteAccessDenied {
+                    resource_type: "ReasoningEngine".to_string(),
+                    resource_name: "projects/p/locations/us-central1".to_string(),
+                },
+            ))
+        });
+        m.expect_get_engine_iam_policy()
+            .returning(|_| Ok(Default::default()));
+        m.expect_set_engine_iam_policy()
+            .returning(|_, policy| Ok(policy));
+        serve_created_egress(&mut m);
+        m.expect_get_operation().returning(|_| Ok(done_op("tpl1")));
+        m.expect_list_templates()
+            .returning(|_| Ok(vec![active_template("tpl1")]));
+        let mut executor = build_executor(
+            sandbox_with(SandboxEgress::None, "ubuntu:24.04", None, None),
+            provider_with(Arc::new(m)),
+        )
+        .await;
+        executor
+            .run_until_terminal()
+            .await
+            .expect("create runs to a steady state");
+        assert_eq!(executor.status(), ResourceStatus::Running);
+    }
+
     /// Ready must re-report on every reconcile, not once on the way in: emitting only on entry
     /// stops reporting after create.
     #[tokio::test]
