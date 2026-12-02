@@ -137,14 +137,24 @@ fn a_config_without_the_field_still_reads_and_stays_unchanged_on_write() {
     assert_eq!(with["quota_project_id"], "p");
 }
 
-/// Whether a request of one API carried `x-goog-user-project`: a mock that only answers requests
-/// with the header counts the ones that had it.
-async fn sends_quota_header(service_key: &str, call: impl AsyncFnOnce(GcpClientConfig)) -> bool {
+/// Runs one call against a mock of one API. Asserts the call succeeded and exactly one request
+/// reached the mock, then returns whether that request carried `x-goog-user-project`.
+async fn sends_quota_header<T, E: std::fmt::Debug>(
+    service_key: &str,
+    call: impl AsyncFnOnce(GcpClientConfig) -> Result<T, E>,
+) -> bool {
     let server = MockServer::start_async().await;
-    let mock = server
+    // The first mock that matches answers, so this one counts the requests with the header.
+    let with_header = server
         .mock_async(|when, then| {
             when.any_request()
                 .header("x-goog-user-project", "customer-project");
+            then.status(200).json_body(serde_json::json!({}));
+        })
+        .await;
+    let any = server
+        .mock_async(|when, then| {
+            when.any_request();
             then.status(200).json_body(serde_json::json!({}));
         })
         .await;
@@ -154,8 +164,12 @@ async fn sends_quota_header(service_key: &str, call: impl AsyncFnOnce(GcpClientC
         }),
         ..config(&server, token(Some("customer-project")))
     };
-    call(config).await;
-    mock.hits_async().await == 1
+    let result = call(config).await;
+    assert!(result.is_ok(), "{service_key} call failed: {:?}", result.err());
+    let with = with_header.hits_async().await;
+    let without = any.hits_async().await;
+    assert_eq!(with + without, 1, "{service_key}: expected exactly one request");
+    with == 1
 }
 
 /// Service Usage and Cloud Resource Manager are called before the target project has enabled
@@ -166,17 +180,17 @@ async fn bootstrap_apis_send_no_header_and_other_apis_send_it() {
     let http = reqwest::Client::new();
 
     let service_usage = sends_quota_header("serviceusage", async |config| {
-        let _ = ServiceUsageClient::new(http.clone(), config)
+        ServiceUsageClient::new(http.clone(), config)
             .get_service("pubsub.googleapis.com".into())
-            .await;
+            .await
     })
     .await;
     assert!(!service_usage, "Service Usage request carried the header");
 
     let resource_manager = sends_quota_header("resourcemanager", async |config| {
-        let _ = ResourceManagerClient::new(http.clone(), config)
+        ResourceManagerClient::new(http.clone(), config)
             .get_project_iam_policy("target-project".into(), None)
-            .await;
+            .await
     })
     .await;
     assert!(
@@ -185,17 +199,17 @@ async fn bootstrap_apis_send_no_header_and_other_apis_send_it() {
     );
 
     let pubsub = sends_quota_header("pubsub", async |config| {
-        let _ = PubSubClient::new(http.clone(), config)
+        PubSubClient::new(http.clone(), config)
             .get_topic("t".into())
-            .await;
+            .await
     })
     .await;
     assert!(pubsub, "Pub/Sub request did not carry the header");
 
     let compute = sends_quota_header("compute", async |config| {
-        let _ = ComputeClient::new(http.clone(), config)
+        ComputeClient::new(http.clone(), config)
             .get_instance("z".into(), "i".into())
-            .await;
+            .await
     })
     .await;
     assert!(compute, "Compute request did not carry the header");
