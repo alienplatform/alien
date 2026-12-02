@@ -5895,6 +5895,15 @@ pub enum ManagedInstanceStatus {
     Suspending,
     /// Instance is terminated.
     Terminated,
+    /// Instance is being deprovisioned.
+    Deprovisioning,
+    /// Instance is about to stop.
+    PendingStop,
+    /// Instance is being repaired.
+    Repairing,
+    /// A status this client does not know yet. Never treat it as ready or running.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Current action on a managed instance.
@@ -6146,6 +6155,15 @@ pub enum InstanceStatus {
     Terminated,
     /// Instance is pending.
     Pending,
+    /// Instance is being deprovisioned.
+    Deprovisioning,
+    /// Instance is about to stop.
+    PendingStop,
+    /// Instance is being repaired.
+    Repairing,
+    /// A status this client does not know yet. Never treat it as ready or running.
+    #[serde(other)]
+    Unknown,
 }
 
 // =============================================================================================
@@ -6282,6 +6300,11 @@ pub enum DiskStatus {
     Ready,
     /// Disk is being deleted.
     Deleting,
+    /// Disk is unavailable.
+    Unavailable,
+    /// A status this client does not know yet. Never treat it as ready or running.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Request body for `disks.addResourcePolicies`.
@@ -6611,6 +6634,42 @@ pub struct SerialPortOutput {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn instance_status_reads_new_and_unknown_values() {
+        let s: InstanceStatus = serde_json::from_str("\"REPAIRING\"").unwrap();
+        assert_eq!(s, InstanceStatus::Repairing);
+        let s: InstanceStatus = serde_json::from_str("\"PENDING_STOP\"").unwrap();
+        assert_eq!(s, InstanceStatus::PendingStop);
+        let s: InstanceStatus = serde_json::from_str("\"DEPROVISIONING\"").unwrap();
+        assert_eq!(s, InstanceStatus::Deprovisioning);
+        let s: InstanceStatus = serde_json::from_str("\"SOMETHING_NEW\"").unwrap();
+        assert_eq!(s, InstanceStatus::Unknown);
+    }
+
+    #[test]
+    fn managed_instance_status_reads_new_and_unknown_values() {
+        let s: ManagedInstanceStatus = serde_json::from_str("\"REPAIRING\"").unwrap();
+        assert_eq!(s, ManagedInstanceStatus::Repairing);
+        let s: ManagedInstanceStatus = serde_json::from_str("\"PENDING_STOP\"").unwrap();
+        assert_eq!(s, ManagedInstanceStatus::PendingStop);
+        let s: ManagedInstanceStatus = serde_json::from_str("\"SOMETHING_NEW\"").unwrap();
+        assert_eq!(s, ManagedInstanceStatus::Unknown);
+        // One VM in an unknown state must not fail the whole managed-instance object.
+        let m: ManagedInstance =
+            serde_json::from_str(r#"{"instanceStatus":"SOMETHING_NEW"}"#).unwrap();
+        assert_ne!(m.instance_status, Some(ManagedInstanceStatus::Running));
+    }
+
+    #[test]
+    fn disk_status_reads_new_and_unknown_values() {
+        let s: DiskStatus = serde_json::from_str("\"UNAVAILABLE\"").unwrap();
+        assert_eq!(s, DiskStatus::Unavailable);
+        let s: DiskStatus = serde_json::from_str("\"SOMETHING_NEW\"").unwrap();
+        assert_eq!(s, DiskStatus::Unknown);
+        let d: Disk = serde_json::from_str(r#"{"status":"SOMETHING_NEW"}"#).unwrap();
+        assert_ne!(d.status, Some(DiskStatus::Ready));
+    }
+
     /// The shape Compute answered for a connected attachment in a live project: a connected
     /// attachment lists its producer interfaces, an unconnected one lists none.
     #[test]
