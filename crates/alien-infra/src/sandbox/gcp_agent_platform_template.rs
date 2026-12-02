@@ -1322,9 +1322,8 @@ impl GcpAgentPlatformTemplateController {
 
         // What setup placed around the engine (its grants and the preview signer) is undone only
         // by a direct-setup teardown, which holds the IAM rights to do it. The manager's runtime
-        // cleanup cannot: management reads no engine IAM policy and deletes no service account
-        // (GCP answers 403). It leaves the grants to go with the engine and the signer to the
-        // engine's own direct-setup teardown, which deletes the engine after this sandbox.
+        // cleanup cannot: management reads no engine IAM policy (GCP answers 403). It leaves the
+        // grants to go with the engine, and the signer to the engine's delete in setup teardown.
         let direct = ctx.initial_setup_authority == alien_core::InitialSetupAuthority::DirectSetup;
         // A signer the record does not name: an older manager rewriting the state may have
         // dropped the record, or rerun setup and recorded a signer under the earlier name next

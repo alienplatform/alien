@@ -98,7 +98,7 @@ impl GcpAgentPlatformEngineController {
 
         let display_name = format!("{}-{}", ctx.resource_prefix, config.id);
         info!(id=%config.id, "Creating Agent Platform reasoning engine");
-        let sandbox_id = config.id.strip_suffix("-engine").unwrap_or(&config.id);
+        let sandbox_id = config.sandbox_id().unwrap_or(&config.id);
         let operation_name = match crate::core::verifier::gcp_sandbox_operation(
             ctx,
             sandbox_id,
@@ -304,8 +304,9 @@ impl GcpAgentPlatformEngineController {
         };
 
         // The preview signer a direct setup made for this engine's sandbox is a project-level
-        // account, so it outlives the engine. The manager deletes the sandbox without IAM rights
-        // over it, so the direct-setup teardown that deletes the engine removes it here.
+        // account, so it outlives the engine. The manager's delete of the sandbox has no IAM
+        // rights over it, so when setup teardown deletes the engine (manual setup management)
+        // it removes the signer here. Only an engine made for a sandbox has a signer.
         if direct {
             if let Some(sandbox_id) = config.sandbox_id() {
                 crate::sandbox::gcp_engine_setup::remove_marked_signer(ctx, sandbox_id).await?;
@@ -659,7 +660,7 @@ mod tests {
             .platform(Platform::Gcp)
             .resource_lifecycle(ResourceLifecycle::Frozen)
             .initial_setup_authority(alien_core::InitialSetupAuthority::ImportedHandoff)
-            .service_provider(provider_with(Arc::new(m)))
+            .service_provider(provider_with_iam(Arc::new(m), MockIamApi::new()))
             .with_test_dependencies()
             .build()
             .await
@@ -763,8 +764,8 @@ mod tests {
     }
 
     /// The manager deletes the sandbox without IAM rights over its preview signer, so the
-    /// direct-setup teardown of the sandbox's engine removes the signer this deployment made,
-    /// under either name, before the engine itself. Another deployment's account is left alone.
+    /// direct-setup teardown of the sandbox's engine removes this install's signer before the
+    /// engine itself, and leaves an account under the earlier name that another deployment made.
     #[tokio::test]
     async fn a_direct_setup_teardown_removes_the_sandboxs_signer_with_the_engine() {
         let owner = crate::setup_owner::owner_value(
@@ -829,6 +830,34 @@ mod tests {
                 crate::core::controller_test::TEST_DEPLOYMENT_ID,
             )
         )));
+    }
+
+    /// Runtime cleanup deletes an engine this deployment created with the management identity,
+    /// which cannot read service accounts (GCP answers 403). It deletes the engine and makes no
+    /// IAM call: the IAM mock holds no expectation, so any call fails the test.
+    #[tokio::test]
+    async fn an_owned_engine_deleted_by_runtime_cleanup_makes_no_iam_call() {
+        let mut m = MockAgentPlatformApi::new();
+        m.expect_delete_engine()
+            .withf(|engine| engine == "eng-42")
+            .times(1)
+            .returning(|_| Ok(()));
+        let mut controller = GcpAgentPlatformEngineController::mock_ready("eng-42");
+        controller.created_here = true;
+        let mut executor = SingleControllerExecutor::builder()
+            .resource(GcpAgentPlatformEngine::new("orders-engine".to_string()).build())
+            .controller(controller)
+            .platform(Platform::Gcp)
+            .resource_lifecycle(ResourceLifecycle::Frozen)
+            .initial_setup_authority(alien_core::InitialSetupAuthority::ImportedHandoff)
+            .service_provider(provider_with_iam(Arc::new(m), MockIamApi::new()))
+            .with_test_dependencies()
+            .build()
+            .await
+            .unwrap();
+        executor.delete().expect("delete is accepted");
+        executor.run_until_terminal().await.expect("terminal");
+        assert_eq!(executor.status(), ResourceStatus::Deleted);
     }
 
     /// Destroy before the create operation was collected: only the operation name is in state.
