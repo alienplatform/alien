@@ -2820,16 +2820,24 @@ mod tests {
         }
 
         /// The repository setup made exists and is readable.
-        fn provider(client: Arc<MockAgentPlatformApi>) -> Arc<MockPlatformServiceProvider> {
+        fn provider(client: MockAgentPlatformApi) -> Arc<MockPlatformServiceProvider> {
             provider_reading(client, None)
         }
 
         /// The repository read fails: `denied` is a refusal, otherwise not found. The controller
-        /// never creates a repository, so a create call fails the test.
+        /// never creates a repository, so a create call fails the test. The project has never
+        /// hosted a sandbox, so the placement read before a template create finds nothing.
         fn provider_reading(
-            client: Arc<MockAgentPlatformApi>,
+            mut client: MockAgentPlatformApi,
             failure: Option<bool>,
         ) -> Arc<MockPlatformServiceProvider> {
+            client.expect_list_engines().returning(|| Ok(Vec::new()));
+            let client = Arc::new(client);
+            let mut compute = MockComputeApi::new();
+            compute
+                .expect_list_network_attachments()
+                .returning(|_| Ok(Vec::new()));
+            let compute: Arc<dyn alien_gcp_clients::gcp::compute::ComputeApi> = Arc::new(compute);
             let mut registry = MockArtifactRegistryApi::new();
             registry
                 .expect_get_repository()
@@ -2855,6 +2863,9 @@ mod tests {
             provider
                 .expect_get_gcp_agent_platform_client()
                 .returning(move |_| Ok(client.clone()));
+            provider
+                .expect_get_gcp_compute_client()
+                .returning(move |_| Ok(compute.clone()));
             provider
                 .expect_get_gcp_artifact_registry_client()
                 .returning(move |_| Ok(registry.clone()));
@@ -2942,7 +2953,7 @@ mod tests {
                 .returning(|_, id| Ok(active_template(id)));
             m.expect_list_templates()
                 .returning(|_| Ok(vec![active_template("tpl1")]));
-            let mut executor = executor(SOURCE_IMAGE, &source, &dest, provider(Arc::new(m))).await;
+            let mut executor = executor(SOURCE_IMAGE, &source, &dest, provider(m)).await;
             executor.run_until_terminal().await.expect("create runs");
             assert_eq!(executor.status(), ResourceStatus::Running);
         }
@@ -2971,7 +2982,7 @@ mod tests {
                 SOURCE_IMAGE,
                 &source,
                 &dest,
-                provider(Arc::new(healthy_client())),
+                provider(healthy_client()),
             )
             .await;
             executor.run_until_terminal().await.expect("create runs");
@@ -3002,7 +3013,7 @@ mod tests {
                 .returning(|_, id| Ok(active_template(id)));
             m.expect_list_templates()
                 .returning(|_| Ok(vec![active_template("tpl1")]));
-            let mut executor = executor(own, &source, &dest, provider(Arc::new(m))).await;
+            let mut executor = executor(own, &source, &dest, provider(m)).await;
             executor.run_until_terminal().await.expect("create runs");
             assert_eq!(executor.status(), ResourceStatus::Running);
         }
@@ -3018,7 +3029,7 @@ mod tests {
             });
             let mut m = MockAgentPlatformApi::new();
             m.expect_create_template().never();
-            let mut executor = executor(SOURCE_IMAGE, &source, &dest, provider(Arc::new(m))).await;
+            let mut executor = executor(SOURCE_IMAGE, &source, &dest, provider(m)).await;
             let first = executor.step().await;
             let error = first.expect_err("a refused source stops the create");
             assert!(error.to_string().contains("403"), "{error}");
@@ -3047,7 +3058,7 @@ mod tests {
                 });
                 let mut m = MockAgentPlatformApi::new();
                 m.expect_create_template().never();
-                let provider = provider_reading(Arc::new(m), Some(denied));
+                let provider = provider_reading(m, Some(denied));
                 let mut executor = executor(SOURCE_IMAGE, &source, &dest, provider).await;
                 let error = executor
                     .step()
@@ -3082,7 +3093,7 @@ mod tests {
                 let mut m = MockAgentPlatformApi::new();
                 m.expect_create_template().never();
                 // No repository, and no create call allowed.
-                let provider = provider_reading(Arc::new(m), Some(false));
+                let provider = provider_reading(m, Some(false));
                 let mut executor = executor_as(
                     alien_core::InitialSetupAuthority::DirectSetup,
                     setup_run,
@@ -3111,7 +3122,7 @@ mod tests {
             serve_source(&source, &body);
             serve_destination(&dest);
             let m = healthy_client();
-            let provider = provider(Arc::new(m));
+            let provider = provider(m);
             let mut executor = executor_as(
                 alien_core::InitialSetupAuthority::DirectSetup,
                 false,

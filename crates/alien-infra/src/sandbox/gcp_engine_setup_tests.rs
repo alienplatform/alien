@@ -295,6 +295,15 @@ async fn executor_for(
     remote: bool,
     controller: GcpAgentPlatformTemplateController,
 ) -> SingleControllerExecutor {
+    // The project has never hosted a sandbox: the placement read before a template create
+    // finds no engines and no network attachments.
+    let mut platform = platform;
+    platform.expect_list_engines().returning(|| Ok(Vec::new()));
+    let mut compute = alien_gcp_clients::gcp::compute::MockComputeApi::new();
+    compute
+        .expect_list_network_attachments()
+        .returning(|_| Ok(Vec::new()));
+    let compute: Arc<dyn alien_gcp_clients::gcp::compute::ComputeApi> = Arc::new(compute);
     let iam = Arc::new(iam);
     let platform = Arc::new(platform);
     let mut provider = MockPlatformServiceProvider::new();
@@ -304,6 +313,9 @@ async fn executor_for(
     provider
         .expect_get_gcp_agent_platform_client()
         .returning(move |_| Ok(platform.clone()));
+    provider
+        .expect_get_gcp_compute_client()
+        .returning(move |_| Ok(compute.clone()));
     let mut builder = SingleControllerExecutor::builder()
         .resource(resource)
         .resource_prefix("test")
