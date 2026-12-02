@@ -782,8 +782,9 @@ pub(crate) fn generate_auto_management_profile(
     // The container controller puts an internal load balancer in front of a container a sandbox
     // links, after setup, so the grant is stack-wide; its names are limited to the deployment's
     // prefix by a condition (see the set). A stack with such a link gets it, and keeps it while
-    // a container still publishes a link address: removing the last link tears the load balancer
-    // down in that same update, which needs the grant.
+    // a deployed container still publishes a link address: the load balancer stays when the last
+    // link is removed, until the container is deleted, and both the container's updates and its
+    // delete still manage it.
     if platform == Platform::Gcp
         && (!alien_core::sandbox_links::gateway_link_targets(stack).is_empty()
             || has_container_link_address(stack_state))
@@ -2124,7 +2125,7 @@ mod tests {
 
     /// The link load balancer grant goes only to a Google Cloud stack in which an `internet`
     /// sandbox links a container, or whose deployed container still has a link load balancer
-    /// (the release that removes the last link tears it down with the grant). Any other stack,
+    /// (kept after the last link is removed, until the container is deleted). Any other stack,
     /// or another cloud, keeps the management profile it had.
     #[tokio::test]
     async fn link_load_balancer_permission_is_only_for_gcp_stacks_with_a_link_load_balancer() {
