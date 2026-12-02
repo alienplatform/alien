@@ -1976,8 +1976,9 @@ async fn test_update_failed_retry_gate_returns_to_update_pending() {
             .as_ref()
             .unwrap()
             .setup_update_authorization
-            .is_some(),
-        "failed update must retain setup authorization before persistence"
+            .is_none(),
+        "a failed update that consumed the setup import spends its authorization: the import's \
+         setup is the installed baseline, so a retry needs none"
     );
 
     // Persist and restore the failed deployment, matching a manager restart.
@@ -2011,8 +2012,8 @@ async fn test_update_failed_retry_gate_returns_to_update_pending() {
             .as_ref()
             .unwrap()
             .setup_update_authorization
-            .is_some(),
-        "a failed, serialized update must retain setup authorization for retry"
+            .is_none(),
+        "the spent authorization stays spent across a restart"
     );
 
     // Without retry_requested, should stay in failed state
@@ -2066,8 +2067,8 @@ async fn test_update_failed_retry_gate_returns_to_update_pending() {
             .as_ref()
             .unwrap()
             .setup_update_authorization
-            .is_some(),
-        "retry preparation must not consume setup authorization"
+            .is_none(),
+        "the retry needs no setup authorization"
     );
 
     // Preflight first prepares the exact desired stack. Only the following

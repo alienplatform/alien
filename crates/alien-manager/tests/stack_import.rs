@@ -51,8 +51,8 @@ use alien_manager::stores::sqlite::{
 use alien_manager::traits::{
     AuthValidator, CreateDeploymentGroupParams, CreateDeploymentParams,
     CreateImportedDeploymentParams, CreateReleaseParams, CreateTokenParams, CredentialResolver,
-    DeploymentGroupSetup, DeploymentStore, ReconcileData, ReleaseStore, TelemetryBackend,
-    TokenStore, TokenType,
+    DeploymentGroupSetup, DeploymentRecord, DeploymentStore, ReconcileData, ReleaseStore,
+    TelemetryBackend, TokenStore, TokenType,
 };
 
 // ---------------------------------------------------------------------------
@@ -2102,6 +2102,196 @@ async fn a_rollback_to_the_installed_setup_is_accepted_while_an_update_is_pendin
     assert_eq!(
         serde_json::to_value(&after.stack_state).unwrap(),
         serde_json::to_value(&pending.stack_state).unwrap()
+    );
+}
+
+/// Release D's setup update was registered and applied, then D's rollout failed. The installed
+/// setup is D's, so registering it again needs no authorization, and the next setup update is
+/// compared with D's setup, not with the setup before D.
+#[tokio::test]
+async fn a_setup_update_after_a_failed_rollout_is_compared_with_the_applied_setup() {
+    let fixture = make_fixture(Some(stack_with_storage("assets"))).await;
+    let installed = aws_s3_import_request("acme-prod", "us-east-1", "assets", "acme-imports");
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::CREATED, "body = {json:#}");
+    let deployment_id = serde_json::from_value::<StackImportResponse>(json)
+        .unwrap()
+        .deployment_id;
+    mark_imported_deployment_running(&fixture, &deployment_id, stack_with_storage("assets")).await;
+
+    let release_with = |stack: Stack| {
+        let fixture = &fixture;
+        async move {
+            fixture
+                .state
+                .release_store
+                .create_release(
+                    &alien_manager::auth::Subject::system(),
+                    CreateReleaseParams {
+                        project_id: "default".to_string(),
+                        stacks: HashMap::from([(Platform::Aws, stack)]),
+                        git_commit_sha: None,
+                        git_commit_ref: None,
+                        git_commit_message: None,
+                        signed_stacks: Default::default(),
+                        setup_templates: Default::default(),
+                    },
+                )
+                .await
+                .unwrap()
+                .id
+        }
+    };
+    let stack_d = stack_with_storage("assets").add_extra_storage("extras");
+    let release_d = release_with(stack_d.clone()).await;
+    let stack_e = stack_d.clone().add_extra_storage("archive");
+    let release_e = release_with(stack_e).await;
+
+    let mut update_d = aws_two_store_import_request("acme-prod", "us-east-1", "assets", "extras");
+    update_d.release_id = Some(release_d.clone());
+    update_d.setup_fingerprint = "setup-d".to_string();
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &update_d).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let store = &fixture.deployment_store;
+    let system = alien_manager::auth::Subject::system();
+    let pending = store
+        .get_deployment(&system, &deployment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending
+        .runtime_metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.setup_update_authorization.is_some()));
+
+    // What the manager prepares for D's setup, read from a deployment that installs it fresh.
+    let mut fresh = aws_two_store_import_request("acme-fresh", "us-east-1", "assets", "extras");
+    fresh.release_id = Some(release_d.clone());
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &fresh).await;
+    assert_eq!(status, StatusCode::CREATED, "body = {json:#}");
+    let fresh_id = serde_json::from_value::<StackImportResponse>(json)
+        .unwrap()
+        .deployment_id;
+    let prepared_d = store
+        .get_deployment(&system, &fresh_id)
+        .await
+        .unwrap()
+        .and_then(|record| record.runtime_metadata)
+        .and_then(|metadata| metadata.prepared_stack)
+        .expect("a fresh import records its prepared stack");
+    assert_eq!(
+        pending
+            .runtime_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.setup_update_authorization.as_ref())
+            .map(|authorization| authorization.target_frozen_digest.clone()),
+        Some(prepared_d.setup_update_digest())
+    );
+    // The update runs: the deployment prepares D, and D's rollout fails.
+    let mut metadata = pending.runtime_metadata.clone().unwrap();
+    metadata.pending_prepared_stack = Some(prepared_d.clone());
+    metadata.pending_prepared_release_id = Some(release_d.clone());
+    alien_deployment::adopt_applied_setup(&mut metadata);
+    assert!(metadata.setup_update_authorization.is_none());
+    let (store_ref, system_ref, fixture_ref) = (&store, &system, &fixture);
+    let (release_d_ref, stack_d_ref) = (&release_d, &stack_d);
+    let fail_rollout = |record: DeploymentRecord, metadata: RuntimeMetadata| async move {
+        store_ref
+            .reconcile(
+                system_ref,
+                ReconcileData {
+                    deployment_id: record.id.clone(),
+                    session: "test-failed-rollout".to_string(),
+                    execution_claim: None,
+                    state: DeploymentState {
+                        status: DeploymentStatus::UpdateFailed,
+                        platform: record.platform,
+                        current_release: Some(ReleaseInfo {
+                            release_id: fixture_ref.release_id.clone(),
+                            version: None,
+                            description: None,
+                            stack: stack_with_storage("assets"),
+                            signed: None,
+                            signer_lists: Vec::new(),
+                        }),
+                        target_release: Some(ReleaseInfo {
+                            release_id: Some(release_d_ref.clone()),
+                            version: None,
+                            description: None,
+                            stack: stack_d_ref.clone(),
+                            signed: None,
+                            signer_lists: Vec::new(),
+                        }),
+                        stack_state: record.stack_state.clone(),
+                        error: None,
+                        environment_info: record.environment_info.clone(),
+                        runtime_metadata: Some(metadata),
+                        retry_requested: false,
+                        protocol_version: record.deployment_protocol_version,
+                    },
+                    update_heartbeat: false,
+                    suggested_delay_ms: None,
+                    heartbeats: vec![],
+                    observed_inventory_batches: vec![],
+                    capabilities: vec![],
+                    operator_version: None,
+                    operations_report: None,
+                },
+            )
+            .await
+            .expect("the failed rollout is recorded");
+    };
+    fail_rollout(pending.clone(), metadata).await;
+
+    // D's setup registered again needs no authorization: it is installed.
+    update_d.setup_fingerprint = "setup-d-again".to_string();
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &update_d).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let again = store
+        .get_deployment(&system, &deployment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        again
+            .runtime_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.setup_update_authorization.as_ref())
+            .is_none(),
+        "D's setup is the installed baseline"
+    );
+
+    // Setup registered it again, and the deployment prepares D again and fails again.
+    let again_metadata = again.runtime_metadata.clone().unwrap();
+    fail_rollout(again, again_metadata).await;
+    // The next release adds one frozen resource: the authorization covers D to E only.
+    let mut update_e = aws_two_store_import_request("acme-prod", "us-east-1", "assets", "extras");
+    update_e.resources.push(ImportedResource {
+        id: "archive".to_string(),
+        resource_type: alien_core::Storage::RESOURCE_TYPE.into(),
+        import_data: serde_json::to_value(AwsStorageImportData {
+            bucket_name: "acme-archive".to_string(),
+            bucket_arn: "arn:aws:s3:::acme-archive".to_string(),
+        })
+        .unwrap(),
+    });
+    update_e.release_id = Some(release_e);
+    update_e.setup_fingerprint = "setup-e".to_string();
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &update_e).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let after = store
+        .get_deployment(&system, &deployment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let authorization = after
+        .runtime_metadata
+        .and_then(|metadata| metadata.setup_update_authorization)
+        .expect("E changes setup");
+    assert_eq!(
+        authorization.baseline_frozen_digest,
+        prepared_d.setup_update_digest(),
+        "E is compared with D's setup"
     );
 }
 

@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 /// import's setup the installed baseline: frozen resources and permissions come from the pending
 /// stack, live resources stay as the last good release left them. The authorization is spent;
 /// the baseline now equals the setup it authorized, so a retry has no setup delta.
-fn adopt_applied_setup(runtime_metadata: &mut alien_core::RuntimeMetadata) {
+pub fn adopt_applied_setup(runtime_metadata: &mut alien_core::RuntimeMetadata) {
     let applied = match (
         runtime_metadata.setup_update_authorization.as_ref(),
         runtime_metadata.pending_prepared_release_id.as_ref(),

@@ -35,6 +35,7 @@ pub mod setup_teardown;
 pub mod testing;
 pub mod transport;
 mod updating;
+pub use updating::adopt_applied_setup;
 
 pub use error::{ErrorData, ResourceError, Result};
 // Re-export types from alien-core
