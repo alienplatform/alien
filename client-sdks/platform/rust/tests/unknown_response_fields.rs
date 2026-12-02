@@ -66,7 +66,7 @@ fn decodes_package_types_this_client_does_not_know() {
     let materialization: CapabilityMaterialization = serde_json::from_value(json!({
         "projectCapabilities": capabilities(released_remote_sandbox()),
         "source": {
-            "definitionId": "customer-sandbox",
+            "definitionId": "customer-ai",
             "definitionVersion": "1",
             "releaseId": "rel_x"
         },
@@ -81,7 +81,7 @@ fn decodes_package_types_this_client_does_not_know() {
     let setup: DeploymentLinkSetupResponse = serde_json::from_value(json!({
         "activeRelease": null,
         "supportedPlatforms": ["aws", "gcp"],
-        "setupItems": ["sandbox"],
+        "setupItems": ["deployment"],
         "visiblePackageTypes": ["cloudformation", "future-package-type"],
         "visibleSetupMethods": [],
         "setupPackagesStatus": "ready"
