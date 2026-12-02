@@ -7190,15 +7190,15 @@ mod tests {
     fn hyperdisk_get_response_deserializes() {
         let body = r#"{
             "kind": "compute#disk",
-            "id": "1783670096823233836",
-            "creationTimestamp": "2026-12-01T10:36:51.372-08:00",
+            "id": "1234567890123456789",
+            "creationTimestamp": "2026-01-01T00:00:00.000-00:00",
             "name": "stack-c-disk-0",
             "sizeGb": "20",
             "zone": "https://www.googleapis.com/compute/v1/projects/example-project/zones/us-central1-a",
             "status": "READY",
             "selfLink": "https://www.googleapis.com/compute/v1/projects/example-project/zones/us-central1-a/disks/stack-c-disk-0",
             "type": "https://www.googleapis.com/compute/v1/projects/example-project/zones/us-central1-a/diskTypes/hyperdisk-balanced",
-            "labelFingerprint": "42WmSpB8rSM=",
+            "labelFingerprint": "AAAAAAAAAAA=",
             "physicalBlockSizeBytes": "4096",
             "provisionedIops": "3120",
             "provisionedThroughput": "180",
