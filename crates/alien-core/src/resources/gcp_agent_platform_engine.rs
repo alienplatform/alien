@@ -29,9 +29,18 @@ impl GcpAgentPlatformEngine {
     /// synthesizes the engine and the template controller that reads it back as a dependency, so
     /// the two cannot drift on the convention.
     pub fn id_for_sandbox(sandbox_id: &str) -> String {
-        format!("{sandbox_id}-engine")
+        format!("{sandbox_id}{ENGINE_ID_SUFFIX}")
+    }
+
+    /// The sandbox this engine was synthesized for: the inverse of [`Self::id_for_sandbox`].
+    pub fn sandbox_id(&self) -> Option<&str> {
+        self.id
+            .strip_suffix(ENGINE_ID_SUFFIX)
+            .filter(|sandbox_id| !sandbox_id.is_empty())
     }
 }
+
+const ENGINE_ID_SUFFIX: &str = "-engine";
 
 impl ResourceDefinition for GcpAgentPlatformEngine {
     fn get_resource_type(&self) -> ResourceType {

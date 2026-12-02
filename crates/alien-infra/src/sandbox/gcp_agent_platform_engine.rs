@@ -303,6 +303,15 @@ impl GcpAgentPlatformEngineController {
             });
         };
 
+        // The preview signer a direct setup made for this engine's sandbox is a project-level
+        // account, so it outlives the engine. The manager deletes the sandbox without IAM rights
+        // over it, so the direct-setup teardown that deletes the engine removes it here.
+        if direct {
+            if let Some(sandbox_id) = config.sandbox_id() {
+                crate::sandbox::gcp_engine_setup::remove_marked_signer(ctx, sandbox_id).await?;
+            }
+        }
+
         let gcp_config = ctx.get_gcp_config()?;
         let client = ctx
             .service_provider
@@ -431,14 +440,36 @@ mod tests {
     use crate::MockPlatformServiceProvider;
     use alien_core::{Platform, ResourceLifecycle};
     use alien_gcp_clients::agent_platform::{MockAgentPlatformApi, ReasoningEngine};
+    use alien_gcp_clients::iam::MockIamApi;
     use alien_gcp_clients::longrunning::Operation;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
+    /// A project with no preview signer: the direct-setup teardown's signer lookup finds none.
     fn provider_with(client: Arc<MockAgentPlatformApi>) -> Arc<MockPlatformServiceProvider> {
+        let mut iam = MockIamApi::new();
+        iam.expect_get_service_account().returning(|email| {
+            Err(alien_error::AlienError::new(
+                alien_client_core::ErrorData::RemoteResourceNotFound {
+                    resource_type: "ServiceAccount".to_string(),
+                    resource_name: email,
+                },
+            ))
+        });
+        provider_with_iam(client, iam)
+    }
+
+    fn provider_with_iam(
+        client: Arc<MockAgentPlatformApi>,
+        iam: MockIamApi,
+    ) -> Arc<MockPlatformServiceProvider> {
+        let iam = Arc::new(iam);
         let mut provider = MockPlatformServiceProvider::new();
         provider
             .expect_get_gcp_agent_platform_client()
             .returning(move |_| Ok(client.clone()));
+        provider
+            .expect_get_gcp_iam_client()
+            .returning(move |_| Ok(iam.clone()));
         Arc::new(provider)
     }
 
@@ -729,6 +760,75 @@ mod tests {
             .await
             .expect("delete runs to terminal");
         assert_eq!(executor.status(), ResourceStatus::Deleted);
+    }
+
+    /// The manager deletes the sandbox without IAM rights over its preview signer, so the
+    /// direct-setup teardown of the sandbox's engine removes the signer this deployment made,
+    /// under either name, before the engine itself. Another deployment's account is left alone.
+    #[tokio::test]
+    async fn a_direct_setup_teardown_removes_the_sandboxs_signer_with_the_engine() {
+        let owner = crate::setup_owner::owner_value(
+            "test",
+            "orders",
+            crate::core::controller_test::TEST_DEPLOYMENT_ID,
+        );
+        let marker = crate::setup_owner::description_marker(&owner);
+        let ours = crate::sandbox::gcp_engine_setup::preview_signer_account_id(
+            "test",
+            "orders",
+            crate::core::controller_test::TEST_DEPLOYMENT_ID,
+        );
+        let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mut iam = MockIamApi::new();
+        iam.expect_get_service_account().returning(move |email| {
+            let description = if email.starts_with(&format!("{ours}@")) {
+                format!("Preview edge signer. {marker}")
+            } else {
+                "Preview edge signer of another deployment".to_string()
+            };
+            Ok(alien_gcp_clients::iam::ServiceAccount::builder()
+                .email(email)
+                .description(description)
+                .build())
+        });
+        let seen = deleted.clone();
+        iam.expect_delete_service_account().returning(move |email| {
+            seen.lock().unwrap().push(email);
+            Ok(())
+        });
+        let mut m = MockAgentPlatformApi::new();
+        m.expect_create_engine().returning(|_, _| Ok(pending_op()));
+        m.expect_get_operation()
+            .returning(|_| Ok(done_engine_op("eng-42")));
+        m.expect_delete_engine().times(1).returning(|_| Ok(()));
+
+        let mut executor = build_executor_with(
+            provider_with_iam(Arc::new(m), iam),
+            ResourceLifecycle::Frozen,
+            Default::default(),
+        )
+        .await;
+        executor.run_until_terminal().await.expect("create runs");
+        executor.delete().expect("delete is accepted");
+        executor
+            .run_until_terminal()
+            .await
+            .expect("delete runs to terminal");
+        assert_eq!(executor.status(), ResourceStatus::Deleted);
+        let deleted = deleted.lock().unwrap().clone();
+        assert_eq!(
+            deleted.len(),
+            1,
+            "only this deployment's signer: {deleted:?}"
+        );
+        assert!(deleted[0].starts_with(&format!(
+            "{}@",
+            crate::sandbox::gcp_engine_setup::preview_signer_account_id(
+                "test",
+                "orders",
+                crate::core::controller_test::TEST_DEPLOYMENT_ID,
+            )
+        )));
     }
 
     /// Destroy before the create operation was collected: only the operation name is in state.

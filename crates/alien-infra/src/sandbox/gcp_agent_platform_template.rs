@@ -1320,16 +1320,21 @@ impl GcpAgentPlatformTemplateController {
             }
         }
 
+        // What setup placed around the engine (its grants and the preview signer) is undone only
+        // by a direct-setup teardown, which holds the IAM rights to do it. The manager's runtime
+        // cleanup cannot: management reads no engine IAM policy and deletes no service account
+        // (GCP answers 403). It leaves the grants to go with the engine and the signer to the
+        // engine's own direct-setup teardown, which deletes the engine after this sandbox.
+        let direct = ctx.initial_setup_authority == alien_core::InitialSetupAuthority::DirectSetup;
         // A signer the record does not name: an older manager rewriting the state may have
         // dropped the record, or rerun setup and recorded a signer under the earlier name next
-        // to this install's. Each signer's own description still names this deployment. Only a
-        // direct-setup deployment can have one of ours; a package install's management identity
-        // cannot read service accounts (GCP answers 403). A record with grants and no signer
-        // comes from a release that made none for this sandbox, so there is nothing to sweep.
-        let sweep = ctx.initial_setup_authority == alien_core::InitialSetupAuthority::DirectSetup
+        // to this install's. Each signer's own description still names this deployment. A
+        // record with grants and no signer comes from a release that made none for this sandbox,
+        // so there is nothing to sweep.
+        let sweep = direct
             && (self.engine_setup == Default::default()
                 || self.engine_setup.signer_created.is_some());
-        if self.engine_setup != Default::default() {
+        if direct && self.engine_setup != Default::default() {
             crate::sandbox::gcp_engine_setup::tear_down_engine_access(
                 ctx,
                 &engine,
