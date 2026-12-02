@@ -4264,9 +4264,9 @@ pub struct BackendServiceCdnPolicy {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_mode: Option<CacheMode>,
 
-    /// Signed URL cache max age in seconds.
+    /// Signed URL cache max age in seconds. An int64, which Compute sends as a JSON string.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub signed_url_cache_max_age_sec: Option<i64>,
+    pub signed_url_cache_max_age_sec: Option<String>,
 
     /// Default TTL in seconds.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -1197,13 +1197,15 @@ pub struct CloudStorageConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_duration: Option<String>,
 
-    /// The maximum bytes that can be written to a Cloud Storage file before a new file is created.
+    /// The maximum bytes that can be written to a Cloud Storage file before a new file is created
+    /// (an int64, sent as a JSON string).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_bytes: Option<i64>,
+    pub max_bytes: Option<String>,
 
-    /// The maximum number of messages that can be written to a Cloud Storage file before a new file is created.
+    /// The maximum number of messages that can be written to a Cloud Storage file before a new file is created
+    /// (an int64, sent as a JSON string).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_messages: Option<i64>,
+    pub max_messages: Option<String>,
 
     /// Output only. An output-only field that indicates whether or not the subscription can receive messages.
     #[serde(skip_serializing_if = "Option::is_none")]

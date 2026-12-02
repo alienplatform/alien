@@ -1162,17 +1162,17 @@ pub struct PlanSummary {
 #[derive(Debug, Serialize, Deserialize, Clone, Default, Builder)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionStats {
-    /// Total number of results returned by the query.
+    /// Total number of results returned by the query (an int64, sent as a JSON string).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub results_returned: Option<i64>,
+    pub results_returned: Option<String>,
 
     /// Total time spent executing the query.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_duration: Option<String>,
 
-    /// Total billable read operations consumed by the query.
+    /// Total billable read operations consumed by the query (an int64, sent as a JSON string).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub read_operations: Option<i64>,
+    pub read_operations: Option<String>,
 }
 
 /// The consistency mode for reads.
