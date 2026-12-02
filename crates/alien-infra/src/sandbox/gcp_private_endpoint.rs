@@ -386,6 +386,91 @@ mod tests {
         ConnectionInfo, MockAgentPlatformApi, SandboxEnvironment,
     };
     use alien_gcp_clients::compute::{MockComputeApi, Operation};
+    use alien_permissions::{
+        generators::GcpRuntimePermissionsGenerator, get_permission_set, BindingTarget,
+        PermissionContext,
+    };
+
+    /// The management grant that lets this controller create and delete the endpoint is limited
+    /// to the address and rule `names` gives. A rename on either side fails here instead of as a
+    /// refused create in the customer's project, and no address or rule verb may sit in the
+    /// project-wide grant, where it would reach another deployment's endpoint.
+    #[test]
+    fn the_endpoint_grant_covers_exactly_this_deployments_address_and_rule() {
+        let context = PermissionContext::new()
+            .with_stack_prefix("p")
+            .with_project_name("proj")
+            .with_project_number("123")
+            .with_region("us-central1")
+            .with_resource_id("box")
+            .with_resource_name("p-box")
+            .with_service_account_name("manager");
+        for target in [BindingTarget::Stack, BindingTarget::Resource] {
+            let plan = GcpRuntimePermissionsGenerator::new()
+                .generate_grant_plan(
+                    get_permission_set("sandbox/private-endpoint").expect("set exists"),
+                    target,
+                    &context,
+                )
+                .expect("plan");
+            check_endpoint_grant(&plan);
+        }
+    }
+
+    fn check_endpoint_grant(plan: &alien_permissions::generators::GcpGrantPlan) {
+        let (address, rule) = names("p");
+        let endpoint_verb = |permission: &String| {
+            permission.starts_with("compute.addresses.")
+                || permission.starts_with("compute.forwardingRules.")
+        };
+        let mut conditioned = Vec::new();
+        for binding in &plan.bindings {
+            let role = plan
+                .custom_roles
+                .iter()
+                .find(|role| role.name == binding.role)
+                .expect("each binding names a role of the plan");
+            match &binding.condition {
+                Some(condition) => conditioned.push((condition.expression.clone(), role)),
+                None => assert!(
+                    !role.included_permissions.iter().any(endpoint_verb),
+                    "an address or rule verb is granted project-wide: {:?}",
+                    role.included_permissions
+                ),
+            }
+        }
+        assert_eq!(conditioned.len(), 1, "one grant names the endpoint");
+        let (expression, role) = &conditioned[0];
+        assert_eq!(
+            expression,
+            &format!(
+                "resource.name == \"projects/proj/regions/us-central1/addresses/{address}\" || \
+                 resource.name == \"projects/proj/regions/us-central1/forwardingRules/{rule}\""
+            )
+        );
+        // Exactly what `step` and `delete` use on the address and rule: a dropped verb fails here
+        // instead of as a 403 in the customer's project, and an added one fails too.
+        let held: std::collections::BTreeSet<&str> = role
+            .included_permissions
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let needed = std::collections::BTreeSet::from([
+            "compute.addresses.create",
+            "compute.addresses.createInternal",
+            "compute.addresses.get",
+            "compute.addresses.delete",
+            "compute.addresses.deleteInternal",
+            "compute.addresses.use",
+            "compute.addresses.useInternal",
+            "compute.forwardingRules.create",
+            "compute.forwardingRules.get",
+            "compute.forwardingRules.delete",
+            "compute.forwardingRules.pscCreate",
+            "compute.forwardingRules.pscDelete",
+        ]);
+        assert_eq!(held, needed);
+    }
 
     fn inputs() -> Inputs<'static> {
         Inputs {
