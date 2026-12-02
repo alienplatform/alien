@@ -29,11 +29,12 @@
         // verbs project-wide through `sandbox/management`. For a Live sandbox nothing else grants
         // them (`sandbox/provision` holds no session verb) and its engine does not exist at setup,
         // so no binding can name it: management can create, read, list and delete any sandbox in
-        // the project. The network reads and `use` verbs only let this deployment's own address
-        // and rule attach to a network. The address and forwarding rule verbs are in the next
-        // grant, limited to the deployment's own endpoint.
+        // the project. `networks.use` and `subnetworks.use` cover every network and subnet in the
+        // project, but the only resources this set creates with them are the address and rule in
+        // the next grant, limited to the deployment's own names. The attachment and operation
+        // reads cover the whole project.
         "label": "register-sandbox-private-endpoint",
-        "description": "Project-wide: list engines, attachments; create, get, list, delete sandboxes (no execute); use networks; get operations; create, delete Service Directory services.",
+        "description": "Project-wide: list engines; get, list network attachments; create, get, list, delete sandboxes (no execute); use networks and subnets; get operations; create, delete Service Directory services.",
         "grant": {
           "permissions": [
             "aiplatform.reasoningEngines.list",

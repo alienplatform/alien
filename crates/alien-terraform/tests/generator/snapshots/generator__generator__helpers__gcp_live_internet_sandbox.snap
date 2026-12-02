@@ -1543,7 +1543,7 @@ resource "google_project_iam_custom_role" "gcp_role_register_sandbox_private_end
   project     = var.gcp_project
   role_id     = format("role_%s_register_sandbox_private_endpoint", local.gcp_custom_role_prefix)
   title       = "${local.deployment_name}: Register Sandbox Private Endpoint"
-  description = "Used by ${local.deployment_name}. Project-wide: list engines, attachments; create, get, list, delete sandboxes (no execute); use networks; get operations; create, delete Service Directory services. Resource prefix: ${local.resource_prefix}."
+  description = "Used by ${local.deployment_name}. Project-wide: list engines; get, list network attachments; create, get, list, delete sandboxes (no execute); use networks and subnets; get operations; create, delete Service Directory services. Resource prefix: ${local.resource_prefix}."
   stage       = "GA"
   permissions = [
     "aiplatform.reasoningEngines.list",
