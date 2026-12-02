@@ -625,11 +625,11 @@ release pins does. The code path is behind one switch
 sandbox declared `internet` at build, release, setup render and deployment.
 
 Deleting a direct-setup deployment with an `internet` sandbox leaves its network attachment, the
-attachment's subnet and the VPC in the project: Google does not delete an attachment Agent
-Platform has connected to, and setup teardown logs a warning naming it. A new direct-setup
-deployment with the same resource prefix adopts them. Every sandbox in a project leaves through the first attachment that
-connected, so a deployment with any other prefix cannot run sandboxes in that project; delete the
-project to start over.
+attachment's subnet and the VPC in the project: Google does not delete an attachment Agent Platform
+has connected to, and setup teardown logs a warning naming it. A new direct-setup deployment with
+the same resource prefix adopts them. Every sandbox in a project leaves through the first attachment
+that connected, so a deployment with any other prefix cannot run sandboxes in that project; delete
+the project to start over.
 
 `internet` sends the sandbox's outbound traffic through the deployment's egress gateway, as on AWS
 and Azure, with the same per-sandbox host:port rules and the same `update_egress`. The template is

@@ -3249,6 +3249,7 @@ mod tests {
                         bundled_from: None,
                     })
                     .egress(SandboxEgress::Internet)
+                    .lifecycle(SandboxLifecyclePolicy::default())
                     .build(),
                 alien_core::ResourceLifecycle::Frozen,
             )
