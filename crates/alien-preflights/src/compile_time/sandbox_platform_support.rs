@@ -805,9 +805,14 @@ mod tests {
         }
     }
 
-    /// While the switch is off, `allow` on Google Cloud gets no hint to move to `internet`.
+    /// While `internet` cannot be planned (a gateway image that does not serve the admin
+    /// protocol), `allow` on Google Cloud gets no hint to move to it.
     #[tokio::test]
-    async fn gcp_allow_gets_no_internet_hint_while_the_switch_is_off() {
+    async fn gcp_allow_gets_no_internet_hint_while_internet_cannot_be_planned() {
+        let _old =
+            alien_core::gcp_sandbox_gateway::enable_internet_egress_with_gateway_image_for_test(
+                PRE_PROTOCOL_GATEWAY,
+            );
         let stack = stack_with(sandbox("agents", None, SandboxEgress::Allow));
         let result = SandboxPlatformSupportCheck
             .check(&stack, Platform::Gcp)
