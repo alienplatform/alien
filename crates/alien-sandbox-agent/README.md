@@ -614,7 +614,9 @@ the signed digest. Egress changes always need the customer's setup.
 
 ## Egress on GCP
 
-`internet` on GCP needs a project whose first sandbox did not use Google's default network.
+`internet` on GCP needs a project whose first sandbox did not use Google's default network, and
+a stack with an `internet` sandbox cannot also have a sandbox on the default network (`none` or
+`allow`): the plan refuses it, because one project runs all its sandboxes on one network.
 The plan warns on every GCP sandbox that uses the default network: a project whose first sandbox
 used the default network can never run gateway-backed `internet` sandboxes, even after every
 sandbox is deleted. To use `internet` later, deploy to a new project. The plan also needs the
