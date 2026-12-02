@@ -2944,6 +2944,70 @@ async fn an_import_whose_input_values_contradict_the_delivered_resources_is_refu
     );
 }
 
+fn stack_with_conditional_deployer_secret() -> Stack {
+    let input = |id: &str, kind, when, required| alien_core::StackInputDefinition {
+        id: id.to_string(),
+        kind,
+        when,
+        provided_by: vec![alien_core::StackInputProvider::Deployer],
+        required,
+        label: id.to_string(),
+        description: "test input".to_string(),
+        placeholder: None,
+        default: None,
+        platforms: None,
+        validation: None,
+        generate: None,
+        env: Vec::new(),
+    };
+    let mut stack = stack_with_storage("assets");
+    stack.inputs = vec![
+        input("useApi", alien_core::StackInputKind::Boolean, None, false),
+        input(
+            "apiKey",
+            alien_core::StackInputKind::Secret,
+            Some(alien_core::StackInputCondition {
+                input: "useApi".to_string(),
+                equals: true,
+            }),
+            false,
+        ),
+    ];
+    stack
+}
+
+/// A value for a deployer secret whose condition is off is dropped, as on any import.
+#[tokio::test]
+async fn an_inactive_conditional_deployer_secret_value_is_dropped() {
+    let fixture = make_fixture(Some(stack_with_conditional_deployer_secret())).await;
+    let mut body = aws_s3_import_request("acme-prod", "us-east-1", "assets", "acme-imports");
+    body.input_values = HashMap::from([
+        ("useApi".to_string(), serde_json::Value::Bool(false)),
+        (
+            "apiKey".to_string(),
+            serde_json::Value::String("secret-value".to_string()),
+        ),
+    ]);
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &body).await;
+    assert_eq!(status, StatusCode::CREATED, "body = {json:#}");
+}
+
+/// The same value for an active conditional deployer secret is still refused.
+#[tokio::test]
+async fn an_active_conditional_deployer_secret_value_is_refused() {
+    let fixture = make_fixture(Some(stack_with_conditional_deployer_secret())).await;
+    let mut body = aws_s3_import_request("acme-prod", "us-east-1", "assets", "acme-imports");
+    body.input_values = HashMap::from([
+        ("useApi".to_string(), serde_json::Value::Bool(true)),
+        (
+            "apiKey".to_string(),
+            serde_json::Value::String("secret-value".to_string()),
+        ),
+    ]);
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body = {json:#}");
+}
+
 /// A deployer secret lives only in the customer's own secret store, so an
 /// import that carries its value is refused before anything is recorded.
 #[tokio::test]

@@ -355,9 +355,18 @@ async fn stack_import_as(
             Err(error) => return error.into_response(),
         };
     // A deployer secret lives only in the customer's own secret store; the import never carries
-    // its value. Refused before the rollback branch, as on the normal path below.
+    // its value. Refused before the rollback branch, as on the normal path below. An input whose
+    // condition the request itself turns off is skipped: the normal path drops its value. A
+    // condition answered elsewhere (the group) is not known here; the normal path decides it.
+    let inactive_by_request = |input: &alien_core::StackInputDefinition| {
+        input.when.as_ref().is_some_and(|condition| {
+            req.input_values.contains_key(&condition.input)
+                && !input.applies(&stack_inputs, &req.input_values, req.platform)
+        })
+    };
     if let Some(input) = source_stack.inputs.iter().find(|input| {
         alien_core::is_deployer_secret_input(input)
+            && !inactive_by_request(input)
             && req
                 .input_values
                 .get(&input.id)
@@ -406,11 +415,14 @@ async fn stack_import_as(
             Ok(values) => values,
             Err(error) => return error.into_response(),
         };
-        let (runtime_metadata, stack_state) =
-            match restore_previous_setup(existing, previous, restore_request_digest(&req, &previous.prepared_stack.inputs)) {
-                Ok(restored) => restored,
-                Err(error) => return error.into_response(),
-            };
+        let (runtime_metadata, stack_state) = match restore_previous_setup(
+            existing,
+            previous,
+            restore_request_digest(&req, &previous.prepared_stack.inputs),
+        ) {
+            Ok(restored) => restored,
+            Err(error) => return error.into_response(),
+        };
         let Some(stack_settings) = existing.stack_settings.clone() else {
             return ErrorData::internal("imported deployment is missing stack_settings")
                 .into_response();
@@ -1728,7 +1740,8 @@ fn restored_setup_registered_again(existing: &DeploymentRecord, req: &StackImpor
         && existing.setup_fingerprint.as_deref() == Some(previous.setup_fingerprint.as_str())
         && existing.setup_fingerprint_version == Some(previous.setup_fingerprint_version)
         && existing.current_release_id.as_deref() == previous.release_id.as_deref()
-        && previous.restored_request_digest.as_deref() == Some(restore_request_digest(req, &previous.prepared_stack.inputs).as_str())
+        && previous.restored_request_digest.as_deref()
+            == Some(restore_request_digest(req, &previous.prepared_stack.inputs).as_str())
         && metadata
             .prepared_stack
             .as_ref()
@@ -3007,7 +3020,10 @@ mod setup_update_authorization_tests {
         }
     }
 
-    fn digest_input(id: &str, kind: alien_core::StackInputKind) -> alien_core::StackInputDefinition {
+    fn digest_input(
+        id: &str,
+        kind: alien_core::StackInputKind,
+    ) -> alien_core::StackInputDefinition {
         alien_core::StackInputDefinition {
             id: id.to_string(),
             kind,
@@ -3033,9 +3049,13 @@ mod setup_update_authorization_tests {
         ];
         let mut with_secret = request();
         with_secret.input_values.insert("plain".into(), "a".into());
-        with_secret.input_values.insert("token".into(), "s3cret".into());
+        with_secret
+            .input_values
+            .insert("token".into(), "s3cret".into());
         let mut without_secret = request();
-        without_secret.input_values.insert("plain".into(), "a".into());
+        without_secret
+            .input_values
+            .insert("plain".into(), "a".into());
         assert_eq!(
             restore_request_digest(&with_secret, &inputs),
             restore_request_digest(&without_secret, &inputs)
@@ -3047,7 +3067,6 @@ mod setup_update_authorization_tests {
             restore_request_digest(&without_secret, &inputs)
         );
     }
-
 
     #[test]
     fn verified_setup_authority_binds_exact_request_and_release() {
