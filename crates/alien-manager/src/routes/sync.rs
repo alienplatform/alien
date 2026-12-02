@@ -7565,8 +7565,6 @@ fn preserve_setup_update_authorization(incoming: &mut DeploymentState, stored: &
             stored_metadata.and_then(|stored| stored.installed_helm_release.clone());
         metadata.cloud_setup_required =
             stored_metadata.and_then(|stored| stored.cloud_setup_required.clone());
-        // Only the manager's setup import records or clears the previous setup.
-        metadata.previous_setup = stored_metadata.and_then(|stored| stored.previous_setup.clone());
     }
     let Some(authorization) = stored
         .runtime_metadata
