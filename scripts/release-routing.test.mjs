@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { readFileSync, readdirSync } from "node:fs"
+import { readdirSync, readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import test from "node:test"
 
@@ -57,10 +57,7 @@ test("dev publication requires an explicit full source commit", () => {
 })
 
 test("dev publication passes npm an unambiguous local tarball path", () => {
-  const publisher = readFileSync(
-    resolve(process.cwd(), "scripts/npm-publish-qualified.sh"),
-    "utf8",
-  )
+  const publisher = readFileSync(resolve(process.cwd(), "scripts/npm-publish-qualified.sh"), "utf8")
   assert.match(publisher, /tarball="\$\(realpath "\$1"\)"/)
   assert.match(publisher, /args=\(publish "\$tarball" --access public\)/)
 })
@@ -71,7 +68,11 @@ test("the dev channel reaches only the npm dev build workflow and its publish jo
   assert.equal(jobs.get("publish-npm-dev").uses, "./.github/workflows/publish-npm-dev.yml")
   const devPackages = jobs.get("publish-npm-dev-packages")
   assert.match(devPackages.if, /inputs\.channel == 'dev'/)
-  assert.match(devPackages.if, /github\.ref == 'refs\/heads\/main'/, "dev publishing runs from main only")
+  assert.match(
+    devPackages.if,
+    /github\.ref == 'refs\/heads\/main'/,
+    "dev publishing runs from main only",
+  )
   assert.match(devPackages.if, /!inputs\.dry_run/)
 
   // Every other job hangs off resolve, which only runs for the stable channel.
@@ -79,7 +80,9 @@ test("the dev channel reaches only the npm dev build workflow and its publish jo
   for (const [name, job] of jobs) {
     if (["publish-npm-dev", "publish-npm-dev-packages", "resolve"].includes(name)) continue
     assert.match(
-      stableWorkflow.slice(stableWorkflow.indexOf(`\n  ${name}:\n`)).split(/\n  [a-z0-9-]+:\n/)[1],
+      stableWorkflow
+        .slice(stableWorkflow.indexOf(`\n  ${name}:\n`))
+        .split(/\n {2}[a-z0-9-]+:\n/)[1],
       /needs: \[?resolve/,
       `${name} must be unreachable in the dev channel`,
     )
@@ -106,7 +109,7 @@ test("npm publishing is a protected top-level job on a GitHub-hosted runner", ()
     [stableWorkflow, "publish-npm-dev-packages"],
   ]
   for (const [source, name] of publishers) {
-    const job = source.slice(source.indexOf(`\n  ${name}:\n`)).split(/\n  [a-z0-9-]+:\n/)[1]
+    const job = source.slice(source.indexOf(`\n  ${name}:\n`)).split(/\n {2}[a-z0-9-]+:\n/)[1]
     assert.match(job, /runs-on: ubuntu-24\.04\n/, `${name} runs on a GitHub-hosted runner`)
     assert.match(job, /environment:\n\s+name: npm\n/, `${name} uses the npm environment`)
     assert.match(job, /id-token: write/, `${name} can mint an OIDC token`)

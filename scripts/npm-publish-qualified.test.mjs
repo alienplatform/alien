@@ -74,7 +74,10 @@ test("publishes unpublished tarballs in the order given, with no npm token", () 
 test("skips a version whose registry integrity matches", () => {
   const ctx = setup({})
   const a = tarball(ctx.dir, "@alienplatform/core", "1.2.3")
-  writeFileSync(join(ctx.dir, "registry.json"), JSON.stringify({ "@alienplatform/core@1.2.3": integrity(a) }))
+  writeFileSync(
+    join(ctx.dir, "registry.json"),
+    JSON.stringify({ "@alienplatform/core@1.2.3": integrity(a) }),
+  )
   const result = run(ctx, [a], { EXPECTED_VERSION: "1.2.3" })
   assert.equal(result.status, 0, result.stderr)
   assert.deepEqual(result.calls, [])
