@@ -2978,13 +2978,8 @@ mod tests {
             let (source, dest) = (MockServer::start(), MockServer::start());
             serve_source(&source, &body);
             serve_destination(&dest);
-            let mut executor = executor(
-                SOURCE_IMAGE,
-                &source,
-                &dest,
-                provider(healthy_client()),
-            )
-            .await;
+            let mut executor =
+                executor(SOURCE_IMAGE, &source, &dest, provider(healthy_client())).await;
             executor.run_until_terminal().await.expect("create runs");
             executor.delete().expect("delete accepted");
             executor.run_until_terminal().await.expect("delete runs");
