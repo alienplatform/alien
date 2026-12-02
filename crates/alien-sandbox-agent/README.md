@@ -624,10 +624,10 @@ release pins does. The code path is behind one switch
 (`alien-test`, `gcp_sandbox_internet_live`); set to `false`, the plan refuses a GCP
 sandbox declared `internet` at build, release, setup render and deployment.
 
-Deleting a deployment with an `internet` sandbox leaves its network attachment, the attachment's
-subnet and the VPC in the project: Google does not delete an attachment Agent Platform has
-connected to, and setup teardown logs a warning naming it. A new deployment with the same
-resource prefix adopts them. Every sandbox in a project leaves through the first attachment that
+Deleting a direct-setup deployment with an `internet` sandbox leaves its network attachment, the
+attachment's subnet and the VPC in the project: Google does not delete an attachment Agent
+Platform has connected to, and setup teardown logs a warning naming it. A new direct-setup
+deployment with the same resource prefix adopts them. Every sandbox in a project leaves through the first attachment that
 connected, so a deployment with any other prefix cannot run sandboxes in that project; delete the
 project to start over.
 

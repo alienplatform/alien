@@ -556,20 +556,19 @@ fn gateway_attachment(
 
 /// Refuses a template the project's placement cannot host, before it is created.
 ///
-/// The read needs `aiplatform.reasoningEngines.list` and `compute.networkAttachments.list`,
-/// which management holds only on a stack with an `internet` sandbox. For a default-placement
-/// sandbox the check is best effort: on any other stack the read is denied, and a failed read
-/// creates the template without the check, where a wrong placement ends in a FAILED template
-/// that `gcp_placement` explains. For `internet` the read is required.
+/// The read needs `aiplatform.reasoningEngines.list` and `compute.networkAttachments.list`, which
+/// management holds only on a stack with an `internet` sandbox, so a default-placement template on
+/// any other stack is created without the read. Where the read is allowed it is best effort for a
+/// default-placement template, whose wrong placement ends in a FAILED template that
+/// `gcp_placement` explains. For `internet` it is required.
 async fn check_project_placement(
     ctx: &ResourceControllerContext<'_>,
     client: &std::sync::Arc<dyn alien_gcp_clients::gcp::agent_platform::AgentPlatformApi>,
     sandbox_id: &str,
     attachment: Option<&str>,
 ) -> Result<()> {
-    // With Google Cloud `internet` switched off no template asks for Private Service Connect,
-    // so a default-network template is created with no placement read.
-    if attachment.is_none() && !alien_core::gcp_sandbox_gateway::internet_egress_available() {
+    if attachment.is_none() && !alien_core::sandbox_egress::has_internet_sandbox(ctx.desired_stack)
+    {
         return Ok(());
     }
     let gcp_config = ctx.get_gcp_config()?;
@@ -1793,23 +1792,11 @@ mod tests {
     }
 
     /// Management may read the project's sandbox placement only on a stack with an `internet`
-    /// sandbox. A default-network sandbox on any other stack is denied the read, as the client
-    /// reports it, and is still created without the placement check.
+    /// sandbox, so a default-network sandbox on any other stack is created without the read.
     #[tokio::test]
-    async fn a_default_network_sandbox_is_created_when_the_placement_read_is_denied() {
+    async fn a_default_network_sandbox_without_an_internet_sandbox_makes_no_placement_read() {
         let mut m = MockAgentPlatformApi::new();
-        m.expect_list_engines().returning(|| {
-            Err(AlienError::new(alien_client_core::ErrorData::RemoteAccessDenied {
-                resource_type: "ReasoningEngine".to_string(),
-                resource_name: "projects/p/locations/us-central1".to_string(),
-            })
-            .context(
-                alien_gcp_clients::agent_platform::AgentPlatformErrorData::RequestFailed {
-                    operation: "list engines".to_string(),
-                    message: "project reasoning engines".to_string(),
-                },
-            ))
-        });
+        m.expect_list_engines().never();
         m.expect_get_engine_iam_policy()
             .returning(|_| Ok(Default::default()));
         m.expect_set_engine_iam_policy()
@@ -2860,24 +2847,16 @@ mod tests {
         }
 
         /// The repository setup made exists and is readable.
-        fn provider(client: MockAgentPlatformApi) -> Arc<MockPlatformServiceProvider> {
+        fn provider(client: Arc<MockAgentPlatformApi>) -> Arc<MockPlatformServiceProvider> {
             provider_reading(client, None)
         }
 
         /// The repository read fails: `denied` is a refusal, otherwise not found. The controller
-        /// never creates a repository, so a create call fails the test. The project has never
-        /// hosted a sandbox, so the placement read before a template create finds nothing.
+        /// never creates a repository, so a create call fails the test.
         fn provider_reading(
-            mut client: MockAgentPlatformApi,
+            client: Arc<MockAgentPlatformApi>,
             failure: Option<bool>,
         ) -> Arc<MockPlatformServiceProvider> {
-            client.expect_list_engines().returning(|| Ok(Vec::new()));
-            let client = Arc::new(client);
-            let mut compute = MockComputeApi::new();
-            compute
-                .expect_list_network_attachments()
-                .returning(|_| Ok(Vec::new()));
-            let compute: Arc<dyn alien_gcp_clients::gcp::compute::ComputeApi> = Arc::new(compute);
             let mut registry = MockArtifactRegistryApi::new();
             registry
                 .expect_get_repository()
@@ -2903,9 +2882,6 @@ mod tests {
             provider
                 .expect_get_gcp_agent_platform_client()
                 .returning(move |_| Ok(client.clone()));
-            provider
-                .expect_get_gcp_compute_client()
-                .returning(move |_| Ok(compute.clone()));
             provider
                 .expect_get_gcp_artifact_registry_client()
                 .returning(move |_| Ok(registry.clone()));
@@ -2993,7 +2969,7 @@ mod tests {
                 .returning(|_, id| Ok(active_template(id)));
             m.expect_list_templates()
                 .returning(|_| Ok(vec![active_template("tpl1")]));
-            let mut executor = executor(SOURCE_IMAGE, &source, &dest, provider(m)).await;
+            let mut executor = executor(SOURCE_IMAGE, &source, &dest, provider(Arc::new(m))).await;
             executor.run_until_terminal().await.expect("create runs");
             assert_eq!(executor.status(), ResourceStatus::Running);
         }
@@ -3018,8 +2994,13 @@ mod tests {
             let (source, dest) = (MockServer::start(), MockServer::start());
             serve_source(&source, &body);
             serve_destination(&dest);
-            let mut executor =
-                executor(SOURCE_IMAGE, &source, &dest, provider(healthy_client())).await;
+            let mut executor = executor(
+                SOURCE_IMAGE,
+                &source,
+                &dest,
+                provider(Arc::new(healthy_client())),
+            )
+            .await;
             executor.run_until_terminal().await.expect("create runs");
             executor.delete().expect("delete accepted");
             executor.run_until_terminal().await.expect("delete runs");
@@ -3048,7 +3029,7 @@ mod tests {
                 .returning(|_, id| Ok(active_template(id)));
             m.expect_list_templates()
                 .returning(|_| Ok(vec![active_template("tpl1")]));
-            let mut executor = executor(own, &source, &dest, provider(m)).await;
+            let mut executor = executor(own, &source, &dest, provider(Arc::new(m))).await;
             executor.run_until_terminal().await.expect("create runs");
             assert_eq!(executor.status(), ResourceStatus::Running);
         }
@@ -3064,7 +3045,7 @@ mod tests {
             });
             let mut m = MockAgentPlatformApi::new();
             m.expect_create_template().never();
-            let mut executor = executor(SOURCE_IMAGE, &source, &dest, provider(m)).await;
+            let mut executor = executor(SOURCE_IMAGE, &source, &dest, provider(Arc::new(m))).await;
             let first = executor.step().await;
             let error = first.expect_err("a refused source stops the create");
             assert!(error.to_string().contains("403"), "{error}");
@@ -3093,7 +3074,7 @@ mod tests {
                 });
                 let mut m = MockAgentPlatformApi::new();
                 m.expect_create_template().never();
-                let provider = provider_reading(m, Some(denied));
+                let provider = provider_reading(Arc::new(m), Some(denied));
                 let mut executor = executor(SOURCE_IMAGE, &source, &dest, provider).await;
                 let error = executor
                     .step()
@@ -3128,7 +3109,7 @@ mod tests {
                 let mut m = MockAgentPlatformApi::new();
                 m.expect_create_template().never();
                 // No repository, and no create call allowed.
-                let provider = provider_reading(m, Some(false));
+                let provider = provider_reading(Arc::new(m), Some(false));
                 let mut executor = executor_as(
                     alien_core::InitialSetupAuthority::DirectSetup,
                     setup_run,
@@ -3157,7 +3138,7 @@ mod tests {
             serve_source(&source, &body);
             serve_destination(&dest);
             let m = healthy_client();
-            let provider = provider(m);
+            let provider = provider(Arc::new(m));
             let mut executor = executor_as(
                 alien_core::InitialSetupAuthority::DirectSetup,
                 false,
@@ -3249,11 +3230,31 @@ mod tests {
         provider
             .expect_get_gcp_compute_client()
             .returning(move |_| Ok(compute.clone()));
-        let mut executor = build_executor(
-            sandbox_with(SandboxEgress::None, "ubuntu:24.04", None, None),
-            Arc::new(provider),
-        )
-        .await;
+        // The stack also has an `internet` sandbox, so management may read the placement.
+        let mut executor = SingleControllerExecutor::builder()
+            .resource(sandbox_with(SandboxEgress::None, "ubuntu:24.04", None, None))
+            .controller(GcpAgentPlatformTemplateController::default())
+            .platform(Platform::Gcp)
+            .service_provider(Arc::new(provider))
+            .with_test_dependencies()
+            .with_dependency(
+                GcpAgentPlatformEngine::new(GcpAgentPlatformEngine::id_for_sandbox("agent-sbx"))
+                    .build(),
+                GcpAgentPlatformEngineController::mock_ready("eng"),
+            )
+            .with_stack_resource(
+                Sandbox::new("web-sbx".to_string())
+                    .code(SandboxCode::Image {
+                        image: "ubuntu:24.04".to_string(),
+                        bundled_from: None,
+                    })
+                    .egress(SandboxEgress::Internet)
+                    .build(),
+                alien_core::ResourceLifecycle::Frozen,
+            )
+            .build()
+            .await
+            .expect("executor builds");
         let error = executor
             .run_until_terminal()
             .await
