@@ -304,10 +304,10 @@ impl GcpAgentPlatformEngineController {
         };
 
         // The preview signer a direct setup made for this engine's sandbox is a project-level
-        // account, so it outlives the engine. The manager's delete of the sandbox has no IAM
-        // rights over it, so when setup teardown deletes the engine (manual setup management)
-        // it removes the signer here. Under automatic setup management the manager deletes the
-        // engine, and this step does not run. Only an engine made for a sandbox has a signer.
+        // account, so it outlives the engine. Under manual setup management, setup teardown
+        // deletes the engine and removes the signer here. Under automatic setup management,
+        // runtime cleanup deletes the engine and this step does not run. Only an engine made for
+        // a sandbox has a signer.
         if direct {
             if let Some(sandbox_id) = config.sandbox_id() {
                 crate::sandbox::gcp_engine_setup::remove_marked_signer(ctx, sandbox_id).await?;
@@ -764,9 +764,9 @@ mod tests {
         assert_eq!(executor.status(), ResourceStatus::Deleted);
     }
 
-    /// The manager deletes the sandbox without IAM rights over its preview signer, so the
-    /// direct-setup teardown of the sandbox's engine removes this install's signer before the
-    /// engine itself, and leaves an account under the earlier name without this deployment's marker.
+    /// A direct-setup teardown of the sandbox's engine removes this install's signer before the
+    /// engine itself, and leaves an account under the earlier name that lacks this deployment's
+    /// marker.
     #[tokio::test]
     async fn a_direct_setup_teardown_removes_the_sandboxs_signer_with_the_engine() {
         let owner = crate::setup_owner::owner_value(
@@ -833,10 +833,9 @@ mod tests {
         )));
     }
 
-    /// Runtime cleanup runs as the management identity, which cannot read service accounts
-    /// (GCP answers 403). Under automatic setup management it deletes an engine this deployment
-    /// created; it deletes the engine and makes no IAM call: the IAM mock holds no expectation,
-    /// so any call fails the test.
+    /// Runtime cleanup deletes an engine this deployment created (it reaches a Frozen engine
+    /// only under automatic setup management) and makes no IAM call: the IAM mock holds no
+    /// expectation, so any call fails the test.
     #[tokio::test]
     async fn an_owned_engine_deleted_by_runtime_cleanup_makes_no_iam_call() {
         let mut m = MockAgentPlatformApi::new();
