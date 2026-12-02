@@ -1320,6 +1320,15 @@ impl GcpAgentPlatformTemplateController {
             }
         }
 
+        // A signer the record does not name: an older manager rewriting the state may have
+        // dropped the record, or rerun setup and recorded a signer under the earlier name next
+        // to this install's. Each signer's own description still names this deployment. Only a
+        // direct-setup deployment can have one of ours; a package install's management identity
+        // cannot read service accounts (GCP answers 403). A record with grants and no signer
+        // comes from a release that made none for this sandbox, so there is nothing to sweep.
+        let sweep = ctx.initial_setup_authority == alien_core::InitialSetupAuthority::DirectSetup
+            && (self.engine_setup == Default::default()
+                || self.engine_setup.signer_created.is_some());
         if self.engine_setup != Default::default() {
             crate::sandbox::gcp_engine_setup::tear_down_engine_access(
                 ctx,
@@ -1327,11 +1336,8 @@ impl GcpAgentPlatformTemplateController {
                 &self.engine_setup,
             )
             .await?;
-        } else if ctx.initial_setup_authority == alien_core::InitialSetupAuthority::DirectSetup {
-            // The record may have been dropped by an older manager rewriting the state; the
-            // signer's own description still names this deployment. Only a direct-setup
-            // deployment can have one of ours; a package install's management identity cannot
-            // read service accounts (GCP answers 403).
+        }
+        if sweep {
             crate::sandbox::gcp_engine_setup::remove_marked_signer(ctx, &config.id).await?;
         }
         self.clear_state();

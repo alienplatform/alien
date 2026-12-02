@@ -12,7 +12,7 @@ use crate::{
         helpers::{
             binding_label_for_role, downcast, emit_custom_roles_for_bindings, labels,
             permission_context, required_label, role_expression_for_binding,
-            service_account_id_template, service_account_member_for_label,
+            service_account_member_for_label,
         },
     },
     expr,
@@ -538,6 +538,17 @@ fn preview_label(label: &str) -> String {
     format!("{label}_preview")
 }
 
+/// The signing identity's account id, different for every install even under one explicit
+/// `resource_prefix`: the Agent Platform edge keeps the keys it fetched for an issuer email for
+/// hours, so a reinstall that recreated the same email would have its credentials refused until
+/// they expire. `random_id.resource_prefix` is new in every fresh state. The readable head is the
+/// one [`super::helpers::service_account_id_template`] builds.
+fn preview_signer_account_id(signer_label: &str) -> Expression {
+    expr::raw(format!(
+        "format(\"%s-%s\", trim(substr(replace(lower(format(\"a-%s-{signer_label}\", local.resource_prefix)), \"_\", \"-\"), 0, 21), \"-\"), substr(sha1(format(\"%s/%s\", replace(lower(format(\"%s-{signer_label}\", local.resource_prefix)), \"_\", \"-\"), random_id.resource_prefix.hex)), 0, 8))"
+    ))
+}
+
 /// The one permission the workload needs on the signing identity. `signJwt` and nothing else: the
 /// sibling verbs (`getAccessToken`, `signBlob`, `implicitDelegation`) would let the workload mint
 /// a token for the identity or sign arbitrary blobs as it. Not a registry permission set: it
@@ -576,7 +587,7 @@ fn emit_preview_signer(ctx: &EmitContext<'_>, fragment: &mut TfFragment) -> Resu
         &signer_label,
         [
             attr("project", expr::raw("var.gcp_project")),
-            attr("account_id", service_account_id_template(&signer_label)),
+            attr("account_id", preview_signer_account_id(&signer_label)),
             attr(
                 "display_name",
                 expr::template(format!(
@@ -592,6 +603,12 @@ fn emit_preview_signer(ctx: &EmitContext<'_>, fragment: &mut TfFragment) -> Resu
                         .to_string(),
                 ),
             ),
+            // An install set up before the name carried the install's random value keeps the
+            // name it has: a new one would replace the identity the edge already knows.
+            nested(block(
+                "lifecycle",
+                [attr("ignore_changes", expr::raw("[account_id]"))],
+            )),
         ],
     ));
     emit_engine_grant(

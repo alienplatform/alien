@@ -13,10 +13,13 @@ use alien_gcp_clients::agent_platform::MockAgentPlatformApi;
 use alien_gcp_clients::iam::{Binding, IamPolicy, MockIamApi};
 
 use crate::core::controller_test::SingleControllerExecutor;
+use crate::core::controller_test::TEST_DEPLOYMENT_ID;
 use crate::core::MockPlatformServiceProvider;
 use crate::core::StackResourceStateExt as _;
 use crate::remote_stack_management::GcpRemoteStackManagementController;
-use crate::sandbox::gcp_engine_setup::{preview_signer_account_id, SIGN_JWT_PERMISSION};
+use crate::sandbox::gcp_engine_setup::{
+    earlier_preview_signer_account_id, preview_signer_account_id, SIGN_JWT_PERMISSION,
+};
 use crate::sandbox::{GcpAgentPlatformEngineController, GcpAgentPlatformTemplateController};
 use crate::service_account::GcpServiceAccountController;
 use alien_core::GcpAgentPlatformEngine;
@@ -103,11 +106,23 @@ fn clients_with_signer(
     calls: &Arc<Mutex<Calls>>,
     existing: Option<String>,
 ) -> (MockIamApi, MockAgentPlatformApi) {
+    clients_with_signer_named(calls, existing, None)
+}
+
+/// As [`clients_with_signer`], but when `only` names an account id, that account is the only one
+/// that exists: a read of any other is not found and creating any other succeeds.
+fn clients_with_signer_named(
+    calls: &Arc<Mutex<Calls>>,
+    existing: Option<String>,
+    only: Option<String>,
+) -> (MockIamApi, MockAgentPlatformApi) {
     let mut iam = MockIamApi::new();
     let c = calls.clone();
     let conflict = existing.is_some();
+    let only_create = only.clone();
     iam.expect_create_service_account().returning(move |id, _| {
-        if conflict {
+        let exists = conflict && only_create.as_ref().is_none_or(|only| *only == id);
+        if exists {
             return Err(AlienError::new(
                 alien_client_core::ErrorData::RemoteResourceConflict {
                     message: "exists".to_string(),
@@ -121,7 +136,13 @@ fn clients_with_signer(
             .email(format!("{id}@{PROJECT}.iam.gserviceaccount.com"))
             .build())
     });
-    iam.expect_get_service_account().returning(move |_| {
+    let c = calls.clone();
+    iam.expect_get_service_account().returning(move |email| {
+        let id = email.split('@').next().unwrap_or_default().to_string();
+        let deleted = c.lock().unwrap().deleted_accounts.contains(&email);
+        if deleted || only.as_ref().is_some_and(|only| *only != id) {
+            return Err(not_found(email));
+        }
         Ok(alien_gcp_clients::iam::ServiceAccount::builder()
             .description(existing.clone().unwrap_or_default())
             .build())
@@ -357,7 +378,12 @@ async fn a_direct_setup_places_the_preview_signer_and_its_grants_then_removes_th
     executor.run_until_terminal().await.expect("create runs");
     assert_eq!(executor.status(), ResourceStatus::Running);
 
-    let signer_id = preview_signer_account_id("test", "box");
+    let signer_id = preview_signer_account_id("test", "box", TEST_DEPLOYMENT_ID);
+    assert_ne!(
+        signer_id,
+        earlier_preview_signer_account_id("test", "box"),
+        "a new install's signer carries the install in its name"
+    );
     let signer = format!("serviceAccount:{signer_id}@{PROJECT}.iam.gserviceaccount.com");
     {
         let calls = calls.lock().unwrap();
@@ -503,19 +529,123 @@ async fn a_signer_account_this_setup_did_not_make_is_refused_and_never_deleted()
     );
 }
 
-/// The signer carries this deployment's marker, so an earlier attempt of this setup made it: the
-/// retry adopts it, records it, and teardown removes it.
+/// An earlier attempt of this setup created the signer under this install's name and its answer
+/// was lost: the create conflicts, the account carries this deployment's marker, so the retry
+/// adopts it, records it, and teardown removes it.
 #[tokio::test]
 async fn a_signer_account_an_earlier_attempt_made_is_adopted_by_the_retry() {
     let calls = Arc::new(Mutex::new(Calls::default()));
-    let marker = crate::sandbox::gcp_engine_setup::signer_marker("test", "box", "dep_test");
-    let (iam, platform) = clients_with_signer(&calls, Some(format!("Signs. {marker}")));
+    let current = preview_signer_account_id("test", "box", TEST_DEPLOYMENT_ID);
+    let marker = crate::sandbox::gcp_engine_setup::signer_marker("test", "box", TEST_DEPLOYMENT_ID);
+    let (iam, platform) = clients_with_signer_named(
+        &calls,
+        Some(format!("Signs. {marker}")),
+        Some(current.clone()),
+    );
     let mut executor = executor(iam, platform, true).await;
     executor.run_until_terminal().await.expect("create runs");
     assert_eq!(executor.status(), ResourceStatus::Running);
     executor.delete().expect("delete is accepted");
     executor.run_until_terminal().await.expect("delete runs");
-    assert_eq!(calls.lock().unwrap().deleted_accounts.len(), 1);
+    assert_eq!(
+        calls.lock().unwrap().deleted_accounts,
+        vec![format!("{current}@{PROJECT}.iam.gserviceaccount.com")]
+    );
+}
+
+/// Another deployment under the same prefix holds a signer with the earlier name. This install
+/// does not take it: it makes its own signer under its own name, and teardown removes only that.
+#[tokio::test]
+async fn a_signer_with_the_earlier_name_from_another_deployment_is_left_alone() {
+    let calls = Arc::new(Mutex::new(Calls::default()));
+    let other = crate::sandbox::gcp_engine_setup::signer_marker("test", "box", "dep_other");
+    let (iam, platform) = clients_with_signer_named(
+        &calls,
+        Some(format!("Signs. {other}")),
+        Some(earlier_preview_signer_account_id("test", "box")),
+    );
+    let mut executor = executor(iam, platform, true).await;
+    executor.run_until_terminal().await.expect("create runs");
+    assert_eq!(executor.status(), ResourceStatus::Running);
+    let own = format!(
+        "{}@{PROJECT}.iam.gserviceaccount.com",
+        preview_signer_account_id("test", "box", TEST_DEPLOYMENT_ID)
+    );
+    assert_eq!(
+        calls.lock().unwrap().created_accounts,
+        vec![preview_signer_account_id("test", "box", TEST_DEPLOYMENT_ID)]
+    );
+    let controller = executor
+        .internal_state::<GcpAgentPlatformTemplateController>()
+        .unwrap();
+    assert_eq!(
+        controller.preview_service_account.as_deref(),
+        Some(own.as_str())
+    );
+    executor.delete().expect("delete is accepted");
+    executor.run_until_terminal().await.expect("delete runs");
+    assert_eq!(calls.lock().unwrap().deleted_accounts, vec![own]);
+}
+
+/// An install made before signer names carried the install has its signer under the earlier
+/// name. A setup rerun keeps that account (no second signer, no rename), and teardown removes it.
+#[tokio::test]
+async fn an_install_whose_signer_has_the_earlier_name_keeps_it() {
+    let calls = Arc::new(Mutex::new(Calls::default()));
+    let earlier = earlier_preview_signer_account_id("test", "box");
+    let marker = crate::sandbox::gcp_engine_setup::signer_marker("test", "box", TEST_DEPLOYMENT_ID);
+    let (iam, platform) = clients_with_signer_named(
+        &calls,
+        Some(format!("Signs. {marker}")),
+        Some(earlier.clone()),
+    );
+    let mut executor = executor(iam, platform, true).await;
+    executor.run_until_terminal().await.expect("create runs");
+    assert_eq!(executor.status(), ResourceStatus::Running);
+    assert!(
+        calls.lock().unwrap().created_accounts.is_empty(),
+        "no second signer is made"
+    );
+    let controller = executor
+        .internal_state::<GcpAgentPlatformTemplateController>()
+        .unwrap();
+    let earlier_email = format!("{earlier}@{PROJECT}.iam.gserviceaccount.com");
+    assert_eq!(
+        controller.preview_service_account.as_deref(),
+        Some(earlier_email.as_str())
+    );
+    executor.delete().expect("delete is accepted");
+    executor.run_until_terminal().await.expect("delete runs");
+    assert_eq!(calls.lock().unwrap().deleted_accounts, vec![earlier_email]);
+}
+
+/// The state lost its setup record, and the signer has this install's name: teardown finds it
+/// by that name and removes it.
+#[tokio::test]
+async fn a_forgotten_signer_with_this_installs_name_is_removed() {
+    let calls = Arc::new(Mutex::new(Calls::default()));
+    let current = preview_signer_account_id("test", "box", TEST_DEPLOYMENT_ID);
+    let marker = crate::sandbox::gcp_engine_setup::signer_marker("test", "box", TEST_DEPLOYMENT_ID);
+    let (iam, platform) = clients_with_signer_named(
+        &calls,
+        Some(format!("Signs. {marker}")),
+        Some(current.clone()),
+    );
+    let mut executor = executor_seeded(
+        iam,
+        platform,
+        false,
+        false,
+        false,
+        GcpAgentPlatformTemplateController::mock_ready("eng", "tpl"),
+    )
+    .await;
+    executor.delete().expect("delete is accepted");
+    executor.run_until_terminal().await.expect("delete runs");
+    assert_eq!(
+        calls.lock().unwrap().deleted_accounts,
+        vec![format!("{current}@{PROJECT}.iam.gserviceaccount.com")]
+    );
 }
 
 /// An older manager rewrites the controller state without the setup record. The signer's own
@@ -525,7 +655,8 @@ async fn a_signer_account_an_earlier_attempt_made_is_adopted_by_the_retry() {
 async fn a_signer_the_state_forgot_is_removed_only_when_it_carries_this_deployments_marker() {
     let marker = crate::sandbox::gcp_engine_setup::signer_marker("test", "box", "dep_test");
     for (description, removed) in [
-        (format!("Signs. {marker}"), 1),
+        // The mock answers every name: both names carry the marker, so both go.
+        (format!("Signs. {marker}"), 2),
         ("made by hand".to_string(), 0),
         (
             crate::sandbox::gcp_engine_setup::signer_marker("other", "box", "dep_test"),
@@ -553,6 +684,79 @@ async fn a_signer_the_state_forgot_is_removed_only_when_it_carries_this_deployme
         assert_eq!(executor.status(), ResourceStatus::Deleted);
         assert_eq!(calls.lock().unwrap().deleted_accounts.len(), removed);
     }
+}
+
+/// An older manager reran setup on this install: it made a signer under the earlier name next to
+/// this install's and recorded only that one. Teardown removes the recorded signer and the one
+/// the record no longer names, since both carry this deployment's marker.
+#[tokio::test]
+async fn a_signer_the_record_no_longer_names_is_removed_with_the_recorded_one() {
+    let marker = crate::sandbox::gcp_engine_setup::signer_marker("test", "box", TEST_DEPLOYMENT_ID);
+    let calls = Arc::new(Mutex::new(Calls::default()));
+    let (iam, platform) = clients_with_signer(&calls, Some(format!("Signs. {marker}")));
+    let earlier = format!(
+        "{}@{PROJECT}.iam.gserviceaccount.com",
+        earlier_preview_signer_account_id("test", "box")
+    );
+    let current = format!(
+        "{}@{PROJECT}.iam.gserviceaccount.com",
+        preview_signer_account_id("test", "box", TEST_DEPLOYMENT_ID)
+    );
+    let mut controller = GcpAgentPlatformTemplateController::mock_ready("eng", "tpl");
+    controller.engine_setup.signer_created = Some(earlier.clone());
+    let mut executor = executor_seeded(iam, platform, false, false, false, controller).await;
+    executor.delete().expect("delete is accepted");
+    executor.run_until_terminal().await.expect("delete runs");
+    assert_eq!(executor.status(), ResourceStatus::Deleted);
+    let mut deleted = calls.lock().unwrap().deleted_accounts.clone();
+    deleted.sort();
+    let mut expected = vec![earlier, current];
+    expected.sort();
+    assert_eq!(deleted, expected);
+}
+
+/// A record an earlier release wrote for a sandbox with no signer: engine grants and no signer.
+/// Teardown removes the grants and reads no service account, which the identity running it may
+/// not be allowed to do. The IAM mock has no expectation, so any call fails the test.
+#[tokio::test]
+async fn a_record_with_grants_and_no_signer_tears_down_without_reading_service_accounts() {
+    let calls = Arc::new(Mutex::new(Calls::default()));
+    let grant = (
+        "projects/p/roles/old_role".to_string(),
+        "serviceAccount:worker@test-project-123.iam.gserviceaccount.com".to_string(),
+    );
+    calls.lock().unwrap().engine_policy = Some(IamPolicy {
+        bindings: vec![Binding {
+            role: grant.0.clone(),
+            members: vec![grant.1.clone()],
+            condition: None,
+        }],
+        ..Default::default()
+    });
+    let (_, platform) = clients(&calls);
+    let mut controller = GcpAgentPlatformTemplateController::mock_ready("eng", "tpl");
+    controller.engine_setup.engine_grants = vec![grant.clone()];
+    // A sandbox with no preview ports: the releases that wrote such a record made no signer for it.
+    let mut executor = executor_for(
+        sandbox(vec![], alien_core::SandboxEgress::None),
+        InitialSetupAuthority::DirectSetup,
+        MockIamApi::new(),
+        platform,
+        false,
+        false,
+        false,
+        controller,
+    )
+    .await;
+    executor.delete().expect("delete is accepted");
+    executor.run_until_terminal().await.expect("delete runs");
+    assert_eq!(executor.status(), ResourceStatus::Deleted);
+    let calls = calls.lock().unwrap();
+    let policy = calls.engine_policy.as_ref().expect("engine policy set");
+    assert!(
+        !policy.bindings.iter().any(|b| b.members.contains(&grant.1)),
+        "{policy:?}"
+    );
 }
 
 /// A package install (or a sandbox with no preview ports) has no signer of ours: teardown makes
@@ -977,7 +1181,7 @@ mod differential {
     fn placed_directly(calls: &Calls) -> Placed {
         let signer_email = format!(
             "{}@{PROJECT}.iam.gserviceaccount.com",
-            preview_signer_account_id("test", "box")
+            preview_signer_account_id("test", "box", TEST_DEPLOYMENT_ID)
         );
         let identity = |member: &str| -> String {
             let email = member.trim_start_matches("serviceAccount:");
