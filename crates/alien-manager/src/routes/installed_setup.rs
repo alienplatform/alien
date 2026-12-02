@@ -643,13 +643,13 @@ async fn write(
     // report would match it and clear the refusal while the chart still differs.
     let chart_accepted = runtime_metadata.setup_report_refusal.is_none();
     let setup_lane = if deployment.setup_target.is_some() {
-        Some(SetupLane {
+        // A write that issues no authorization records metadata, not a new
+        // setup target. Resending the stored fingerprint would be checked
+        // against the waiting release and rejected once that release differs,
+        // so the stored lane is kept by leaving it out.
+        schedule_reconciliation.then(|| SetupLane {
             target: deployment.setup_target.clone().unwrap_or_default(),
-            fingerprint: if schedule_reconciliation {
-                report.setup_fingerprint.clone()
-            } else {
-                deployment.setup_fingerprint.clone().unwrap_or_default()
-            },
+            fingerprint: report.setup_fingerprint.clone(),
             fingerprint_version: deployment.setup_fingerprint_version.unwrap_or_default(),
         })
     } else if schedule_reconciliation || chart_accepted {
@@ -1583,6 +1583,28 @@ pub(super) mod tests {
             .expect("the verdict is recorded");
         assert_eq!(required.release_id, f.waiting_release);
         assert!(required.reason.contains("archive"), "{}", required.reason);
+    }
+
+    /// A write that issues no authorization must not resend the stored lane:
+    /// the stored fingerprint belongs to the installed release, and a store
+    /// that checks a sent lane against the waiting release would refuse it
+    /// on every sync. The write leaves the lane out, which keeps it.
+    #[tokio::test]
+    async fn a_write_without_an_authorization_keeps_the_stored_lane() {
+        let mut f = waiting_fixture().await;
+        f.record.setup_target = Some("helm".to_string());
+        f.record.setup_fingerprint = Some("fp_installed".to_string());
+        f.record.setup_fingerprint_version = Some(1);
+        let mut stale = report(&f.installed_release);
+        stale.release_name = None;
+        handle_installed_setup(&f.state, &f.subject, &f.record, &stale).await;
+
+        assert_eq!(f.written.lock().expect("log").len(), 1);
+        assert_eq!(
+            f.stored_setup.lock().expect("log")[0],
+            None,
+            "the stored lane is kept by sending none"
+        );
     }
 
     /// After `helm rollback` to a chart with another setup, nothing waits: the
