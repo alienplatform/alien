@@ -556,7 +556,7 @@ fn gateway_attachment(
 
 /// Refuses a template the project's placement cannot host, before it is created.
 ///
-/// Reading placement needs `aiplatform.reasoningEngines.list` and `compute.networkAttachments.list`,
+/// The read needs `aiplatform.reasoningEngines.list` and `compute.networkAttachments.list`,
 /// which management holds only on a stack with an `internet` sandbox. For a default-placement
 /// sandbox the check is best effort: on any other stack the read is denied, and a failed read
 /// creates the template without the check, where a wrong placement ends in a FAILED template
