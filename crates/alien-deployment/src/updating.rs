@@ -46,8 +46,54 @@ pub fn adopt_applied_setup(runtime_metadata: &mut alien_core::RuntimeMetadata) {
         }
     }
     installed.permissions = applied.permissions.clone();
+    adopt_applied_sandbox_setup_inputs(installed, applied);
     info!("Adopted the applied setup import as the installed baseline");
     runtime_metadata.setup_update_authorization = None;
+}
+
+/// A Live sandbox's setup-owned inputs (egress, image permissions, private base image) are applied
+/// by setup too, so the applied import installed them. Copy those fields onto the installed
+/// sandbox, keeping its runtime fields. The result is checked against the very inputs
+/// `SandboxSetupInputsUnchangedCheck` compares; if the copy does not reproduce them (the image
+/// moved in a way the inputs see), the pending sandbox is adopted whole, so the two cannot drift.
+fn adopt_applied_sandbox_setup_inputs(installed: &mut Stack, applied: &Stack) {
+    use alien_core::{sandbox_setup_inputs::comparable_aws_sandbox_setup_inputs, Sandbox};
+    let ids: Vec<String> = applied
+        .resources()
+        .filter(|(_, entry)| entry.lifecycle != ResourceLifecycle::Frozen)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in ids {
+        let (Some(applied_entry), Some(installed_entry)) =
+            (applied.resources.get(&id), installed.resources.get(&id))
+        else {
+            continue;
+        };
+        let (Some(applied_sandbox), Some(installed_sandbox)) = (
+            applied_entry.config.downcast_ref::<Sandbox>(),
+            installed_entry.config.downcast_ref::<Sandbox>(),
+        ) else {
+            continue;
+        };
+        let applied_inputs =
+            comparable_aws_sandbox_setup_inputs(applied, applied_sandbox, applied_entry.lifecycle);
+        let mut adopted = installed_sandbox.clone();
+        adopted.egress = applied_sandbox.egress.clone();
+        adopted.image_permissions = applied_sandbox.image_permissions.clone();
+        adopted.private_base_image = applied_sandbox.private_base_image.clone();
+        let installed_lifecycle = installed_entry.lifecycle;
+        let reproduced =
+            comparable_aws_sandbox_setup_inputs(installed, &adopted, installed_lifecycle)
+                == applied_inputs;
+        let Some(entry) = installed.resources.get_mut(&id) else {
+            continue;
+        };
+        if reproduced {
+            entry.config = alien_core::Resource::new(adopted);
+        } else {
+            *entry = applied_entry.clone();
+        }
+    }
 }
 
 /// How often an update re-reads the resources it is not touching.
@@ -2371,6 +2417,75 @@ mod tests {
             let cause = error.source.as_deref().expect("the refusal is the cause");
             assert_eq!(cause.code, "DEPLOYMENT_SETUP_REQUIRED");
             assert!(cause.message.contains("datalake"), "{}", cause.message);
+        }
+
+        /// A Live sandbox's setup-owned inputs (here its image permissions) are applied by the
+        /// import too: after D fails, the baseline carries them, so a retry of D has no setup
+        /// delta by the very inputs the sandbox check compares. Its runtime image stays C's.
+        #[test]
+        fn a_failed_update_adopts_the_setup_inputs_of_a_live_sandbox() {
+            use alien_core::sandbox_setup_inputs::comparable_aws_sandbox_setup_inputs;
+            use alien_core::{
+                Sandbox, SandboxCode, SandboxImageConnection, SandboxImagePermissions,
+            };
+            let sandbox_stack = |image: &str, permissions: Option<SandboxImagePermissions>| {
+                let mut sandbox = Sandbox::new("agents".to_string())
+                    .code(SandboxCode::Image {
+                        image: image.to_string(),
+                        bundled_from: None,
+                    })
+                    .egress(alien_core::SandboxEgress::Allow)
+                    .lifecycle(alien_core::SandboxLifecyclePolicy {
+                        max_lifetime_seconds: None,
+                        idle_pause_seconds: None,
+                        ..Default::default()
+                    })
+                    .build();
+                sandbox.image_permissions = permissions;
+                Stack::new("acme".to_string())
+                    .add(sandbox, ResourceLifecycle::Live)
+                    .build()
+            };
+            let permissions = SandboxImagePermissions {
+                mounts: vec![],
+                connections: vec![SandboxImageConnection {
+                    to: alien_core::ResourceRef::new(
+                        alien_core::ResourceType::from("acme/files"),
+                        "workspace-files",
+                    ),
+                    port: 443,
+                }],
+            };
+            let bundle = |version: &str| format!("s3://bucket/sandbox-bundle/{version}/bundle.zip");
+            let c = sandbox_stack(&bundle("v1"), None);
+            let d = sandbox_stack(&bundle("v2"), Some(permissions.clone()));
+            let mut metadata = RuntimeMetadata {
+                initial_setup_authority: InitialSetupAuthority::DirectSetup,
+                prepared_stack: Some(c.clone()),
+                pending_prepared_stack: Some(d.clone()),
+                pending_prepared_release_id: Some("rel_d".to_string()),
+                setup_update_authorization: Some(authorization_for("rel_d")),
+                ..Default::default()
+            };
+            let inputs = |stack: &Stack| {
+                let entry = stack.resources.get("agents").expect("sandbox");
+                comparable_aws_sandbox_setup_inputs(
+                    stack,
+                    entry.config.downcast_ref::<Sandbox>().expect("a sandbox"),
+                    entry.lifecycle,
+                )
+            };
+            assert_ne!(inputs(&c), inputs(&d), "the import changed a setup input");
+
+            adopt_applied_setup(&mut metadata);
+            let installed = metadata.prepared_stack.expect("a baseline is kept");
+            assert_eq!(inputs(&installed), inputs(&d));
+            let installed_sandbox = installed
+                .resources
+                .get("agents")
+                .and_then(|entry| entry.config.downcast_ref::<Sandbox>())
+                .expect("a sandbox");
+            assert_eq!(installed_sandbox.image_permissions, Some(permissions));
         }
     }
 
