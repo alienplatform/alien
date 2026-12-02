@@ -11,5 +11,10 @@
   "description": "napi-rs addon exposing alien-bindings storage/kv/queue/vault to JavaScript",
   "os": [
     "darwin"
-  ]
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alienplatform/alien.git",
+    "directory": "packages/bindings/npm/darwin-x64"
+  }
 }
