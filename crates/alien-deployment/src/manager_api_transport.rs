@@ -1658,15 +1658,9 @@ mod tests {
             chain.contains("The Operator has not finished its cleanup"),
             "{chain}"
         );
-        assert!(
-            chain.contains("run this command again with --operator-removed"),
-            "{chain}"
-        );
+        assert!(chain.contains("run this command again with --operator-removed"), "{chain}");
         assert!(chain.contains("delete-pending"), "{chain}");
-        assert!(
-            chain.contains("leave it running and run destroy again"),
-            "{chain}"
-        );
+        assert!(chain.contains("leave it running and run destroy again"), "{chain}");
         assert!(!chain.contains("start it again"), "{chain}");
         acquire.assert_hits_async(450).await;
     }
@@ -1692,15 +1686,9 @@ mod tests {
         .err()
         .expect("the wait is bounded");
         let chain = serde_json::to_string(&error).unwrap();
-        assert!(
-            chain.contains("The Operator has not finished its cleanup"),
-            "{chain}"
-        );
+        assert!(chain.contains("The Operator has not finished its cleanup"), "{chain}");
         assert!(!chain.contains("--operator-removed"), "{chain}");
-        assert!(
-            chain.contains("the deployment record stays as it is"),
-            "{chain}"
-        );
+        assert!(chain.contains("the deployment record stays as it is"), "{chain}");
     }
 
     /// A cloud runtime cleanup can legitimately take long: the push deployment's wait keeps its
@@ -1772,10 +1760,7 @@ mod tests {
         .expect("the wait is bounded");
         let chain = serde_json::to_string(&error).unwrap();
         assert!(chain.contains("15 minutes"), "{chain}");
-        assert!(
-            chain.contains("The Operator has not finished its cleanup"),
-            "{chain}"
-        );
+        assert!(chain.contains("The Operator has not finished its cleanup"), "{chain}");
         acquire.assert_hits_async(450).await;
     }
 
