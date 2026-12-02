@@ -765,7 +765,7 @@ mod tests {
 
     /// The manager deletes the sandbox without IAM rights over its preview signer, so the
     /// direct-setup teardown of the sandbox's engine removes this install's signer before the
-    /// engine itself, and leaves an account under the earlier name that another deployment made.
+    /// engine itself, and leaves an account under the earlier name without this deployment's marker.
     #[tokio::test]
     async fn a_direct_setup_teardown_removes_the_sandboxs_signer_with_the_engine() {
         let owner = crate::setup_owner::owner_value(
@@ -785,7 +785,7 @@ mod tests {
             let description = if email.starts_with(&format!("{ours}@")) {
                 format!("Preview edge signer. {marker}")
             } else {
-                "Preview edge signer of another deployment".to_string()
+                "Preview edge signer".to_string()
             };
             Ok(alien_gcp_clients::iam::ServiceAccount::builder()
                 .email(email)
