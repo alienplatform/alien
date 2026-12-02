@@ -6228,13 +6228,14 @@ pub struct Disk {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub physical_block_size_bytes: Option<String>,
 
-    /// Provisioned IOPS.
+    /// Provisioned IOPS (Hyperdisk and pd-extreme). Compute sends int64 fields as JSON strings,
+    /// like `sizeGb`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub provisioned_iops: Option<i64>,
+    pub provisioned_iops: Option<String>,
 
-    /// Provisioned throughput.
+    /// Provisioned throughput in MiB/s (Hyperdisk). An int64 JSON string, like `sizeGb`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub provisioned_throughput: Option<i64>,
+    pub provisioned_throughput: Option<String>,
 
     /// Last attach timestamp (RFC3339).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -7182,6 +7183,33 @@ mod tests {
             calls[9].0,
             "DELETE /projects/example-project/global/snapshots/snap-1 HTTP/1.1"
         );
+    }
+
+    /// A Hyperdisk read back from disks.get: Compute sends the int64 fields as strings.
+    #[test]
+    fn hyperdisk_get_response_deserializes() {
+        let body = r#"{
+            "kind": "compute#disk",
+            "id": "1783670096823233836",
+            "creationTimestamp": "2026-12-01T10:36:51.372-08:00",
+            "name": "stack-c-disk-0",
+            "sizeGb": "20",
+            "zone": "https://www.googleapis.com/compute/v1/projects/example-project/zones/us-central1-a",
+            "status": "READY",
+            "selfLink": "https://www.googleapis.com/compute/v1/projects/example-project/zones/us-central1-a/disks/stack-c-disk-0",
+            "type": "https://www.googleapis.com/compute/v1/projects/example-project/zones/us-central1-a/diskTypes/hyperdisk-balanced",
+            "labelFingerprint": "42WmSpB8rSM=",
+            "physicalBlockSizeBytes": "4096",
+            "provisionedIops": "3120",
+            "provisionedThroughput": "180",
+            "enableConfidentialCompute": false,
+            "satisfiesPzi": true,
+            "accessMode": "READ_WRITE_SINGLE"
+        }"#;
+        let disk: Disk = serde_json::from_str(body).expect("Hyperdisk response should deserialize");
+        assert_eq!(disk.provisioned_iops.as_deref(), Some("3120"));
+        assert_eq!(disk.provisioned_throughput.as_deref(), Some("180"));
+        assert_eq!(disk.status, Some(DiskStatus::Ready));
     }
 
     #[test]
