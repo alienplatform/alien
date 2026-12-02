@@ -11,26 +11,29 @@
         // endpoint groups (their verbs are in `container/provision`), an internal address in the
         // workload subnet, a forwarding rule on that address for the container's ports, and a
         // firewall rule that lets the deployment's egress gateway and Google's health checks
-        // reach those ports on the compute cluster's machines. Every name starts with the
+        // reach those ports on the compute cluster's machines. The parts are created once and
+        // never changed in place. The address verbs are those `sandbox/private-endpoint` was
+        // measured with for an internal address. Every name starts with the
         // deployment's prefix, and Compute evaluates these conditions against
         // `projects/<project id>/...` (the project number form never matches).
         "label": "manage-container-link-load-balancer",
-        "description": "Create, read, update, use and delete the deployment's internal load balancer parts (regional health checks and backend services, internal addresses, forwarding rules) and its firewall rules.",
+        "description": "Create, read, use and delete the deployment's internal load balancer parts (regional health checks and backend services, internal addresses, forwarding rules) and its firewall rules.",
         "grant": {
           "permissions": [
             "compute.regionHealthChecks.create",
             "compute.regionHealthChecks.delete",
             "compute.regionHealthChecks.get",
-            "compute.regionHealthChecks.update",
             "compute.regionHealthChecks.useReadOnly",
             "compute.regionBackendServices.create",
             "compute.regionBackendServices.delete",
             "compute.regionBackendServices.get",
-            "compute.regionBackendServices.update",
             "compute.regionBackendServices.use",
+            "compute.addresses.create",
             "compute.addresses.createInternal",
-            "compute.addresses.deleteInternal",
             "compute.addresses.get",
+            "compute.addresses.delete",
+            "compute.addresses.deleteInternal",
+            "compute.addresses.use",
             "compute.addresses.useInternal",
             "compute.forwardingRules.create",
             "compute.forwardingRules.delete",

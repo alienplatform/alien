@@ -781,9 +781,12 @@ pub(crate) fn generate_auto_management_profile(
 
     // The container controller puts an internal load balancer in front of a container a sandbox
     // links, after setup, so the grant is stack-wide; its names are limited to the deployment's
-    // prefix by a condition (see the set). Only a stack with such a link gets it.
+    // prefix by a condition (see the set). A stack with such a link gets it, and keeps it while
+    // a container still publishes a link address: removing the last link tears the load balancer
+    // down in that same update, which needs the grant.
     if platform == Platform::Gcp
-        && !alien_core::sandbox_links::gateway_link_targets(stack).is_empty()
+        && (!alien_core::sandbox_links::gateway_link_targets(stack).is_empty()
+            || has_container_link_address(stack_state))
     {
         permission_set_ids.insert(GCP_CONTAINER_LINK_LOAD_BALANCER.to_string());
     }
@@ -871,6 +874,18 @@ pub(crate) fn generate_auto_management_profile(
 
 /// Future resources can only be covered by grants whose binding exists before the resource.
 /// Resource-only permissions keep their explicit resource scope below.
+/// Whether a deployed container still has a link load balancer, as its published link address
+/// shows.
+fn has_container_link_address(stack_state: &StackState) -> bool {
+    stack_state.resources.values().any(|resource| {
+        resource
+            .outputs
+            .as_ref()
+            .and_then(|outputs| outputs.downcast_ref::<alien_core::ContainerOutputs>())
+            .is_some_and(|outputs| outputs.link_address.is_some())
+    })
+}
+
 fn supports_stack_grant(id: &str, platform: Platform) -> bool {
     let Some(permission_set) = get_permission_set(id) else {
         return false;
@@ -2108,31 +2123,36 @@ mod tests {
     }
 
     /// The link load balancer grant goes only to a Google Cloud stack in which an `internet`
-    /// sandbox links a container. The same stack without the link, or on another cloud, keeps
-    /// the management profile it had.
+    /// sandbox links a container, or whose deployed container still has a link load balancer
+    /// (the release that removes the last link tears it down with the grant). Any other stack,
+    /// or another cloud, keeps the management profile it had.
     #[tokio::test]
-    async fn link_load_balancer_permission_is_only_for_gcp_stacks_that_link_a_container() {
+    async fn link_load_balancer_permission_is_only_for_gcp_stacks_with_a_link_load_balancer() {
         use alien_core::{
             Container, ContainerCode, ResourceRef, ResourceSpec, Sandbox, SandboxCode,
             SandboxEgress,
         };
+        let api = || {
+            Container::new("api".into())
+                .code(ContainerCode::Image {
+                    image: "example.com/api:1".into(),
+                })
+                .permissions("execution".into())
+                .cpu(ResourceSpec {
+                    min: "1".into(),
+                    desired: "1".into(),
+                })
+                .memory(ResourceSpec {
+                    min: "1Gi".into(),
+                    desired: "1Gi".into(),
+                })
+                .port(8080)
+                .build()
+        };
         for platform in [Platform::Gcp, Platform::Aws, Platform::Azure] {
-            for linked in [false, true] {
-                let api = Container::new("api".into())
-                    .code(ContainerCode::Image {
-                        image: "example.com/api:1".into(),
-                    })
-                    .permissions("execution".into())
-                    .cpu(ResourceSpec {
-                        min: "1".into(),
-                        desired: "1".into(),
-                    })
-                    .memory(ResourceSpec {
-                        min: "1Gi".into(),
-                        desired: "1Gi".into(),
-                    })
-                    .port(8080)
-                    .build();
+            // `deployed_address`: the container's load balancer still exists from an earlier
+            // release, as its published link address shows.
+            for (linked, deployed_address) in [(false, false), (true, false), (false, true)] {
                 let mut sandbox = Sandbox::new("agents".into())
                     .code(SandboxCode::Image {
                         image: "us-central1-docker.pkg.dev/p/r/agents:1".into(),
@@ -2145,9 +2165,36 @@ mod tests {
                     sandbox.gateway_links = vec![ResourceRef::new(Container::RESOURCE_TYPE, "api")];
                 }
                 let stack = Stack::new("test".into())
-                    .add(api, ResourceLifecycle::Live)
+                    .add(api(), ResourceLifecycle::Live)
                     .add(sandbox, ResourceLifecycle::Live)
                     .build();
+                let mut state = StackState::new(platform);
+                if deployed_address {
+                    state.resources.insert(
+                        "api".into(),
+                        alien_core::StackResourceState::builder()
+                            .resource_type(Container::RESOURCE_TYPE.to_string())
+                            .status(alien_core::ResourceStatus::Running)
+                            .config(alien_core::Resource::new(api()))
+                            .lifecycle(ResourceLifecycle::Live)
+                            .outputs(alien_core::ResourceOutputs::new(
+                                alien_core::ContainerOutputs {
+                                    name: "api".into(),
+                                    status: alien_core::ContainerStatus::Running,
+                                    current_replicas: 1,
+                                    desired_replicas: 1,
+                                    internal_dns: String::new(),
+                                    public_endpoints: Default::default(),
+                                    internal_urls: Default::default(),
+                                    link_address: Some("10.0.1.7".parse().unwrap()),
+                                    replicas: Vec::new(),
+                                    volumes: Vec::new(),
+                                    volume_backups: None,
+                                },
+                            ))
+                            .build(),
+                    );
+                }
                 let config = DeploymentConfig::builder()
                     .stack_settings(StackSettings::default())
                     .environment_variables(empty_env_snapshot())
@@ -2155,7 +2202,7 @@ mod tests {
                     .external_bindings(ExternalBindings::default())
                     .build();
                 let prepared = ManagementPermissionProfileMutation
-                    .mutate(stack, &StackState::new(platform), &config)
+                    .mutate(stack, &state, &config)
                     .await
                     .unwrap();
                 let granted = prepared.management().profile().is_some_and(|profile| {
@@ -2167,8 +2214,8 @@ mod tests {
                 });
                 assert_eq!(
                     granted,
-                    platform == Platform::Gcp && linked,
-                    "{platform:?} linked={linked}"
+                    platform == Platform::Gcp && (linked || deployed_address),
+                    "{platform:?} linked={linked} deployed_address={deployed_address}"
                 );
             }
         }
