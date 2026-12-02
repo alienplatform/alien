@@ -781,10 +781,10 @@ async fn teardown_without_a_setup_record_makes_no_iam_call_for_a_package_install
     assert_eq!(executor.status(), ResourceStatus::Deleted);
 }
 
-/// The manager's runtime cleanup deletes a direct-setup sandbox without IAM rights over what
-/// setup placed: no engine IAM policy read, no service account call. The grants go with the
-/// engine and the signer with the engine's own direct-setup teardown. The mocks hold no IAM or
-/// engine-policy expectation, so any such call fails the test.
+/// The manager's runtime cleanup deletes a direct-setup sandbox and leaves what setup placed:
+/// no engine IAM policy read, no service account call. The grants go with the engine and the
+/// signer with the engine's own direct-setup teardown. The mocks hold no IAM or engine-policy
+/// expectation, so any such call fails the test.
 #[tokio::test]
 async fn the_managers_teardown_leaves_the_engine_grants_and_signer_to_setup() {
     let mut platform = MockAgentPlatformApi::new();
