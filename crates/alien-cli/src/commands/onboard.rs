@@ -320,20 +320,26 @@ async fn onboard_platform(mut args: OnboardArgs, ctx: ExecutionMode, name: Strin
             setup_items: Some(
                 args.setup_items
                     .iter()
-                    .map(|item| alien_platform_api::types::DeploymentSetupItemSelection {
+                    .map(|item| Ok(alien_platform_api::types::DeploymentSetupItemSelection {
                     item: match item {
                         SetupItem::Application => alien_platform_api::types::DeploymentSetupItemSelectionItem::Deployment,
                         SetupItem::Models => alien_platform_api::types::DeploymentSetupItemSelectionItem::Models,
                         SetupItem::Keys => alien_platform_api::types::DeploymentSetupItemSelectionItem::Keys,
                         SetupItem::Storage => alien_platform_api::types::DeploymentSetupItemSelectionItem::Bucket,
                         SetupItem::Registry => alien_platform_api::types::DeploymentSetupItemSelectionItem::Registry,
-                        SetupItem::Sandbox => alien_platform_api::types::DeploymentSetupItemSelectionItem::Sandbox,
+                        SetupItem::Sandbox => {
+                            return Err(AlienError::new(ErrorData::ValidationError {
+                                field: "setup-item".to_string(),
+                                message: "The platform no longer offers remote sandbox configuration."
+                                    .to_string(),
+                            }))
+                        }
                     },
                     provider_allowlist: Vec::new(),
                     release_channel: None,
                     required: true,
-                    })
-                    .collect::<Vec<_>>()
+                    }))
+                    .collect::<Result<Vec<_>>>()?
                     .into(),
             ),
     };
@@ -493,7 +499,6 @@ async fn fetch_available_setup(
             DeploymentLinkSetupResponseSetupItemsItem::Keys => SetupItem::Keys,
             DeploymentLinkSetupResponseSetupItemsItem::Bucket => SetupItem::Storage,
             DeploymentLinkSetupResponseSetupItemsItem::Registry => SetupItem::Registry,
-            DeploymentLinkSetupResponseSetupItemsItem::Sandbox => SetupItem::Sandbox,
         })
         .collect();
     let supported_platforms = setup
