@@ -6,27 +6,30 @@
       {
         // Added beside `sandbox/provision` only for a stack with a Google Cloud `internet`
         // sandbox, so every other stack's provisioning role is unchanged. What it allows, and why:
-        //  - read the project's sandbox placement (engines, templates, network attachments)
-        //    before it creates a template beside the deployment's network attachment;
-        //  - reserve one internal address and create one Private Service Connect forwarding rule,
-        //    the only way into a sandbox that has private ingress, and delete them again;
+        //  - read the project's sandbox placement (engines, network attachments) before it
+        //    creates a template beside the deployment's network attachment;
         //  - create, read, list and delete a probe sandbox: the forwarding rule targets a service
         //    attachment that only a sandbox's connection info reveals, so one short-lived sandbox
         //    is created to read it and deleted in the same flow (also when the flow fails, and
         //    by a 10 minute lifetime if the controller dies);
-        //  - delete the Service Directory entry Google registers for the endpoint
-        //    (`goog-psc-default/services/{rule}`): a forwarding rule delete without it finishes
-        //    with SERVICE_DIRECTORY_PERMISSION_DENIED and the rule stays (measured), even in a
-        //    project where the Service Directory API is not enabled.
+        //  - use the workload network and subnet the endpoint is placed in, and wait on the
+        //    region's operations;
+        //  - create and delete the Service Directory entry Google registers for the endpoint
+        //    (`goog-psc-default/services/{rule}`): the forwarding rule create fails without the
+        //    create, and the rule delete finishes with SERVICE_DIRECTORY_PERMISSION_DENIED and
+        //    the rule stays without the delete, even in a project where the Service Directory API
+        //    is not enabled (both measured).
         // The sandbox verbs are exactly create, get, list and delete. Never `execute`, snapshot or
         // update: nothing here runs code in a session or reads its contents (a test holds this).
         //
-        // Scope: the whole project. Neither Agent Platform nor the compute address and forwarding
-        // rule verbs were verified to honour a resource-name condition, and a condition that
-        // silently does not match would break provisioning, so none is set; the names the
-        // controller creates all carry the deployment's prefix.
-        "label": "manage-sandbox-private-endpoint",
-        "description": "Read the project's sandbox placement and manage the private endpoint Internet sandboxes are reached through.",
+        // Scope: the whole project. Service Directory ignores a resource-name condition on this
+        // path (measured: denied under a condition naming the exact namespace and service). A
+        // Frozen sandbox's engine already gets the same sandbox verbs project-wide from
+        // `sandbox/management`, and a Live sandbox's engine does not exist at setup, so an engine
+        // binding would narrow nothing. The address and forwarding rule verbs are in the next
+        // grant, limited to the deployment's own endpoint.
+        "label": "use-sandbox-private-endpoint-network",
+        "description": "Read the project's sandbox placement, run the probe sandbox and register the private endpoint Internet sandboxes are reached through.",
         "grant": {
           "permissions": [
             "aiplatform.reasoningEngines.list",
@@ -36,6 +39,33 @@
             "aiplatform.sandboxEnvironments.delete",
             "compute.networkAttachments.get",
             "compute.networkAttachments.list",
+            "compute.subnetworks.use",
+            "compute.networks.use",
+            "compute.regionOperations.get",
+            "servicedirectory.services.create",
+            "servicedirectory.services.delete"
+          ]
+        },
+        "binding": {
+          "stack": {
+            "scope": "projects/${projectName}"
+          },
+          "resource": {
+            "scope": "projects/${projectName}"
+          }
+        }
+      },
+      {
+        // The deployment's own endpoint only: one internal address and one Private Service
+        // Connect forwarding rule, both named `${stackPrefix}-sbx-psc` (gcp_private_endpoint.rs
+        // `names`), the only way into a sandbox that has private ingress. Exact names, so a
+        // deployment whose prefix extends this one is not covered. Compute evaluates these
+        // conditions against `projects/<project id>/regions/<region>/...`; the project number
+        // form never matches (measured).
+        "label": "manage-sandbox-private-endpoint",
+        "description": "Reserve, use and delete the deployment's own private endpoint address and forwarding rule.",
+        "grant": {
+          "permissions": [
             "compute.addresses.create",
             "compute.addresses.createInternal",
             "compute.addresses.get",
@@ -47,19 +77,23 @@
             "compute.forwardingRules.get",
             "compute.forwardingRules.delete",
             "compute.forwardingRules.pscCreate",
-            "compute.forwardingRules.pscDelete",
-            "compute.subnetworks.use",
-            "compute.networks.use",
-            "compute.regionOperations.get",
-            "servicedirectory.services.delete"
+            "compute.forwardingRules.pscDelete"
           ]
         },
         "binding": {
           "stack": {
-            "scope": "projects/${projectName}"
+            "scope": "projects/${projectName}",
+            "condition": {
+              "title": "SandboxPrivateEndpointOnly",
+              "expression": "resource.name == \"projects/${projectName}/regions/${region}/addresses/${stackPrefix}-sbx-psc\" || resource.name == \"projects/${projectName}/regions/${region}/forwardingRules/${stackPrefix}-sbx-psc\""
+            }
           },
           "resource": {
-            "scope": "projects/${projectName}"
+            "scope": "projects/${projectName}",
+            "condition": {
+              "title": "SandboxPrivateEndpointOnly",
+              "expression": "resource.name == \"projects/${projectName}/regions/${region}/addresses/${stackPrefix}-sbx-psc\" || resource.name == \"projects/${projectName}/regions/${region}/forwardingRules/${stackPrefix}-sbx-psc\""
+            }
           }
         }
       }
