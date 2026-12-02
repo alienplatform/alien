@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
+import { readFileSync, readdirSync } from "node:fs"
 import { resolve } from "node:path"
 import test from "node:test"
 
@@ -57,21 +57,66 @@ test("dev publication requires an explicit full source commit", () => {
 })
 
 test("dev publication passes npm an unambiguous local tarball path", () => {
-  const reusable = readFileSync(
-    resolve(process.cwd(), ".github/workflows/publish-npm-dev.yml"),
+  const publisher = readFileSync(
+    resolve(process.cwd(), "scripts/npm-publish-qualified.sh"),
     "utf8",
   )
-  assert.match(reusable, /tarball="\$\(realpath "\$1"\)"/)
-  assert.match(reusable, /npm publish "\$tarball" --access public --tag dev/)
+  assert.match(publisher, /tarball="\$\(realpath "\$1"\)"/)
+  assert.match(publisher, /args=\(publish "\$tarball" --access public\)/)
 })
 
-test("dev mode can reach only the reusable npm dev workflow", () => {
+test("dev mode reaches only the npm dev build workflow and its publish job", () => {
   const jobs = parseJobs(workflow)
   assert.equal(jobs.get("publish-npm-dev").if, "inputs.mode == 'dev'")
   assert.equal(jobs.get("publish-npm-dev").uses, "./.github/workflows/publish-npm-dev.yml")
 
   for (const [name, job] of jobs) {
     if (name === "publish-npm-dev") continue
+    if (name === "publish-npm-dev-packages") {
+      assert.match(job.if, /inputs\.mode == 'dev'/)
+      assert.match(job.if, /github\.ref == 'refs\/heads\/main'/, "dev publishing runs from main only")
+      continue
+    }
     assert.match(job.if, /inputs\.mode == 'stable'/, `${name} must be unreachable in dev mode`)
   }
+})
+
+test("no workflow reads an npm token", () => {
+  for (const name of readdirSync(resolve(process.cwd(), ".github/workflows"))) {
+    const source = readFileSync(resolve(process.cwd(), ".github/workflows", name), "utf8")
+    assert.doesNotMatch(source, /NPM_TOKEN|NODE_AUTH_TOKEN|npm whoami/, `${name} uses an npm token`)
+  }
+})
+
+test("npm publishing is a protected top-level job on a GitHub-hosted runner", () => {
+  const publishers = [
+    [stableWorkflow, "publish-npm"],
+    [workflow, "publish-npm-dev-packages"],
+  ]
+  for (const [source, name] of publishers) {
+    const job = source.slice(source.indexOf(`\n  ${name}:\n`)).split(/\n  [a-z0-9-]+:\n/)[1]
+    assert.match(job, /runs-on: ubuntu-24\.04\n/, `${name} runs on a GitHub-hosted runner`)
+    assert.match(job, /environment:\n\s+name: npm\n/, `${name} uses the npm environment`)
+    assert.match(job, /id-token: write/, `${name} can mint an OIDC token`)
+    assert.match(job, /--require-trusted-publishing/, `${name} checks the npm version`)
+    for (const use of job.matchAll(/uses: (\S+)/g)) {
+      assert.match(use[1], /@[0-9a-f]{40}$/, `${name} pins ${use[1]} to a commit`)
+    }
+  }
+})
+
+test("only the publish jobs get an OIDC grant for npm, and qualification gets no registry secret", () => {
+  const dev = readFileSync(resolve(process.cwd(), ".github/workflows/publish-npm-dev.yml"), "utf8")
+  assert.doesNotMatch(dev, /id-token: write/)
+  const qualification = readFileSync(
+    resolve(process.cwd(), ".github/workflows/release-qualification.yml"),
+    "utf8",
+  )
+  assert.doesNotMatch(qualification, /secrets: inherit/)
+  assert.doesNotMatch(qualification, /CRATES_IO_TOKEN/)
+  const qualify = stableWorkflow.slice(
+    stableWorkflow.indexOf("\n  qualify:\n"),
+    stableWorkflow.indexOf("\n  # PyPI"),
+  )
+  assert.doesNotMatch(qualify, /inherit|CRATES_IO_TOKEN/)
 })
