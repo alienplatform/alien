@@ -782,11 +782,11 @@ async fn teardown_without_a_setup_record_makes_no_iam_call_for_a_package_install
 }
 
 /// The manager's runtime cleanup deletes a direct-setup sandbox and leaves what setup placed:
-/// no engine IAM policy read, no service account call. The grants go with the engine and the
-/// signer with the engine's own direct-setup teardown. The mocks hold no IAM or engine-policy
-/// expectation, so any such call fails the test.
+/// no engine IAM policy read, no service account call. The grants go with the engine; under
+/// manual setup management the engine's delete in setup teardown removes the signer. The mocks
+/// hold no IAM or engine-policy expectation, so any such call fails the test.
 #[tokio::test]
-async fn the_managers_teardown_leaves_the_engine_grants_and_signer_to_setup() {
+async fn the_managers_teardown_leaves_the_engine_grants_and_signer() {
     let mut platform = MockAgentPlatformApi::new();
     platform.expect_delete_template().returning(|_, _| Ok(()));
     let mut controller = GcpAgentPlatformTemplateController::mock_ready("eng", "tpl");

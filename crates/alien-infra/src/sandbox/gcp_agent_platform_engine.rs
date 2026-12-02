@@ -764,9 +764,8 @@ mod tests {
         assert_eq!(executor.status(), ResourceStatus::Deleted);
     }
 
-    /// A direct-setup teardown of the sandbox's engine removes this install's signer before the
-    /// engine itself, and leaves an account under the earlier name that lacks this deployment's
-    /// marker.
+    /// A direct-setup teardown of the sandbox's engine removes this install's signer with the
+    /// engine, and leaves an account under the earlier name that lacks this deployment's marker.
     #[tokio::test]
     async fn a_direct_setup_teardown_removes_the_sandboxs_signer_with_the_engine() {
         let owner = crate::setup_owner::owner_value(
