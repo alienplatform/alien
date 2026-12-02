@@ -34,8 +34,8 @@ function parseJobs(source) {
 
 test("stable remains the default release mode", () => {
   assert.match(
-    workflow,
-    /mode:\n\s+description: Publication channel\n\s+type: choice\n\s+default: stable\n\s+options: \[stable, dev\]/,
+    stableWorkflow,
+    /channel:\n\s+description: >-[\s\S]*?type: choice\n\s+default: stable\n\s+options: \[stable, dev\]/,
   )
 })
 
@@ -48,7 +48,7 @@ test("stable publication qualifies and publishes the reviewed workflow tip", () 
 })
 
 test("dev publication requires an explicit full source commit", () => {
-  assert.match(workflow, /source_ref:\n\s+description: Exact 40-character source commit/)
+  assert.match(stableWorkflow, /source_ref:\n\s+description: Dev channel only\. Exact 40-character/)
   const reusable = readFileSync(
     resolve(process.cwd(), ".github/workflows/publish-npm-dev.yml"),
     "utf8",
@@ -65,19 +65,31 @@ test("dev publication passes npm an unambiguous local tarball path", () => {
   assert.match(publisher, /args=\(publish "\$tarball" --access public\)/)
 })
 
-test("dev mode reaches only the npm dev build workflow and its publish job", () => {
-  const jobs = parseJobs(workflow)
-  assert.equal(jobs.get("publish-npm-dev").if, "inputs.mode == 'dev'")
+test("the dev channel reaches only the npm dev build workflow and its publish job", () => {
+  const jobs = parseJobs(stableWorkflow)
+  assert.match(jobs.get("publish-npm-dev").if, /inputs\.channel == 'dev'/)
   assert.equal(jobs.get("publish-npm-dev").uses, "./.github/workflows/publish-npm-dev.yml")
+  const devPackages = jobs.get("publish-npm-dev-packages")
+  assert.match(devPackages.if, /inputs\.channel == 'dev'/)
+  assert.match(devPackages.if, /github\.ref == 'refs\/heads\/main'/, "dev publishing runs from main only")
+  assert.match(devPackages.if, /!inputs\.dry_run/)
 
+  // Every other job hangs off resolve, which only runs for the stable channel.
+  assert.match(jobs.get("resolve").if, /inputs\.channel == 'stable'/)
   for (const [name, job] of jobs) {
-    if (name === "publish-npm-dev") continue
-    if (name === "publish-npm-dev-packages") {
-      assert.match(job.if, /inputs\.mode == 'dev'/)
-      assert.match(job.if, /github\.ref == 'refs\/heads\/main'/, "dev publishing runs from main only")
-      continue
-    }
-    assert.match(job.if, /inputs\.mode == 'stable'/, `${name} must be unreachable in dev mode`)
+    if (["publish-npm-dev", "publish-npm-dev-packages", "resolve"].includes(name)) continue
+    assert.match(
+      stableWorkflow.slice(stableWorkflow.indexOf(`\n  ${name}:\n`)).split(/\n  [a-z0-9-]+:\n/)[1],
+      /needs: \[?resolve/,
+      `${name} must be unreachable in the dev channel`,
+    )
+  }
+})
+
+test("release.yml no longer publishes npm packages or accepts the dev channel", () => {
+  assert.doesNotMatch(workflow, /publish-npm-dev|options: \[stable, dev\]/)
+  for (const [name, job] of parseJobs(workflow)) {
+    assert.match(job.if, /inputs\.mode == 'stable'/, `${name} is stable only`)
   }
 })
 
@@ -91,7 +103,7 @@ test("no workflow reads an npm token", () => {
 test("npm publishing is a protected top-level job on a GitHub-hosted runner", () => {
   const publishers = [
     [stableWorkflow, "publish-npm"],
-    [workflow, "publish-npm-dev-packages"],
+    [stableWorkflow, "publish-npm-dev-packages"],
   ]
   for (const [source, name] of publishers) {
     const job = source.slice(source.indexOf(`\n  ${name}:\n`)).split(/\n  [a-z0-9-]+:\n/)[1]

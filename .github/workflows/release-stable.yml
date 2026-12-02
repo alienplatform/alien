@@ -3,6 +3,22 @@ name: Publish stable release
 on:
   workflow_dispatch:
     inputs:
+      channel:
+        description: >-
+          stable publishes a release; dev publishes immutable dev-tagged npm packages built from
+          source_ref (main only, same npm environment)
+        type: choice
+        default: stable
+        options: [stable, dev]
+      source_ref:
+        description: Dev channel only. Exact 40-character lowercase commit SHA to package
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: Dev channel only. Build, pack and dry-run publish without publishing
+        type: boolean
+        default: true
       qualification_run_id:
         description: >-
           Resume from a prior stable run with successful qualification jobs, or, when that run
@@ -13,7 +29,7 @@ on:
         default: ""
 
 concurrency:
-  group: publish-stable-release
+  group: ${{ inputs.channel == 'dev' && 'publish-npm-dev' || 'publish-stable-release' }}
   cancel-in-progress: false
 
 permissions:
@@ -29,7 +45,10 @@ permissions:
   checks: write
 
 jobs:
+  # Every stable job needs resolve (directly or through qualify), so the dev channel never
+  # reaches them.
   resolve:
+    if: ${{ inputs.channel == 'stable' }}
     runs-on: ubuntu-24.04-arm
     outputs:
       commit: ${{ steps.release.outputs.commit }}
@@ -425,3 +444,57 @@ jobs:
       REPO_ACCESS_TOKEN: ${{ secrets.REPO_ACCESS_TOKEN }}
       AXIOM_CI_API_KEY: ${{ secrets.AXIOM_CI_API_KEY }}
       CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+
+  publish-npm-dev:
+    if: ${{ inputs.channel == 'dev' }}
+    uses: ./.github/workflows/publish-npm-dev.yml
+    with:
+      source_ref: ${{ inputs.source_ref }}
+      dry_run: ${{ inputs.dry_run }}
+    secrets:
+      REPO_ACCESS_TOKEN: ${{ secrets.REPO_ACCESS_TOKEN }}
+
+  # npm trusted publishing (GitHub OIDC) requires the protected job in this workflow
+  # (this file, dispatched with channel=dev) on a GitHub-hosted runner. It publishes the exact
+  # tarballs publish-npm-dev built, packed and dry-run, from main only, in the `npm`
+  # environment. No npm token exists.
+  publish-npm-dev-packages:
+    needs: [publish-npm-dev]
+    if: ${{ inputs.channel == 'dev' && !inputs.dry_run && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: npm
+      url: https://www.npmjs.com/org/alienplatform
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # Trusted publishing needs Node >= 22.14 and npm >= 11.5.1.
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Download dev packages
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: npm-dev-packages-${{ needs.publish-npm-dev.outputs.short_sha }}
+          path: dev-packages
+
+      # Only the publish script is checked out, from main (the only ref this job runs on).
+      - name: Check out the publish script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/npm-publish-qualified.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+          path: publish-tools
+
+      - name: Publish immutable packages under the dev tag
+        env:
+          EXPECTED_VERSION_PATTERN: '-dev\.[0-9a-f]{40}$'
+        run: |
+          publish-tools/scripts/npm-publish-qualified.sh --require-trusted-publishing --tag dev --dir dev-packages/npm-dev-tarballs
