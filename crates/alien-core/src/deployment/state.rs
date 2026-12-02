@@ -45,6 +45,48 @@ pub struct SetupUpdateAuthorization {
     pub setup_fingerprint_version: u32,
 }
 
+/// The setup an installation ran before its latest setup update, kept so that a cloud stack
+/// rolling that update back can return to it. One step back only: the next accepted setup
+/// import replaces or clears it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PreviousSetup {
+    /// Setup target of the previous setup.
+    pub setup_target: String,
+    /// Exact artifact revision of the previous setup.
+    pub setup_fingerprint: String,
+    /// Fingerprint contract version of the previous setup.
+    pub setup_fingerprint_version: u32,
+    /// Release the deployment ran with the previous setup, when it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_id: Option<String>,
+    /// Release the update was registered with.
+    pub update_release_id: String,
+    /// Artifact revision of the update itself, which is not a rollback target.
+    pub update_setup_fingerprint: String,
+    /// Prepared stack of the previous setup. It cannot be rebuilt from the release alone:
+    /// it carries the preflight mutations and the recorded gate answers.
+    pub prepared_stack: crate::Stack,
+    /// Setup-owned (frozen) resource state of the previous setup, as serialized `StackResourceState`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub frozen_resources: BTreeMap<String, serde_json::Value>,
+    /// Frozen-gate answers of the previous setup.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub persisted_gate_answers: GateAnswers,
+    /// When the update's setup was imported. A rollback is accepted only within a bounded window
+    /// of this time.
+    pub recorded_at: chrono::DateTime<chrono::Utc>,
+    /// Set once the deployment returned to this setup, so a registration CloudFormation sends
+    /// again is recognised instead of refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restored: bool,
+    /// Hash of the registration request the restore accepted (setup, release, input values and
+    /// stack settings). Only an identical request is treated as a resend; no values are stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_request_digest: Option<String>,
+}
+
 /// A setup report the manager declined, for display next to the waiting update.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -226,6 +268,12 @@ pub struct RuntimeMetadata {
     /// and canonical resource digests, never the imported payload or tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_update_authorization: Option<SetupUpdateAuthorization>,
+
+    /// The setup before the latest setup update, so a cloud rollback of that update can return
+    /// to it. Set by the manager when it registers the update; replaced or cleared by the next
+    /// accepted setup import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_setup: Option<PreviousSetup>,
 
     /// Why the manager last declined a setup report from the installed chart,
     /// with when. Cleared when a report is accepted or no longer needed.
