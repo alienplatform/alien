@@ -13,8 +13,8 @@ default = []
 openapi = ["dep:utoipa", "alien-permission-types/openapi", "alien-signing/openapi"]
 jsonschema = ["dep:schemars"]
 test-utils = []
-# Lets a test turn on Google Cloud internet egress for its own thread
-# (`gcp_sandbox_gateway::enable_internet_egress_for_test`). Only `[dev-dependencies]` may enable
+# Lets a test choose the Google Cloud egress gateway image for its own thread, or turn internet
+# egress on for its whole process (`gcp_sandbox_gateway::enable_internet_egress_*`). Only `[dev-dependencies]` may enable
 # it, so no shipped build carries the override; `tests/test_only_features.rs` holds that.
 test-gcp-internet-egress = []
 local = ["tokio/fs"]

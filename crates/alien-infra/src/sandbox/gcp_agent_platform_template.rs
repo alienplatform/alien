@@ -3179,7 +3179,6 @@ mod tests {
     async fn a_default_sandbox_is_refused_before_the_template_in_a_psc_project() {
         // A default template is checked against the project's placement once `internet` is
         // available; before that nothing can have pinned a project to Private Service Connect.
-        let _on = alien_core::gcp_sandbox_gateway::enable_internet_egress_for_test();
         use alien_gcp_clients::gcp::compute::{
             NetworkAttachment, NetworkAttachmentConnectedEndpoint,
         };

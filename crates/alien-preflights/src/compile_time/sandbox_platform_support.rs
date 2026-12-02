@@ -823,7 +823,6 @@ mod tests {
 
     #[tokio::test]
     async fn gcp_allow_warns_that_it_is_open_outbound_and_internet_does_not() {
-        let _on = alien_core::gcp_sandbox_gateway::enable_internet_egress_for_test();
         for (egress, warns) in [
             (SandboxEgress::Allow, true),
             (
@@ -854,24 +853,21 @@ mod tests {
         assert!(result.warnings.iter().all(|w| !w.contains("open outbound")));
     }
 
-    /// The one switch: with it off, Google Cloud `internet` is refused with exactly the message,
-    /// by the check that build, release and the package render all run; `none` and `allow` are
-    /// not affected. With it on, the same stack passes.
+    /// The one switch is on: Google Cloud `internet` passes the check that build, release and
+    /// the package render all run, once someone holds execute on it; `none` and `allow` pass too.
     #[tokio::test]
-    async fn gcp_internet_is_refused_until_the_switch_flips() {
-        let stack = stack_with(sandbox("agent", None, SandboxEgress::Internet));
-        let refused = SandboxPlatformSupportCheck
+    async fn gcp_internet_passes_with_the_switch_on() {
+        let mut stack = stack_with(sandbox("agent", None, SandboxEgress::Internet));
+        stack.permissions.profiles.insert(
+            "worker".to_string(),
+            alien_core::permissions::PermissionProfile::new()
+                .resource("agent", ["sandbox/execute"]),
+        );
+        let allowed = SandboxPlatformSupportCheck
             .check(&stack, Platform::Gcp)
             .await
             .unwrap();
-        assert!(!refused.success);
-        assert_eq!(
-            refused.errors,
-            vec![format!(
-                "Sandbox 'agent': {}",
-                alien_core::gcp_sandbox_gateway::INTERNET_SANDBOX_UNAVAILABLE
-            )]
-        );
+        assert!(allowed.success, "{:?}", allowed.errors);
         for egress in [SandboxEgress::None, SandboxEgress::Allow] {
             let result = SandboxPlatformSupportCheck
                 .check(&stack_with(sandbox("agent", None, egress)), Platform::Gcp)
@@ -879,24 +875,11 @@ mod tests {
                 .unwrap();
             assert!(result.success, "{:?}", result.errors);
         }
-
-        let _on = alien_core::gcp_sandbox_gateway::enable_internet_egress_for_test();
-        let mut granted = stack.clone();
-        granted.permissions.profiles.insert(
-            "worker".to_string(),
-            alien_core::permissions::PermissionProfile::new()
-                .resource("agent", ["sandbox/execute"]),
-        );
-        let allowed = SandboxPlatformSupportCheck
-            .check(&granted, Platform::Gcp)
-            .await
-            .unwrap();
-        assert!(allowed.success, "{:?}", allowed.errors);
     }
 
-    /// The switch alone is not the flip: with the gateway image this release pins, which does
-    /// not serve the admin protocol, a Google Cloud internet sandbox is still refused with the
-    /// same message, before any setup could build the gateway VMs.
+    /// The switch alone is not enough: with a gateway image that does not serve the admin
+    /// protocol, a Google Cloud internet sandbox is refused with the switch's message, before
+    /// any setup could build the gateway VMs.
     #[tokio::test]
     async fn gcp_internet_needs_a_gateway_image_that_serves_the_admin_protocol() {
         const OLD_GATEWAY: &str = PRE_PROTOCOL_GATEWAY;
@@ -926,7 +909,6 @@ mod tests {
         );
         drop(on);
 
-        let _flipped = alien_core::gcp_sandbox_gateway::enable_internet_egress_for_test();
         let allowed = SandboxPlatformSupportCheck
             .check(&stack, Platform::Gcp)
             .await
@@ -939,7 +921,6 @@ mod tests {
     /// could use it. Preview ports are not needed for that credential.
     #[tokio::test]
     async fn a_gcp_internet_sandbox_needs_an_execute_holder() {
-        let _on = alien_core::gcp_sandbox_gateway::enable_internet_egress_for_test();
         let stack = stack_with(sandbox("agent", None, SandboxEgress::Internet));
         let refused = SandboxPlatformSupportCheck
             .check(&stack, Platform::Gcp)
@@ -956,57 +937,47 @@ mod tests {
     }
 
     /// `alien build`, `alien release` and the Terraform/CloudFormation render all stop a Google
-    /// Cloud internet stack while the switch is off, so no package for it is ever rendered.
+    /// Cloud internet stack whose gateway image does not serve the admin protocol, so no package
+    /// for it is ever rendered; with the released gateway the build passes.
     #[tokio::test]
-    async fn build_and_template_preflights_refuse_gcp_internet_while_the_switch_is_off() {
-        let stack = stack_with(sandbox("agent", None, SandboxEgress::Internet));
-        let runner = crate::runner::PreflightRunner::new();
-        let build = runner
-            .run_build_time_preflights(&stack, Platform::Gcp)
-            .await
-            .expect_err("build refuses");
-        let template = runner
-            .run_template_preflights(&stack, Platform::Gcp)
-            .await
-            .expect_err("render refuses");
-        for error in [format!("{build:?}"), format!("{template:?}")] {
-            assert!(
-                error.contains(alien_core::gcp_sandbox_gateway::INTERNET_SANDBOX_UNAVAILABLE),
-                "{error}"
-            );
-        }
-
-        let _on = alien_core::gcp_sandbox_gateway::enable_internet_egress_for_test();
-        let mut granted = stack.clone();
-        granted.permissions.profiles.insert(
+    async fn build_and_template_preflights_refuse_gcp_internet_with_an_old_gateway() {
+        let mut stack = stack_with(sandbox("agent", None, SandboxEgress::Internet));
+        stack.permissions.profiles.insert(
             "worker".to_string(),
             alien_core::permissions::PermissionProfile::new()
                 .resource("agent", ["sandbox/execute"]),
         );
+        let runner = crate::runner::PreflightRunner::new();
+        {
+            let _old =
+                alien_core::gcp_sandbox_gateway::enable_internet_egress_with_gateway_image_for_test(
+                    PRE_PROTOCOL_GATEWAY,
+                );
+            let build = runner
+                .run_build_time_preflights(&stack, Platform::Gcp)
+                .await
+                .expect_err("build refuses");
+            let template = runner
+                .run_template_preflights(&stack, Platform::Gcp)
+                .await
+                .expect_err("render refuses");
+            for error in [format!("{build:?}"), format!("{template:?}")] {
+                assert!(
+                    error.contains(alien_core::gcp_sandbox_gateway::INTERNET_SANDBOX_UNAVAILABLE),
+                    "{error}"
+                );
+            }
+        }
         runner
-            .run_build_time_preflights(&granted, Platform::Gcp)
+            .run_build_time_preflights(&stack, Platform::Gcp)
             .await
-            .expect("build passes with the switch on");
+            .expect("build passes with the released gateway");
     }
 
-    /// Once `internet` is available, every Google Cloud sandbox on the default network is told
-    /// that its project can never switch to gateway-backed `internet`, and how to get there
-    /// instead. While it is not available there is nothing to switch to, so nothing is said.
+    /// Every Google Cloud sandbox on the default network is told that its project can never
+    /// switch to gateway-backed `internet`, and how to get there instead. Other clouds are not.
     #[tokio::test]
     async fn a_gcp_default_network_sandbox_is_told_its_project_cannot_switch_later() {
-        for egress in [SandboxEgress::None, SandboxEgress::Allow] {
-            let result = SandboxPlatformSupportCheck
-                .check(
-                    &stack_with(sandbox("agent", None, egress.clone())),
-                    Platform::Gcp,
-                )
-                .await
-                .unwrap();
-            assert!(result.success, "{:?}", result.errors);
-            assert!(result.warnings.is_empty(), "{:?}", result.warnings);
-        }
-
-        let _on = alien_core::gcp_sandbox_gateway::enable_internet_egress_for_test();
         for egress in [SandboxEgress::None, SandboxEgress::Allow] {
             let result = SandboxPlatformSupportCheck
                 .check(&stack_with(sandbox("agent", None, egress)), Platform::Gcp)

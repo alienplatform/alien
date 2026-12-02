@@ -8,13 +8,13 @@
 //! description in this file (names, ranges, ports, role permissions and firewall rules), and a
 //! differential test compares the two, so the two setup surfaces cannot drift apart.
 
-/// The one switch for Google Cloud internet egress through the gateway. While it is `false`,
-/// every plan-time path (build, release, the Terraform and CloudFormation render, deployment
-/// preparation) refuses a Google Cloud sandbox with egress `internet`, so no setup creates the
-/// network attachment, the gateway VMs or Private Service Connect resources, and no template
-/// pins a project to Private Service Connect. Flipping it to `true` is the whole release step,
-/// once the on-demand live test (`alien-test`, `gcp_sandbox_internet_live`) passes.
-pub const INTERNET_EGRESS_AVAILABLE: bool = false;
+/// The one switch for Google Cloud internet egress through the gateway, on since the on-demand
+/// live test (`alien-test`, `gcp_sandbox_internet_live`) passed. Set to `false`, every plan-time
+/// path (build, release, the Terraform and CloudFormation render, deployment preparation)
+/// refuses a Google Cloud sandbox with egress `internet`, so no setup creates the network
+/// attachment, the gateway VMs or Private Service Connect resources, and no template pins a
+/// project to Private Service Connect.
+pub const INTERNET_EGRESS_AVAILABLE: bool = true;
 
 /// The refusal while [`INTERNET_EGRESS_AVAILABLE`] is off. Build, render and deployment checks
 /// all give this text.
@@ -37,8 +37,8 @@ pub fn internet_egress_available() -> bool {
 
 /// Whether this stack's Google Cloud internet sandboxes can be planned: the switch is on and the
 /// gateway image setup will run serves the admin protocol the sandbox binding requires. A gateway
-/// without it would fail every sandbox create after setup built the gateway VMs, so the flip
-/// also bumps the release's gateway pin. Build, render and deployment checks all ask this.
+/// without it would fail every sandbox create after setup built the gateway VMs. Build, render
+/// and deployment checks all ask this.
 pub fn internet_egress_available_for(stack: &crate::Stack) -> bool {
     internet_egress_available()
         && crate::sandbox_egress::gateway_image_serves_admin_protocol(
@@ -54,39 +54,18 @@ pub(crate) fn gateway_image_override() -> Option<&'static str> {
 #[cfg(any(test, feature = "test-gcp-internet-egress"))]
 mod test_switch {
     use std::cell::Cell;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::OnceLock;
-
-    /// The released public gateway image the flip pins (v3.3.76, by digest). It serves the admin
-    /// protocol the sandbox binding requires and reads sandbox links, and it is what the live
-    /// test runs.
-    pub const FLIPPED_GATEWAY_IMAGE: &str = "ghcr.io/alienplatform/alien-egress-gateway@sha256:f99569e520d8aa9fd647c7c228e10e153fe4aefde0af54b2bbabd1298407b043";
 
     thread_local! {
         static FORCED: Cell<bool> = const { Cell::new(false) };
         static IMAGE: Cell<Option<&'static str>> = const { Cell::new(None) };
     }
 
-    static FORCED_FOR_PROCESS: AtomicBool = AtomicBool::new(false);
-    static IMAGE_FOR_PROCESS: OnceLock<&'static str> = OnceLock::new();
-
     pub(super) fn forced() -> bool {
-        FORCED.with(Cell::get) || FORCED_FOR_PROCESS.load(Ordering::SeqCst)
+        FORCED.with(Cell::get)
     }
 
     pub(super) fn gateway_image() -> Option<&'static str> {
-        IMAGE
-            .with(Cell::get)
-            .or_else(|| IMAGE_FOR_PROCESS.get().copied())
-    }
-
-    /// Turns Google Cloud internet egress on for every thread of this process, for good, with
-    /// [`FLIPPED_GATEWAY_IMAGE`] as the gateway: the live test, whose build, manager and
-    /// controllers run on the runtime's worker threads, plans and deploys the stack the flipped
-    /// release would. Never used by unit tests, which share a process and must see the switch off.
-    pub fn enable_internet_egress_for_process() {
-        let _ = IMAGE_FOR_PROCESS.set(FLIPPED_GATEWAY_IMAGE);
-        FORCED_FOR_PROCESS.store(true, Ordering::SeqCst);
+        IMAGE.with(Cell::get)
     }
 
     /// Keeps the switch on for the current thread until it is dropped.
@@ -100,15 +79,8 @@ mod test_switch {
         }
     }
 
-    /// Turns Google Cloud internet egress on for the current thread, as the flip release would:
-    /// the switch on and [`FLIPPED_GATEWAY_IMAGE`] as the gateway. Tests only; production code
-    /// never reaches this.
-    pub fn enable_internet_egress_for_test() -> InternetEgressForTest {
-        enable_internet_egress_with_gateway_image_for_test(FLIPPED_GATEWAY_IMAGE)
-    }
-
     /// Turns the switch on for the current thread with `image` as the gateway, for a test of a
-    /// flip that did not bump the gateway pin.
+    /// gateway image that does not serve the admin protocol.
     pub fn enable_internet_egress_with_gateway_image_for_test(
         image: &'static str,
     ) -> InternetEgressForTest {
@@ -130,11 +102,7 @@ mod test_switch {
 }
 
 #[cfg(any(test, feature = "test-gcp-internet-egress"))]
-pub use test_switch::{
-    enable_internet_egress_for_process, enable_internet_egress_for_test,
-    enable_internet_egress_with_gateway_image_for_test, InternetEgressForTest,
-    FLIPPED_GATEWAY_IMAGE,
-};
+pub use test_switch::{enable_internet_egress_with_gateway_image_for_test, InternetEgressForTest};
 
 /// Range of the attachment's own subnet. Sandbox traffic enters the VPC from addresses in it. A
 /// regular subnet of at least /28 that is not 100.64.0.0/20 or 240.0.0.0/4.
@@ -438,57 +406,38 @@ pub fn startup_script(image: &str, project: &str, region: &str, vault_prefix: &s
 mod tests {
     use super::*;
 
-    /// The switch ships off; a test can turn it on for its own thread only, and the guard
-    /// turns it off again.
+    /// The switch ships on, with a gateway pin that serves the admin protocol, so a Google Cloud
+    /// internet sandbox plans with no test override.
     #[test]
-    fn internet_egress_is_off_until_the_switch_flips() {
-        assert!(!INTERNET_EGRESS_AVAILABLE);
-        assert!(!internet_egress_available());
-        {
-            let _on = enable_internet_egress_for_test();
-            assert!(internet_egress_available());
-            std::thread::spawn(|| assert!(!internet_egress_available()))
-                .join()
-                .unwrap();
-        }
-        assert!(!internet_egress_available());
-    }
-
-    /// The flip needs both the switch and a gateway image that serves the admin protocol: the
-    /// switch alone, with the image this release pins today, still refuses.
-    #[test]
-    fn internet_egress_needs_a_gateway_image_that_serves_the_admin_protocol() {
+    fn internet_egress_is_on_with_the_released_gateway() {
+        assert!(INTERNET_EGRESS_AVAILABLE);
+        assert!(internet_egress_available());
         let stack = crate::Stack::new("s".into()).build();
-        assert!(!internet_egress_available_for(&stack));
-        {
-            let _on = enable_internet_egress_with_gateway_image_for_test(
-                crate::sandbox_egress::SANDBOX_EGRESS_GATEWAY_IMAGE,
-            );
-            assert_eq!(
-                internet_egress_available_for(&stack),
-                crate::sandbox_egress::gateway_image_serves_admin_protocol(
-                    crate::sandbox_egress::SANDBOX_EGRESS_GATEWAY_IMAGE
-                )
-            );
-        }
-        {
-            let _on = enable_internet_egress_for_test();
-            assert!(crate::sandbox_egress::gateway_image_serves_admin_protocol(
-                FLIPPED_GATEWAY_IMAGE
-            ));
-            assert!(crate::sandbox_egress::gateway_image_serves_links(
-                FLIPPED_GATEWAY_IMAGE
-            ));
-            assert_eq!(
-                crate::sandbox_egress::planned_gateway_image(&stack),
-                FLIPPED_GATEWAY_IMAGE
-            );
-            assert!(internet_egress_available_for(&stack));
-        }
         assert_eq!(
-            crate::sandbox_egress::installed_gateway_image(),
+            crate::sandbox_egress::planned_gateway_image(&stack),
             crate::sandbox_egress::SANDBOX_EGRESS_GATEWAY_IMAGE
         );
+        assert!(internet_egress_available_for(&stack));
+    }
+
+    /// The switch alone is not enough: a gateway image that does not serve the admin protocol
+    /// still refuses, and the released pin serves it and links.
+    #[test]
+    fn internet_egress_needs_a_gateway_image_that_serves_the_admin_protocol() {
+        const PRE_PROTOCOL_GATEWAY: &str = "ghcr.io/alienplatform/alien-egress-gateway@sha256:d29e0abb15bcf05d3c50d87d8ebc7e8f474e668304aad4a8396daabbaafd53f1";
+        let stack = crate::Stack::new("s".into()).build();
+        {
+            let _old = enable_internet_egress_with_gateway_image_for_test(PRE_PROTOCOL_GATEWAY);
+            assert_eq!(
+                crate::sandbox_egress::planned_gateway_image(&stack),
+                PRE_PROTOCOL_GATEWAY
+            );
+            assert!(!internet_egress_available_for(&stack));
+        }
+        assert!(crate::sandbox_egress::gateway_image_serves_links(
+            crate::sandbox_egress::SANDBOX_EGRESS_GATEWAY_IMAGE
+        ));
+        assert!(internet_egress_available_for(&stack));
     }
 
     #[test]
