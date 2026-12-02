@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::time::Duration;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::core::ResourceControllerContext;
 use crate::error::{ErrorData, Result};
@@ -557,9 +557,10 @@ fn gateway_attachment(
 /// Refuses a template the project's placement cannot host, before it is created.
 ///
 /// Reading placement needs `aiplatform.reasoningEngines.list` and `compute.networkAttachments.list`,
-/// which management holds only on a stack with an `internet` sandbox. A default-placement sandbox
-/// on any other stack is denied the read and is created without the check; any other read error
-/// is returned so the step runs again. For `internet` the read is required.
+/// which management holds only on a stack with an `internet` sandbox. For a default-placement
+/// sandbox the check is best effort: on any other stack the read is denied, and a failed read
+/// creates the template without the check, where a wrong placement ends in a FAILED template
+/// that `gcp_placement` explains. For `internet` the read is required.
 async fn check_project_placement(
     ctx: &ResourceControllerContext<'_>,
     client: &std::sync::Arc<dyn alien_gcp_clients::gcp::agent_platform::AgentPlatformApi>,
@@ -604,12 +605,8 @@ async fn check_project_placement(
     };
     let (templates, attachments) = match read.await {
         Ok(facts) => facts,
-        Err(error)
-            if wanted == Placement::Default
-                && (error.code == "REMOTE_ACCESS_DENIED"
-                    || matches!(error.http_status_code, Some(401 | 403))) =>
-        {
-            debug!(id=%sandbox_id, error=%error, "not allowed to read the project's sandbox placement; creating the template without the check");
+        Err(error) if wanted == Placement::Default => {
+            warn!(id=%sandbox_id, error=%error, "could not read the project's sandbox placement; creating the template anyway");
             return Ok(());
         }
         Err(error) => {
@@ -1796,16 +1793,20 @@ mod tests {
     }
 
     /// Management may read the project's sandbox placement only on a stack with an `internet`
-    /// sandbox. A default-network sandbox on any other stack is denied the read and is still
-    /// created, as before the read existed.
+    /// sandbox. A default-network sandbox on any other stack is denied the read, as the client
+    /// reports it, and is still created without the placement check.
     #[tokio::test]
     async fn a_default_network_sandbox_is_created_when_the_placement_read_is_denied() {
         let mut m = MockAgentPlatformApi::new();
         m.expect_list_engines().returning(|| {
-            Err(alien_error::AlienError::new(
-                alien_client_core::ErrorData::RemoteAccessDenied {
-                    resource_type: "ReasoningEngine".to_string(),
-                    resource_name: "projects/p/locations/us-central1".to_string(),
+            Err(AlienError::new(alien_client_core::ErrorData::RemoteAccessDenied {
+                resource_type: "ReasoningEngine".to_string(),
+                resource_name: "projects/p/locations/us-central1".to_string(),
+            })
+            .context(
+                alien_gcp_clients::agent_platform::AgentPlatformErrorData::RequestFailed {
+                    operation: "list engines".to_string(),
+                    message: "project reasoning engines".to_string(),
                 },
             ))
         });
@@ -3222,7 +3223,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_default_sandbox_is_refused_before_the_template_in_a_psc_project() {
-        // A default template is checked against the project's placement before it is created.
         use alien_gcp_clients::gcp::compute::{
             NetworkAttachment, NetworkAttachmentConnectedEndpoint,
         };
