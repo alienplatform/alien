@@ -15,6 +15,41 @@ use std::{
 };
 use tracing::{debug, info, warn};
 
+/// An applied setup import is installed whether or not the rollout it prepared succeeds: the
+/// cloud already holds its frozen resources and permissions. When the update that consumed the
+/// import (the authorization names the pending release) ends without converging, make the
+/// import's setup the installed baseline: frozen resources and permissions come from the pending
+/// stack, live resources stay as the last good release left them. The authorization is spent;
+/// the baseline now equals the setup it authorized, so a retry has no setup delta.
+fn adopt_applied_setup(runtime_metadata: &mut alien_core::RuntimeMetadata) {
+    let applied = match (
+        runtime_metadata.setup_update_authorization.as_ref(),
+        runtime_metadata.pending_prepared_release_id.as_ref(),
+        runtime_metadata.pending_prepared_stack.as_ref(),
+    ) {
+        (Some(authorization), Some(pending_release_id), Some(pending))
+            if &authorization.release_id == pending_release_id =>
+        {
+            pending
+        }
+        _ => return,
+    };
+    let Some(installed) = runtime_metadata.prepared_stack.as_mut() else {
+        return;
+    };
+    installed
+        .resources
+        .retain(|_, entry| entry.lifecycle != ResourceLifecycle::Frozen);
+    for (id, entry) in applied.resources() {
+        if entry.lifecycle == ResourceLifecycle::Frozen {
+            installed.resources.insert(id.clone(), entry.clone());
+        }
+    }
+    installed.permissions = applied.permissions.clone();
+    info!("Adopted the applied setup import as the installed baseline");
+    runtime_metadata.setup_update_authorization = None;
+}
+
 /// How often an update re-reads the resources it is not touching.
 const UNTOUCHED_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -592,6 +627,7 @@ pub async fn handle_updating(
                     target_release_id = %target,
                     "A newer release arrived while waiting for secrets; preparing it"
                 );
+                adopt_applied_setup(&mut runtime_metadata);
                 runtime_metadata.pending_prepared_stack = None;
                 runtime_metadata.pending_prepared_release_id = None;
                 runtime_metadata.resources_waiting_for_secrets.clear();
@@ -627,6 +663,7 @@ pub async fn handle_updating(
                     target_release_id = %target,
                     "A newer release arrived while the update waits in an interruptible state; preparing it"
                 );
+                adopt_applied_setup(&mut runtime_metadata);
                 runtime_metadata.pending_prepared_stack = None;
                 runtime_metadata.pending_prepared_release_id = None;
                 next.status = DeploymentStatus::UpdatePending;
@@ -1095,9 +1132,11 @@ pub async fn handle_updating(
                     Some(resource_errors) => resource_errors.context(superseded_failure),
                     None => AlienError::new(superseded_failure),
                 };
-            // The failed stack was never installed: the installed baseline and the current
-            // release stay as they were. Drop its prepared stack too, so nothing that checks
-            // for a pending stack sees the superseded one.
+            // The failed stack's live resources were never installed: the current release and
+            // the live baseline stay as they were. An applied setup import is installed, and
+            // its frozen set becomes the baseline. Drop the prepared stack, so nothing that
+            // checks for a pending stack sees the superseded one.
+            adopt_applied_setup(&mut runtime_metadata);
             runtime_metadata.pending_prepared_stack = None;
             runtime_metadata.pending_prepared_release_id = None;
             next.status = DeploymentStatus::UpdatePending;
@@ -1113,6 +1152,10 @@ pub async fn handle_updating(
             });
         }
 
+        // A failure that waits for setup says setup is incomplete, so nothing is adopted.
+        if setup_required.is_none() {
+            adopt_applied_setup(&mut runtime_metadata);
+        }
         next.status = DeploymentStatus::UpdateFailed;
         next.error = setup_required.map(AlienError::into_generic);
         next.stack_state = Some(next_state);
@@ -2159,6 +2202,175 @@ mod tests {
                 "{}",
                 cause.message
             );
+        }
+
+        fn frozen_storage(ids: &[&str]) -> Stack {
+            let mut stack = Stack::new("acme".to_string());
+            for id in ids {
+                stack = stack.add(
+                    alien_core::Storage::new(id.to_string()).build(),
+                    ResourceLifecycle::Frozen,
+                );
+            }
+            stack.build()
+        }
+
+        /// What setup left installed, as the preflights record it.
+        async fn prepared_gcp(stack: Stack, client_config: &ClientConfig) -> Stack {
+            alien_preflights::runner::PreflightRunner::new()
+                .run_deployment_time_preflights(
+                    stack,
+                    &StackState::with_resource_prefix(Platform::Gcp, "test".to_string()),
+                    &config(),
+                    client_config,
+                    None,
+                    None,
+                    Some(InitialSetupAuthority::DirectSetup),
+                )
+                .await
+                .expect("the stack passes preflights")
+                .0
+        }
+
+        fn authorization_for(release_id: &str) -> alien_core::SetupUpdateAuthorization {
+            alien_core::SetupUpdateAuthorization {
+                nonce: "n".to_string(),
+                baseline_frozen_digest: "a".to_string(),
+                target_frozen_digest: "b".to_string(),
+                release_id: release_id.to_string(),
+                setup_target: "t".to_string(),
+                setup_fingerprint: "f".to_string(),
+                setup_fingerprint_version: 1,
+            }
+        }
+
+        /// Release D needed a setup update, setup was imported, and D's rollout failed. Setup is
+        /// installed whatever the rollout did, so the next release is compared with D's setup and
+        /// only its own changes need setup.
+        #[tokio::test]
+        async fn a_failed_update_after_an_applied_setup_import_leaves_that_setup_installed() {
+            let client_config = ClientConfig::Gcp(Box::new(GcpClientConfig::mock()));
+            let c = prepared_gcp(frozen_storage(&["files"]), &client_config).await;
+            let d = prepared_gcp(frozen_storage(&["files", "datalake"]), &client_config).await;
+            let metadata = |authorization_release: Option<&str>| RuntimeMetadata {
+                initial_setup_authority: InitialSetupAuthority::DirectSetup,
+                prepared_stack: Some(c.clone()),
+                pending_prepared_stack: Some(d.clone()),
+                pending_prepared_release_id: Some("rel_d".to_string()),
+                setup_update_authorization: authorization_release.map(authorization_for),
+                ..Default::default()
+            };
+
+            // Without an applied import the failed stack's setup was never installed.
+            for authorization in [None, Some("rel_other")] {
+                let mut unapplied = metadata(authorization);
+                adopt_applied_setup(&mut unapplied);
+                assert_eq!(unapplied.prepared_stack.as_ref(), Some(&c));
+                assert_eq!(
+                    unapplied.setup_update_authorization.is_some(),
+                    authorization.is_some()
+                );
+            }
+
+            let mut failed = metadata(Some("rel_d"));
+            adopt_applied_setup(&mut failed);
+            let installed = failed.prepared_stack.expect("a baseline is kept");
+            assert!(installed.resources.contains_key("datalake"));
+            assert!(failed.setup_update_authorization.is_none());
+
+            let state_for = |installed: &Stack, target: Stack| DeploymentState {
+                status: DeploymentStatus::UpdatePending,
+                platform: Platform::Gcp,
+                current_release: None,
+                target_release: Some(release(target, "rel_e")),
+                stack_state: Some(StackState::with_resource_prefix(
+                    Platform::Gcp,
+                    "test".to_string(),
+                )),
+                error: None,
+                environment_info: None,
+                runtime_metadata: Some(RuntimeMetadata {
+                    initial_setup_authority: InitialSetupAuthority::DirectSetup,
+                    prepared_stack: Some(installed.clone()),
+                    ..Default::default()
+                }),
+                retry_requested: false,
+                protocol_version: alien_core::CURRENT_DEPLOYMENT_PROTOCOL_VERSION,
+            };
+            let update = |installed: &Stack, target: Stack| {
+                handle_update_pending(
+                    state_for(installed, target.clone()),
+                    target,
+                    config(),
+                    client_config.clone(),
+                    std::sync::Arc::new(alien_infra::DefaultPlatformServiceProvider::default()),
+                )
+            };
+
+            // Before the fix: D's frozen resources read as additions to C.
+            let error = update(&c, frozen_storage(&["files", "datalake"]))
+                .await
+                .expect_err("the old baseline asks for setup that is already applied");
+            let cause = error.source.as_deref().expect("the refusal is the cause");
+            assert_eq!(cause.code, "DEPLOYMENT_SETUP_REQUIRED");
+            assert!(cause.message.contains("datalake"), "{}", cause.message);
+
+            // The authorization survives preparing the release, so it is still the signal that
+            // the import was applied when the rollout fails.
+            let mut authorization = authorization_for("rel_e");
+            authorization.baseline_frozen_digest = c.setup_update_digest();
+            authorization.target_frozen_digest = d.setup_update_digest();
+            let mut authorized = state_for(&c, frozen_storage(&["files", "datalake"]));
+            if let Some(metadata) = authorized.runtime_metadata.as_mut() {
+                metadata.setup_update_authorization = Some(authorization);
+            }
+            let prepared_update = handle_update_pending(
+                authorized,
+                frozen_storage(&["files", "datalake"]),
+                config(),
+                client_config.clone(),
+                std::sync::Arc::new(alien_infra::DefaultPlatformServiceProvider::default()),
+            )
+            .await
+            .expect("the authorized import prepares");
+            let metadata = prepared_update.state.runtime_metadata.expect("metadata");
+            assert_eq!(
+                metadata.pending_prepared_release_id.as_deref(),
+                Some("rel_e")
+            );
+            assert_eq!(
+                metadata
+                    .setup_update_authorization
+                    .as_ref()
+                    .map(|a| a.release_id.as_str()),
+                Some("rel_e")
+            );
+
+            // The same release (a retry of D) and a release that changes no setup roll.
+            let retry = update(&installed, frozen_storage(&["files", "datalake"]))
+                .await
+                .expect("D's setup is installed");
+            assert_eq!(retry.state.status, DeploymentStatus::Updating);
+
+            // Only what is new beyond D needs setup.
+            let error = update(
+                &installed,
+                frozen_storage(&["files", "datalake", "archive"]),
+            )
+            .await
+            .expect_err("a new frozen resource still needs setup");
+            let cause = error.source.as_deref().expect("the refusal is the cause");
+            assert!(cause.message.contains("archive"), "{}", cause.message);
+            assert!(!cause.message.contains("datalake"), "{}", cause.message);
+
+            // A frozen resource D installed, dropped by a later release, is still a removal
+            // that setup must make.
+            let error = update(&installed, frozen_storage(&["files"]))
+                .await
+                .expect_err("removing an installed frozen resource still needs setup");
+            let cause = error.source.as_deref().expect("the refusal is the cause");
+            assert_eq!(cause.code, "DEPLOYMENT_SETUP_REQUIRED");
+            assert!(cause.message.contains("datalake"), "{}", cause.message);
         }
     }
 

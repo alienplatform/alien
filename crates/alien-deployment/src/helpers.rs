@@ -2398,14 +2398,21 @@ mod tests {
         state.resources.insert("api".to_string(), recorded.clone());
         let outcome = resume_unchanged_failed_resources(&mut state, &stack_with(same), |_| true)
             .expect("retry");
-        assert_eq!(outcome.retried, ["api"], "an unchanged refresh failure resumes");
+        assert_eq!(
+            outcome.retried,
+            ["api"],
+            "an unchanged refresh failure resumes"
+        );
 
         let (fixed, _) = failed_worker_with_deployer_secret("api:v2", "1");
         let mut state = StackState::new(Platform::Aws);
         state.resources.insert("api".to_string(), recorded);
         let outcome = resume_unchanged_failed_resources(&mut state, &stack_with(fixed), |_| true)
             .expect("retry");
-        assert!(outcome.retried.is_empty(), "a changed config is not re-applied as it was");
+        assert!(
+            outcome.retried.is_empty(),
+            "a changed config is not re-applied as it was"
+        );
         assert_eq!(state.resources["api"].status, ResourceStatus::RefreshFailed);
         assert_eq!(outcome.unresumed.len(), 1);
     }

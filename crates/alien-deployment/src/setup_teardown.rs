@@ -658,9 +658,9 @@ async fn teardown_setup_scaffolding(
         &mut runtime_metadata.gcp_sandbox_scaffolding,
     )
     .await
-        .context(ErrorData::StackExecutionFailed {
-            message: "Failed to delete setup scaffolding".to_string(),
-        })
+    .context(ErrorData::StackExecutionFailed {
+        message: "Failed to delete setup scaffolding".to_string(),
+    })
 }
 
 /// Records a failed setup teardown and reports the failure as persisted.
