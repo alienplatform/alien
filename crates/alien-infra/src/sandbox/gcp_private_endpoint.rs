@@ -448,20 +448,28 @@ mod tests {
                  resource.name == \"projects/proj/regions/us-central1/forwardingRules/{rule}\""
             )
         );
-        assert!(role.included_permissions.iter().all(endpoint_verb));
-        // What `run` and `delete` call, so a dropped verb fails here and not in teardown.
-        for verb in [
+        // Exactly what `step` and `delete` use on the address and rule: a dropped verb fails here
+        // instead of as a 403 in the customer's project, and an added one fails too.
+        let held: std::collections::BTreeSet<&str> = role
+            .included_permissions
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let needed = std::collections::BTreeSet::from([
+            "compute.addresses.create",
             "compute.addresses.createInternal",
+            "compute.addresses.get",
+            "compute.addresses.delete",
             "compute.addresses.deleteInternal",
+            "compute.addresses.use",
             "compute.addresses.useInternal",
+            "compute.forwardingRules.create",
+            "compute.forwardingRules.get",
+            "compute.forwardingRules.delete",
             "compute.forwardingRules.pscCreate",
             "compute.forwardingRules.pscDelete",
-        ] {
-            assert!(
-                role.included_permissions.contains(&verb.to_string()),
-                "{verb} missing from the endpoint grant"
-            );
-        }
+        ]);
+        assert_eq!(held, needed);
     }
 
     fn inputs() -> Inputs<'static> {

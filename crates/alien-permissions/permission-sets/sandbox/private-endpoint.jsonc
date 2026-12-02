@@ -28,11 +28,12 @@
         // `endsWith` (measured). For a Frozen sandbox, management already holds these sandbox
         // verbs project-wide through `sandbox/management`. For a Live sandbox nothing else grants
         // them (`sandbox/provision` holds no session verb) and its engine does not exist at setup,
-        // so no binding can name it: management can create and delete any sandbox in the project.
-        // The address and forwarding rule verbs are in the next grant, limited to the
-        // deployment's own endpoint.
+        // so no binding can name it: management can create, read, list and delete any sandbox in
+        // the project. The network reads and `use` verbs only let this deployment's own address
+        // and rule attach to a network. The address and forwarding rule verbs are in the next
+        // grant, limited to the deployment's own endpoint.
         "label": "register-sandbox-private-endpoint",
-        "description": "Project-wide: list engines and network attachments, create and delete sandboxes (never run code in them), use networks, create and delete Service Directory services.",
+        "description": "Project-wide: list engines, attachments; create, get, list, delete sandboxes (no execute); use networks; get operations; create, delete Service Directory services.",
         "grant": {
           "permissions": [
             "aiplatform.reasoningEngines.list",
