@@ -109,6 +109,13 @@ const FAIL_FAST_POD_REASONS: [&str; 5] = [
     "CreateContainerConfigError",
 ];
 
+/// Restarts a pod of the new revision needs before a rollout fails now, without waiting for its
+/// budget: the first restarts are ordinary start-up trouble (a database that is not up yet).
+const CRASH_LOOP_FAIL_FAST_RESTARTS: i32 = 3;
+/// How long a pod of the new revision may be unable to pull its image before the rollout fails
+/// now: registries have short outages that the pull's own back-off rides out.
+const IMAGE_PULL_FAIL_FAST_GRACE_SECS: i64 = 120;
+
 /// Whether an update wait that ran out of time, over a pod template that did not change, goes
 /// back to the refresh check (which looks again later) instead of failing the update. An update
 /// failure is never re-checked; a workload that is slowly recovering (waiting for a node, a slow
@@ -470,7 +477,7 @@ pub(crate) fn pod_waiting_reason(
             let name = pod.metadata.name.as_deref().unwrap_or("?");
             match waiting {
                 Some(reason) => Some(format!("pod {name} is waiting: {reason}")),
-                None => crash_loop_reason(pod, now_unix)
+                None => crash_loop_reason(pod, now_unix, CRASH_LOOP_MIN_RESTARTS)
                     .map(|why| format!("pod {name} {CRASH_LOOP_MARKER}: {why}"))
                     .or_else(|| {
                         unscheduled_reason(pod).map(|why| format!("pod {name} is Pending: {why}"))
@@ -482,13 +489,17 @@ pub(crate) fn pod_waiting_reason(
 /// A container that is not ready, has restarted repeatedly and last exited with an error: a
 /// crash loop seen between back-offs (Running or Terminated), e.g. "restarted 3 times, last
 /// exit code 1".
-fn crash_loop_reason(pod: &k8s_openapi::api::core::v1::Pod, now_unix: i64) -> Option<String> {
+fn crash_loop_reason(
+    pod: &k8s_openapi::api::core::v1::Pod,
+    now_unix: i64,
+    min_restarts: i32,
+) -> Option<String> {
     pod.status
         .as_ref()?
         .container_statuses
         .as_deref()?
         .iter()
-        .filter(|status| !status.ready && status.restart_count >= CRASH_LOOP_MIN_RESTARTS)
+        .filter(|status| !status.ready && status.restart_count >= min_restarts)
         .find_map(|status| {
             let terminated = status.last_state.as_ref()?.terminated.as_ref()?;
             let code = terminated.exit_code;
@@ -502,6 +513,131 @@ fn crash_loop_reason(pod: &k8s_openapi::api::core::v1::Pod, now_unix: i64) -> Op
                 )
             })
         })
+}
+
+/// The pod reason, from the pods of the new revision of a workload, that makes its rollout fail
+/// now: a crash loop of at least `CRASH_LOOP_FAIL_FAST_RESTARTS` restarts, an image that cannot be
+/// pulled for `IMAGE_PULL_FAIL_FAST_GRACE_SECS`, or a container whose configuration is rejected.
+/// Same wording as `pod_waiting_reason`, so the error reads like the one the time bound gives.
+pub(crate) fn pod_fail_fast_reason(
+    pods: &[k8s_openapi::api::core::v1::Pod],
+    now_unix: i64,
+) -> Option<String> {
+    pods.iter()
+        .filter(|pod| pod.metadata.deletion_timestamp.is_none())
+        .find_map(|pod| {
+            let name = pod.metadata.name.as_deref().unwrap_or("?");
+            if let Some(why) = crash_loop_reason(pod, now_unix, CRASH_LOOP_FAIL_FAST_RESTARTS) {
+                return Some(format!("pod {name} {CRASH_LOOP_MARKER}: {why}"));
+            }
+            let age_secs = pod
+                .metadata
+                .creation_timestamp
+                .as_ref()
+                .map(|created| now_unix - created.0.timestamp())
+                .unwrap_or(0);
+            let reason = pod
+                .status
+                .as_ref()?
+                .container_statuses
+                .as_deref()?
+                .iter()
+                .find_map(|status| status.state.as_ref()?.waiting.as_ref()?.reason.as_deref())?;
+            let fails = match reason {
+                "CreateContainerConfigError" => true,
+                "ImagePullBackOff" | "ErrImagePull" => age_secs >= IMAGE_PULL_FAIL_FAST_GRACE_SECS,
+                _ => false,
+            };
+            fails.then(|| format!("pod {name} is waiting: {reason}"))
+        })
+}
+
+/// The label that tells the pods of the workload's new revision from the old ones: a
+/// StatefulSet's `update_revision`, or the `pod-template-hash` of a Deployment's new ReplicaSet
+/// (the one whose revision the Deployment carries). None while Kubernetes has not observed the
+/// current spec, or when the revision cannot be read: then nothing fails early.
+pub(crate) async fn new_revision_label(
+    ctx: &ResourceControllerContext<'_>,
+    namespace: &str,
+    workload: &KubernetesWorkload,
+    selector: &std::collections::BTreeMap<String, String>,
+) -> Option<(&'static str, String)> {
+    match workload {
+        KubernetesWorkload::StatefulSet(statefulset) => {
+            let status = statefulset.status.as_ref()?;
+            (status.observed_generation.unwrap_or(0)
+                >= statefulset.metadata.generation.unwrap_or(1))
+            .then_some(())?;
+            Some(("controller-revision-hash", status.update_revision.clone()?))
+        }
+        KubernetesWorkload::Deployment(deployment) => {
+            let observed = deployment.status.as_ref()?.observed_generation.unwrap_or(0);
+            (observed >= deployment.metadata.generation.unwrap_or(1)).then_some(())?;
+            let revision = deployment
+                .metadata
+                .annotations
+                .as_ref()?
+                .get(DEPLOYMENT_REVISION_ANNOTATION)?;
+            let uid = deployment.metadata.uid.as_deref();
+            let client = ctx
+                .service_provider
+                .get_kubernetes_deployment_client(ctx.get_kubernetes_config().ok()?)
+                .await
+                .ok()?;
+            let replica_sets = client
+                .list_replicasets(namespace, Some(label_selector(selector)))
+                .await
+                .ok()?;
+            replica_sets.items.iter().find_map(|replica_set| {
+                let owned = replica_set
+                    .metadata
+                    .owner_references
+                    .iter()
+                    .flatten()
+                    .any(|owner| {
+                        owner.controller == Some(true)
+                            && owner.kind == "Deployment"
+                            && uid.is_none_or(|uid| owner.uid == uid)
+                    });
+                let annotations = replica_set.metadata.annotations.as_ref()?;
+                (owned && annotations.get(DEPLOYMENT_REVISION_ANNOTATION) == Some(revision))
+                    .then_some(())?;
+                let hash = replica_set
+                    .metadata
+                    .labels
+                    .as_ref()?
+                    .get("pod-template-hash")?;
+                Some(("pod-template-hash", hash.clone()))
+            })
+        }
+        _ => None,
+    }
+}
+
+const DEPLOYMENT_REVISION_ANNOTATION: &str = "deployment.kubernetes.io/revision";
+
+/// Checks the pods of the new revision of a workload for a failure that waiting will not clear
+/// (see `pod_fail_fast_reason`). Old pods never count. Best effort: a read that fails is no
+/// failure.
+pub(crate) async fn new_revision_fail_fast_reason(
+    ctx: &ResourceControllerContext<'_>,
+    namespace: &str,
+    workload: Option<&KubernetesWorkload>,
+    selector: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    let (key, value) = new_revision_label(ctx, namespace, workload?, selector).await?;
+    let mut selector = selector.clone();
+    selector.insert(key.to_string(), value);
+    let client = ctx
+        .service_provider
+        .get_kubernetes_pod_client(ctx.get_kubernetes_config().ok()?)
+        .await
+        .ok()?;
+    let pods = client
+        .list_pods(namespace, Some(label_selector(&selector)), None)
+        .await
+        .ok()?;
+    pod_fail_fast_reason(&pods.items, Utc::now().timestamp())
 }
 
 /// Why the scheduler has not placed a pod, from its `PodScheduled` condition, such as

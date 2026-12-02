@@ -20,12 +20,13 @@ use crate::kubernetes_public_endpoint::{
 };
 use crate::kubernetes_workload_heartbeat::{
     assess_rollout, deployment_has_ready_replicas, deployment_rollout_complete,
-    emit_kubernetes_workload_heartbeat, label_selector, last_poll, readiness_holds, recovery_check,
-    recovery_restart_free, rollout_budget_exhausted, rollout_timeout_message,
-    stalled_rollout_message, statefulset_has_ready_replicas, unchanged_update_rechecks,
-    update_wait_max_polls, workload_fully_ready, workload_pod_reason, KubernetesWorkload,
-    KubernetesWorkloadDataKind, KubernetesWorkloadHeartbeatInput, NotReadyObservations, ReadyHold,
-    RolloutWait, RolloutWatch, KUBERNETES_WORKLOAD_READY_MAX_POLLS,
+    emit_kubernetes_workload_heartbeat, label_selector, last_poll, new_revision_fail_fast_reason,
+    readiness_holds, recovery_check, recovery_restart_free, rollout_budget_exhausted,
+    rollout_timeout_message, stalled_rollout_message, statefulset_has_ready_replicas,
+    unchanged_update_rechecks, update_wait_max_polls, workload_fully_ready, workload_pod_reason,
+    KubernetesWorkload, KubernetesWorkloadDataKind, KubernetesWorkloadHeartbeatInput,
+    NotReadyObservations, ReadyHold, RolloutWait, RolloutWatch,
+    KUBERNETES_WORKLOAD_READY_MAX_POLLS,
 };
 use alien_client_core::ErrorData as CloudClientErrorData;
 use alien_core::{
@@ -772,6 +773,7 @@ impl KubernetesContainerController {
             .await?;
 
         let mut template = None;
+        let mut observed_workload = None;
         // Check workload status (different API for Deployment vs StatefulSet)
         let (ready_replicas, replicas, healthy) = if self.is_stateful {
             match deployment_client
@@ -782,6 +784,7 @@ impl KubernetesContainerController {
                     self.replace_obsolete_unready_pod(&statefulset, config, namespace, ctx)
                         .await?;
                     template = statefulset.spec.as_ref().map(|spec| spec.template.clone());
+                    observed_workload = Some(KubernetesWorkload::StatefulSet(statefulset.clone()));
 
                     if let Some(status) = &statefulset.status {
                         (
@@ -831,6 +834,7 @@ impl KubernetesContainerController {
                 Ok(deployment) => {
                     self.workload_failure = deployment_failure_progress(&deployment);
                     template = deployment.spec.as_ref().map(|spec| spec.template.clone());
+                    observed_workload = Some(KubernetesWorkload::Deployment(deployment.clone()));
                     if let Some(status) = &deployment.status {
                         (
                             status.ready_replicas,
@@ -922,15 +926,26 @@ impl KubernetesContainerController {
             .or(restricted_hint)
             .or(self.workload_failure.take());
 
-        if last_poll(
-            self._internal_stay_count,
-            KUBERNETES_WORKLOAD_READY_MAX_POLLS,
-        ) {
+        // Pods of the workload that fail for good (a crash loop, an image that cannot be pulled)
+        // end the wait now; the rest of the budget is for rollouts that are slow but healthy.
+        let selector = self.workload_labels(ctx, &config.id, self.build_labels(workload_name));
+        let fail_fast =
+            new_revision_fail_fast_reason(ctx, namespace, observed_workload.as_ref(), &selector)
+                .await;
+        if fail_fast.is_some()
+            || last_poll(
+                self._internal_stay_count,
+                KUBERNETES_WORKLOAD_READY_MAX_POLLS,
+            )
+        {
             self.ready_hold.reset();
-            let selector = self.workload_labels(ctx, &config.id, self.build_labels(workload_name));
-            let pod_reason =
-                workload_pod_reason(ctx, namespace, &selector, self.workload_failure.as_deref())
-                    .await;
+            let pod_reason = match fail_fast {
+                Some(reason) => Some(reason),
+                None => {
+                    workload_pod_reason(ctx, namespace, &selector, self.workload_failure.as_deref())
+                        .await
+                }
+            };
             return Err(rollout_budget_exhausted(AlienError::new(
                 ErrorData::WorkloadNotReady {
                     resource_id: config.id.clone(),
@@ -1793,6 +1808,7 @@ impl KubernetesContainerController {
 
         let desired_replicas = config.replicas.unwrap_or(1) as i32;
         let mut template = None;
+        let mut observed_workload = None;
         let (ready_replicas, replicas, rollout_complete) = if self.is_stateful {
             match deployment_client
                 .get_statefulset(namespace, workload_name)
@@ -1800,6 +1816,7 @@ impl KubernetesContainerController {
             {
                 Ok(statefulset) => {
                     template = statefulset.spec.as_ref().map(|spec| spec.template.clone());
+                    observed_workload = Some(KubernetesWorkload::StatefulSet(statefulset.clone()));
                     let ready = statefulset
                         .status
                         .as_ref()
@@ -1833,6 +1850,7 @@ impl KubernetesContainerController {
                 Ok(deployment) => {
                     self.workload_failure = deployment_failure_progress(&deployment);
                     template = deployment.spec.as_ref().map(|spec| spec.template.clone());
+                    observed_workload = Some(KubernetesWorkload::Deployment(deployment.clone()));
                     let ready = deployment
                         .status
                         .as_ref()
@@ -1913,12 +1931,21 @@ impl KubernetesContainerController {
             .or(self.workload_failure.take());
 
         let max_polls = update_wait_max_polls(self.update_template_unchanged);
-        if last_poll(self._internal_stay_count, max_polls) {
+        // Pods of the new revision that fail for good (a crash loop, an image that cannot be
+        // pulled) end the wait now, through the same failure as the time bound. Old pods never
+        // fail an update. The rest of the budget is for rollouts that are slow but healthy.
+        let fail_fast =
+            new_revision_fail_fast_reason(ctx, namespace, observed_workload.as_ref(), &selector)
+                .await;
+        if fail_fast.is_some() || last_poll(self._internal_stay_count, max_polls) {
             self.ready_hold.reset();
-            let selector = self.workload_labels(ctx, &config.id, self.build_labels(workload_name));
-            let pod_reason =
-                workload_pod_reason(ctx, namespace, &selector, self.workload_failure.as_deref())
-                    .await;
+            let pod_reason = match fail_fast {
+                Some(reason) => Some(reason),
+                None => {
+                    workload_pod_reason(ctx, namespace, &selector, self.workload_failure.as_deref())
+                        .await
+                }
+            };
             let timeout_message = rollout_timeout_message(
                 if self.is_stateful {
                     "StatefulSet"
@@ -4407,9 +4434,10 @@ mod tests {
                 }));
             });
             // A not-ready period is active, as after a failed health check.
-            controller.not_ready = crate::kubernetes_workload_heartbeat::NotReadyObservations::since(
-                chrono::Utc::now().timestamp() - 5,
-            );
+            controller.not_ready =
+                crate::kubernetes_workload_heartbeat::NotReadyObservations::since(
+                    chrono::Utc::now().timestamp() - 5,
+                );
             let result = controller.step(&ctx).await;
             assert!(result.is_ok(), "{result:?}");
             assert_eq!(
@@ -4543,6 +4571,249 @@ mod tests {
                 let restored: KubernetesContainerController =
                     serde_json::from_value(serde_json::to_value(&controller).unwrap()).unwrap();
                 assert_eq!(ResourceController::get_progress(&restored), Some(expected));
+            }
+        }
+    }
+
+    /// A pod of the workload for the fail-fast tests: `waiting` is the container's waiting
+    /// reason, `restarts` its restart count (the last exit code is 1 when it restarted).
+    fn fail_fast_test_pod(
+        name: &str,
+        labels: serde_json::Value,
+        age_secs: i64,
+        waiting: &str,
+        restarts: i32,
+    ) -> serde_json::Value {
+        let now = chrono::Utc::now();
+        let stamp = |secs: i64| (now - chrono::Duration::seconds(secs)).to_rfc3339();
+        let mut status = serde_json::json!({
+            "name":"web","ready":false,"restartCount":restarts,"image":"web:1","imageID":"",
+            "state":{"waiting":{"reason":waiting}}
+        });
+        if restarts > 0 {
+            status["lastState"] = serde_json::json!({"terminated":{
+                "exitCode":1,"finishedAt":stamp(5),"startedAt":stamp(10)}});
+        }
+        serde_json::json!({
+            "metadata":{"name":name,"labels":labels,"creationTimestamp":stamp(age_secs)},
+            "status":{"phase":"Running","containerStatuses":[status]}
+        })
+    }
+
+    /// A rollout with old pods and new pods: does the wait fail now (before its budget), and
+    /// does it read only the pods of the new revision?
+    #[tokio::test]
+    async fn rollouts_fail_now_on_new_pods_that_will_not_recover_and_wait_otherwise() {
+        const CRASH: &str = "CrashLoopBackOff";
+        // (case, new pods, old pods, expected reason fragment when the wait fails now)
+        for updating in [true, false] {
+            for stateful in [false, true] {
+                let (label, new_value, old_value) = if stateful {
+                    ("controller-revision-hash", "web-2", "web-1")
+                } else {
+                    ("pod-template-hash", "new", "old")
+                };
+                let new_labels = serde_json::json!({ label: new_value });
+                let old_labels = serde_json::json!({ label: old_value });
+                let cases = [
+                    (
+                        "new pod crash-looping with 3 restarts",
+                        vec![fail_fast_test_pod(
+                            "web-new",
+                            new_labels.clone(),
+                            300,
+                            CRASH,
+                            3,
+                        )],
+                        vec![],
+                        Some("pod web-new is crash-looping: restarted 3 times, last exit code 1"),
+                    ),
+                    (
+                        "new pod with 2 restarts is still starting up",
+                        vec![fail_fast_test_pod(
+                            "web-new",
+                            new_labels.clone(),
+                            300,
+                            CRASH,
+                            2,
+                        )],
+                        vec![],
+                        None,
+                    ),
+                    (
+                        "old pod crash-looping never fails the update",
+                        vec![fail_fast_test_pod(
+                            "web-new",
+                            new_labels.clone(),
+                            30,
+                            "ContainerCreating",
+                            0,
+                        )],
+                        vec![fail_fast_test_pod(
+                            "web-old",
+                            old_labels.clone(),
+                            900,
+                            CRASH,
+                            11,
+                        )],
+                        None,
+                    ),
+                    (
+                        "image pull back-off inside the grace period",
+                        vec![fail_fast_test_pod(
+                            "web-new",
+                            new_labels.clone(),
+                            60,
+                            "ImagePullBackOff",
+                            0,
+                        )],
+                        vec![],
+                        None,
+                    ),
+                    (
+                        "image pull back-off after the grace period",
+                        vec![fail_fast_test_pod(
+                            "web-new",
+                            new_labels.clone(),
+                            180,
+                            "ImagePullBackOff",
+                            0,
+                        )],
+                        vec![],
+                        Some("pod web-new is waiting: ImagePullBackOff"),
+                    ),
+                    (
+                        "container config error",
+                        vec![fail_fast_test_pod(
+                            "web-new",
+                            new_labels.clone(),
+                            10,
+                            "CreateContainerConfigError",
+                            0,
+                        )],
+                        vec![],
+                        Some("pod web-new is waiting: CreateContainerConfigError"),
+                    ),
+                    (
+                        "slow but healthy rollout",
+                        vec![fail_fast_test_pod(
+                            "web-new",
+                            new_labels.clone(),
+                            600,
+                            "ContainerCreating",
+                            0,
+                        )],
+                        vec![],
+                        None,
+                    ),
+                ];
+                for (case, new_pods, old_pods, expected) in cases {
+                    let server = httpmock::MockServer::start_async().await;
+                    let (kind, collection) = if stateful {
+                        ("StatefulSet", "statefulsets")
+                    } else {
+                        ("Deployment", "deployments")
+                    };
+                    let mut status = serde_json::json!({"replicas":2,"updatedReplicas":1,"readyReplicas":1,
+                        "observedGeneration":3,
+                        "conditions":[{"type":"Progressing","status":"True","reason":"ReplicaSetUpdated"}]});
+                    if stateful {
+                        status["currentRevision"] = "web-1".into();
+                        status["updateRevision"] = "web-2".into();
+                    }
+                    server.mock(|when, then| {
+                        when.method(httpmock::Method::GET).path(format!("/apis/apps/v1/namespaces/test-ns/{collection}/web"));
+                        then.status(200).json_body(serde_json::json!({
+                            "apiVersion":"apps/v1", "kind":kind,
+                            "metadata":{"name":"web","uid":"web-uid","generation":3,
+                                "annotations":{"deployment.kubernetes.io/revision":"2"}},
+                            "spec":{"replicas":2,"selector":{"matchLabels":{"app":"web"}},"template":{"spec":{"containers":[]}}},
+                            "status":status
+                        }));
+                    });
+                    let owner = serde_json::json!([{"apiVersion":"apps/v1","kind":"Deployment","name":"web","uid":"web-uid","controller":true}]);
+                    server.mock(|when, then| {
+                        when.method(httpmock::Method::GET).path("/apis/apps/v1/namespaces/test-ns/replicasets");
+                        then.status(200).json_body(serde_json::json!({
+                            "apiVersion":"apps/v1","kind":"ReplicaSetList","metadata":{},
+                            "items":[
+                                {"metadata":{"name":"web-old","labels":{"pod-template-hash":"old"},
+                                    "annotations":{"deployment.kubernetes.io/revision":"1"},"ownerReferences":owner},
+                                 "spec":{"selector":{}}},
+                                {"metadata":{"name":"web-new","labels":{"pod-template-hash":"new"},
+                                    "annotations":{"deployment.kubernetes.io/revision":"2"},"ownerReferences":owner},
+                                 "spec":{"selector":{}}}
+                            ]
+                        }));
+                    });
+                    // Pods of the new revision are listed by their revision label; any other
+                    // listing sees the old pods too.
+                    server.mock(|when, then| {
+                        when.method(httpmock::Method::GET)
+                            .path("/api/v1/namespaces/test-ns/pods")
+                            .matches(|req| {
+                                req.query_params.iter().flatten().any(|(key, value)| {
+                                    key == "labelSelector"
+                                        && value.split(',').any(|part| {
+                                            part == "pod-template-hash=new"
+                                                || part == "controller-revision-hash=web-2"
+                                        })
+                                })
+                            });
+                        then.status(200).json_body(serde_json::json!({
+                            "apiVersion":"v1","kind":"PodList","metadata":{},"items":new_pods}));
+                    });
+                    let all: Vec<_> = new_pods.iter().chain(old_pods.iter()).cloned().collect();
+                    server.mock(|when, then| {
+                        when.method(httpmock::Method::GET)
+                            .path("/api/v1/namespaces/test-ns/pods");
+                        then.status(200).json_body(serde_json::json!({
+                            "apiVersion":"v1","kind":"PodList","metadata":{},"items":all}));
+                    });
+                    server.mock(|when, then| {
+                        when.method(httpmock::Method::GET)
+                            .path("/api/v1/namespaces/test-ns/events");
+                        then.status(200).json_body(serde_json::json!({
+                            "apiVersion":"v1","kind":"EventList","metadata":{},"items":[]}));
+                    });
+                    let mut config = manifest_test_container(&[], stateful);
+                    config.replicas = Some(2);
+                    let harness = KubernetesManifestTestHarness::new(Resource::new(config), vec![]);
+                    let mut ctx = harness.ctx();
+                    point_at(&mut ctx, &server);
+                    let mut controller = manifest_test_controller();
+                    controller.is_stateful = stateful;
+                    controller.update_generation = Some(3);
+                    // First poll of a 30 minute budget.
+                    let result = if updating {
+                        controller.waiting_for_update(&ctx).await
+                    } else {
+                        controller.waiting_for_workload(&ctx).await
+                    };
+                    let name = format!("{kind} updating={updating}: {case}");
+                    match expected {
+                        Some(fragment) => {
+                            let error = result.expect_err(&name);
+                            assert_eq!(error.code, "WORKLOAD_NOT_READY", "{name}");
+                            assert!(!error.retryable, "{name}");
+                            assert!(
+                                error.message.contains(fragment),
+                                "{name}: {}",
+                                error.message
+                            );
+                            assert!(
+                                error.message.contains("rolling out")
+                                    && error.message.contains("pod web-new"),
+                                "{name}: {}",
+                                error.message
+                            );
+                        }
+                        None => assert!(
+                            matches!(result, Ok(KubernetesContainerHandlerAction::Stay { .. })),
+                            "{name}: {result:?}"
+                        ),
+                    }
+                }
             }
         }
     }
