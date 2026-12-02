@@ -449,9 +449,19 @@ mod tests {
             )
         );
         assert!(role.included_permissions.iter().all(endpoint_verb));
-        assert!(role
-            .included_permissions
-            .contains(&"compute.forwardingRules.pscCreate".to_string()));
+        // What `run` and `delete` call, so a dropped verb fails here and not in teardown.
+        for verb in [
+            "compute.addresses.createInternal",
+            "compute.addresses.deleteInternal",
+            "compute.addresses.useInternal",
+            "compute.forwardingRules.pscCreate",
+            "compute.forwardingRules.pscDelete",
+        ] {
+            assert!(
+                role.included_permissions.contains(&verb.to_string()),
+                "{verb} missing from the endpoint grant"
+            );
+        }
     }
 
     fn inputs() -> Inputs<'static> {

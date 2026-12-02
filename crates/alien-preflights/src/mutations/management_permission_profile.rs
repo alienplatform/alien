@@ -767,9 +767,10 @@ pub(crate) fn generate_auto_management_profile(
 
     // The template controller creates the private endpoint Google Cloud `internet` sandboxes are
     // reached through, whether a direct setup runs it or the manager does after a Terraform setup.
-    // Stack-wide, because the endpoint does not exist at setup time: the set names the endpoint's
-    // address and rule by the stack prefix in a condition. Only a stack with such a sandbox gets
-    // it, so no other stack's management role changes.
+    // Stack-wide, because the endpoint does not exist at setup time. The set limits its address
+    // and forwarding rule verbs to the endpoint's names by a condition; its sandbox, network and
+    // Service Directory verbs cover the whole project (see the set). Only a stack with such a
+    // sandbox gets it, so no other stack's management role changes.
     if platform == Platform::Gcp && alien_core::sandbox_egress::has_internet_sandbox(stack) {
         permission_set_ids.insert(GCP_SANDBOX_PRIVATE_ENDPOINT.to_string());
     }
