@@ -3232,7 +3232,12 @@ mod tests {
             .returning(move |_| Ok(compute.clone()));
         // The stack also has an `internet` sandbox, so management may read the placement.
         let mut executor = SingleControllerExecutor::builder()
-            .resource(sandbox_with(SandboxEgress::None, "ubuntu:24.04", None, None))
+            .resource(sandbox_with(
+                SandboxEgress::None,
+                "ubuntu:24.04",
+                None,
+                None,
+            ))
             .controller(GcpAgentPlatformTemplateController::default())
             .platform(Platform::Gcp)
             .service_provider(Arc::new(provider))
