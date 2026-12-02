@@ -341,7 +341,7 @@ jobs:
   # them. 
   publish-npm:
     needs: [resolve, qualify]
-    if: ${{ always() && needs.resolve.result == 'success' && (needs.qualify.result == 'success' || needs.resolve.outputs.reuse == 'true') }}
+    if: ${{ always() && github.ref == 'refs/heads/main' && needs.resolve.result == 'success' &&(needs.qualify.result == 'success' || needs.resolve.outputs.reuse == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment:
@@ -445,7 +445,31 @@ jobs:
       AXIOM_CI_API_KEY: ${{ secrets.AXIOM_CI_API_KEY }}
       CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
 
+  # A dev publish ships only a commit that is on main, never one from another branch.
+  check-dev-source:
+    if: ${{ inputs.channel == 'dev' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require source_ref to be an ancestor of main
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          [[ "$SOURCE_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::source_ref must be a 40-character SHA"; exit 1; }
+          git merge-base --is-ancestor "$SOURCE_REF" origin/main || {
+            echo "::error::${SOURCE_REF} is not an ancestor of main; dev publishes ship main commits only"
+            exit 1
+          }
+
   publish-npm-dev:
+    needs: [check-dev-source]
     if: ${{ inputs.channel == 'dev' }}
     uses: ./.github/workflows/publish-npm-dev.yml
     with:
