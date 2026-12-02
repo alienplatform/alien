@@ -26,10 +26,10 @@
         // this path: create and delete stayed denied for over 8 minutes under a condition naming
         // the namespace and service with the project number, with the project id, and by
         // `endsWith` (measured). For a Frozen sandbox, management already holds these sandbox
-        // verbs project-wide through `sandbox/management`. For a Live sandbox nothing else grants
-        // them (`sandbox/provision` holds no session verb) and its engine does not exist at setup,
-        // so no binding can name it: management can create, read, list and delete any sandbox in
-        // the project. `networks.use` and `subnetworks.use` cover every network and subnet in the
+        // verbs project-wide through `sandbox/management`. For a Live sandbox this set is where
+        // they come from (`sandbox/provision` holds no session verb), and they are project-wide
+        // because its engine does not exist at setup, so no binding can name it.
+        // `networks.use` and `subnetworks.use` cover every network and subnet in the
         // project, but the only resources this set creates with them are the address and rule in
         // the next grant, limited to the deployment's own names. The attachment and operation
         // reads cover the whole project.
