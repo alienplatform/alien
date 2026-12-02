@@ -781,6 +781,36 @@ async fn teardown_without_a_setup_record_makes_no_iam_call_for_a_package_install
     assert_eq!(executor.status(), ResourceStatus::Deleted);
 }
 
+/// The manager's runtime cleanup deletes a direct-setup sandbox and leaves what setup placed:
+/// no engine IAM policy read, no service account call. The grants go with the engine; under
+/// manual setup management the engine's delete in setup teardown removes the signer. The mocks
+/// hold no IAM or engine-policy expectation, so any such call fails the test.
+#[tokio::test]
+async fn the_managers_teardown_leaves_the_engine_grants_and_signer() {
+    let mut platform = MockAgentPlatformApi::new();
+    platform.expect_delete_template().returning(|_, _| Ok(()));
+    let mut controller = GcpAgentPlatformTemplateController::mock_ready("eng", "tpl");
+    controller.engine_setup.signer_created =
+        Some(format!("signer@{PROJECT}.iam.gserviceaccount.com"));
+    controller.engine_setup.engine_grants = vec![(
+        "projects/p/roles/sandbox_execute".to_string(),
+        format!("serviceAccount:{WORKLOAD}"),
+    )];
+    let mut executor = executor_seeded_as(
+        InitialSetupAuthority::ImportedHandoff,
+        MockIamApi::new(),
+        platform,
+        false,
+        false,
+        false,
+        controller,
+    )
+    .await;
+    executor.delete().expect("delete is accepted");
+    executor.run_until_terminal().await.expect("delete runs");
+    assert_eq!(executor.status(), ResourceStatus::Deleted);
+}
+
 /// A signer delete that fails (not a 404) fails the delete and keeps the record, so a retry
 /// removes the signer instead of forgetting it.
 #[tokio::test]
