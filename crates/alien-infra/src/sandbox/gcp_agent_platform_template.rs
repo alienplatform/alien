@@ -1158,6 +1158,26 @@ impl GcpAgentPlatformTemplateController {
         self.allow_egress = Some(served_internet_access(&template));
         self.egress = Some(config.egress.clone());
 
+        // The gateway learns links on every heartbeat, as on Azure: a linked Container's load
+        // balancer address can arrive after this sandbox is Running (links are not
+        // dependencies), and a link added or removed in an update must reach both the binding
+        // and the configuration. Only the owner writes the configuration, and an unchanged one
+        // writes nothing.
+        if let (true, Some(alien_core::bindings::SandboxEgressBinding::Gateway(gateway))) =
+            (uses_gateway_path(config), self.egress_gateway.as_mut())
+        {
+            gateway.links =
+                alien_core::sandbox_links::cluster_link_bindings(ctx.desired_stack, config);
+            super::gcp_egress::publish_config(
+                ctx,
+                self.egress_gateway.as_ref(),
+                self.egress_public_key.as_ref(),
+                &mut self.egress_config_digest,
+                &mut self.egress_replica_secret_ready,
+            )
+            .await?;
+        }
+
         ctx.emit_heartbeat(alien_core::ResourceHeartbeat {
             deployment_id: None,
             resource_id: config.id.clone(),

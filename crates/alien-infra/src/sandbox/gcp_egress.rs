@@ -146,9 +146,7 @@ pub(super) async fn initialize_key(
         },
         kid: key.kid.clone(),
         admin_ca_pem: None,
-        // Links are refused on Google Cloud at plan time (`sandbox_links::platform_refusal`)
-        // while its internet sandboxes are not available; the change that allows them fills this.
-        links: std::collections::BTreeMap::new(),
+        links: alien_core::sandbox_links::cluster_link_bindings(ctx.desired_stack, config),
         replicas: Some(SandboxEgressReplicas {
             dns: String::new(),
             addresses: network.gateway_ips.clone(),
@@ -182,17 +180,28 @@ pub(super) async fn publish_config(
             ))
         }
     };
-    // No private ranges: they only place link targets, and Google Cloud refuses links for now.
     egress::publish_azure_config(
         ctx,
         key,
         &network.vpc_cidrs,
-        &[],
+        &link_ranges(&network),
         &network.gateway_ips,
         published,
         replica_secret_ready,
     )
     .await
+}
+
+/// Where a linked container's address may lie: a linked container's internal load balancer
+/// takes its address from the workload subnet, the VPC range that is neither the attachment's
+/// nor the gateway's.
+fn link_ranges(network: &GcpSandboxNetwork) -> Vec<String> {
+    network
+        .vpc_cidrs
+        .iter()
+        .filter(|range| **range != network.attachment_cidr && **range != network.gateway_cidr)
+        .cloned()
+        .collect()
 }
 
 /// The addresses the agent's proxy dials: each gateway VM on the proxy port setup recorded.
@@ -224,6 +233,25 @@ mod tests {
             proxy_replicas(&network),
             vec!["192.168.251.10:2222", "192.168.251.11:2222"]
         );
+    }
+
+    /// The gateway admits a linked container's address only from the workload subnet, never
+    /// from the attachment or gateway ranges.
+    #[test]
+    fn links_are_placed_only_in_the_workload_subnet() {
+        let network = GcpSandboxNetwork {
+            network_attachment: "a".into(),
+            attachment_cidr: "192.168.250.0/28".into(),
+            gateway_cidr: "192.168.251.0/27".into(),
+            gateway_ips: vec!["192.168.251.10".into(), "192.168.251.11".into()],
+            proxy_port: 2222,
+            vpc_cidrs: vec![
+                "100.64.0.0/16".into(),
+                "192.168.250.0/28".into(),
+                "192.168.251.0/27".into(),
+            ],
+        };
+        assert_eq!(link_ranges(&network), vec!["100.64.0.0/16".to_string()]);
     }
 }
 

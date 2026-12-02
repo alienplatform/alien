@@ -204,14 +204,13 @@ pub fn internal_ports(stack: &crate::Stack, id: &str) -> Result<Vec<u16>, String
 /// Why `platform` cannot route a sandbox's gateway to a linked service, if it cannot.
 pub fn platform_refusal(platform: crate::Platform) -> Option<&'static str> {
     match platform {
-        // Azure fronts each linked container with an internal load balancer; links ship with
-        // the gateway image that serves them, as Azure internet sandboxes do.
+        // Azure and Google Cloud front each linked container with an internal load balancer;
+        // links ship with the gateway image that serves them, as internet sandboxes do.
         crate::Platform::Aws
         | crate::Platform::Kubernetes
         | crate::Platform::Local
-        | crate::Platform::Azure => None,
-        // Google Cloud has no route from the gateway to a linked container yet.
-        crate::Platform::Gcp => Some("links are not available on Google Cloud yet"),
+        | crate::Platform::Azure
+        | crate::Platform::Gcp => None,
         _ => Some("links are not available on this platform"),
     }
 }
@@ -242,6 +241,39 @@ pub fn azure_link_refusal(stack: &crate::Stack, id: &str) -> Option<String> {
              balancer forwards one host port"
                 .into(),
         );
+    }
+    None
+}
+
+/// Most ports a linked container may declare on Google Cloud: its internal passthrough load
+/// balancer forwards the declared ports themselves, and a forwarding rule lists at most five.
+pub const GCP_MAX_LINK_PORTS: usize = 5;
+
+/// Why Google Cloud cannot front the linked container `id` with an internal load balancer, if
+/// it cannot. The compute cluster registers a container's replicas with one load balancer, so
+/// the container must have no public endpoint (which already uses it), and the internal load
+/// balancer forwards at most [`GCP_MAX_LINK_PORTS`] ports.
+pub fn gcp_link_refusal(stack: &crate::Stack, id: &str) -> Option<String> {
+    let container = stack
+        .resources
+        .get(id)?
+        .config
+        .downcast_ref::<crate::Container>()?;
+    if !container.public_endpoints.is_empty() {
+        return Some(
+            "on Google Cloud a linked container cannot also have a public endpoint: its replicas \
+             join one load balancer, which the public endpoint already uses"
+                .into(),
+        );
+    }
+    if container
+        .internal_ports()
+        .is_ok_and(|ports| ports.len() > GCP_MAX_LINK_PORTS)
+    {
+        return Some(format!(
+            "on Google Cloud a linked container may declare at most {GCP_MAX_LINK_PORTS} ports: \
+             its internal load balancer forwards each one"
+        ));
     }
     None
 }
@@ -297,10 +329,13 @@ pub fn validate_sandbox_links(
                 link.id
             ));
         }
-        if platform == crate::Platform::Azure {
-            if let Some(reason) = azure_link_refusal(stack, &link.id) {
-                return Err(format!("link '{}': {reason}", link.id));
-            }
+        let refusal = match platform {
+            crate::Platform::Azure => azure_link_refusal(stack, &link.id),
+            crate::Platform::Gcp => gcp_link_refusal(stack, &link.id),
+            _ => None,
+        };
+        if let Some(reason) = refusal {
+            return Err(format!("link '{}': {reason}", link.id));
         }
     }
     Ok(())
@@ -650,7 +685,7 @@ mod builder_tests {
 
 #[cfg(test)]
 mod azure_tests {
-    use super::azure_link_refusal;
+    use super::{azure_link_refusal, gcp_link_refusal};
     use crate::{
         Container, ContainerCode, ExposeProtocol, PublicEndpoint, ResourceLifecycle, ResourceSpec,
         Stack,
@@ -700,6 +735,30 @@ mod azure_tests {
             .unwrap()
             .contains("exactly one port"));
         assert!(azure_link_refusal(&stack, "web")
+            .unwrap()
+            .contains("public endpoint"));
+    }
+
+    #[test]
+    fn gcp_links_a_container_of_up_to_five_ports_without_a_public_endpoint() {
+        let stack = Stack::new("s".into())
+            .add(container("api", &[8080], false), ResourceLifecycle::Live)
+            .add(
+                container("five", &[8080, 8081, 8082, 8083, 8084], false),
+                ResourceLifecycle::Live,
+            )
+            .add(
+                container("six", &[8080, 8081, 8082, 8083, 8084, 8085], false),
+                ResourceLifecycle::Live,
+            )
+            .add(container("web", &[8080], true), ResourceLifecycle::Live)
+            .build();
+        assert_eq!(gcp_link_refusal(&stack, "api"), None);
+        assert_eq!(gcp_link_refusal(&stack, "five"), None);
+        assert!(gcp_link_refusal(&stack, "six")
+            .unwrap()
+            .contains("at most 5 ports"));
+        assert!(gcp_link_refusal(&stack, "web")
             .unwrap()
             .contains("public endpoint"));
     }

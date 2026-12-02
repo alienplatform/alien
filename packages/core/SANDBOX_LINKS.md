@@ -94,7 +94,7 @@ commands do not receive their bindings.
 | Kubernetes | supported | The Service's cluster name, within the cluster's Service range. The gateway's NetworkPolicy opens only the linked pods and ports. |
 | AWS | supported | The container's overlay name `<id>.svc`, within the compute cluster's overlay range. Only the gateway gets a path to the linked container's ports. |
 | Local (`alien dev`) | supported | `<id>.svc` on the local deployment network (see below). |
-| Google Cloud | not available yet | Planning refuses links with this reason. |
+| Google Cloud | supported | The linked container gets an internal passthrough load balancer with a static address in the deployment's workload subnet, and the gateway reaches the service at that one address. The compute cluster admits only the gateway's subnet (and Google's health checks) on the linked ports. |
 | Azure | supported | The linked container gets an internal load balancer with a static private address in the deployment's private subnet, and the gateway reaches the service at that one address. |
 
 Planning also refuses links while the deployment installs a gateway image that predates them.
@@ -132,6 +132,18 @@ These limits apply on Azure:
 - Inside the deployment's own virtual network, the linked container's host port is reachable
   like that of any load-balanced container. Deployments with internet sandboxes refuse
   virtual network peering, and sandboxes reach the container only through the gateway.
+
+### Google Cloud
+
+These limits apply on Google Cloud:
+
+- A linked container has no public endpoint and at most 5 ports: its replicas join one load
+  balancer, and the internal load balancer forwards each declared port itself. Planning refuses
+  other containers with the reason.
+- The load balancer forwards the declared ports unchanged, so one machine runs at most one
+  replica of a linked container.
+- Removing the last link stops the gateway from reaching the container on the next heartbeat.
+  The idle internal load balancer stays until the container is replaced.
 
 ### Local development
 

@@ -503,6 +503,10 @@ fn management_profile_contains(
 /// `internet` sandboxes.
 pub(crate) const GCP_SANDBOX_PRIVATE_ENDPOINT: &str = "sandbox/private-endpoint";
 
+/// The set the Google Cloud container controller manages a linked container's internal load
+/// balancer with.
+pub(crate) const GCP_CONTAINER_LINK_LOAD_BALANCER: &str = "container/link-load-balancer";
+
 /// Generates the default management permission profile from resource ownership
 /// and feature settings.
 pub(crate) fn generate_auto_management_profile(
@@ -773,6 +777,15 @@ pub(crate) fn generate_auto_management_profile(
     // sandbox gets it, so no other stack's management role changes.
     if platform == Platform::Gcp && alien_core::sandbox_egress::has_internet_sandbox(stack) {
         permission_set_ids.insert(GCP_SANDBOX_PRIVATE_ENDPOINT.to_string());
+    }
+
+    // The container controller puts an internal load balancer in front of a container a sandbox
+    // links, after setup, so the grant is stack-wide; its names are limited to the deployment's
+    // prefix by a condition (see the set). Only a stack with such a link gets it.
+    if platform == Platform::Gcp
+        && !alien_core::sandbox_links::gateway_link_targets(stack).is_empty()
+    {
+        permission_set_ids.insert(GCP_CONTAINER_LINK_LOAD_BALANCER.to_string());
     }
 
     if automatic_aws {
@@ -2090,6 +2103,73 @@ mod tests {
                         "{platform:?} {lifecycle:?} {egress:?}"
                     );
                 }
+            }
+        }
+    }
+
+    /// The link load balancer grant goes only to a Google Cloud stack in which an `internet`
+    /// sandbox links a container. The same stack without the link, or on another cloud, keeps
+    /// the management profile it had.
+    #[tokio::test]
+    async fn link_load_balancer_permission_is_only_for_gcp_stacks_that_link_a_container() {
+        use alien_core::{
+            Container, ContainerCode, ResourceRef, ResourceSpec, Sandbox, SandboxCode,
+            SandboxEgress,
+        };
+        for platform in [Platform::Gcp, Platform::Aws, Platform::Azure] {
+            for linked in [false, true] {
+                let api = Container::new("api".into())
+                    .code(ContainerCode::Image {
+                        image: "example.com/api:1".into(),
+                    })
+                    .permissions("execution".into())
+                    .cpu(ResourceSpec {
+                        min: "1".into(),
+                        desired: "1".into(),
+                    })
+                    .memory(ResourceSpec {
+                        min: "1Gi".into(),
+                        desired: "1Gi".into(),
+                    })
+                    .port(8080)
+                    .build();
+                let mut sandbox = Sandbox::new("agents".into())
+                    .code(SandboxCode::Image {
+                        image: "us-central1-docker.pkg.dev/p/r/agents:1".into(),
+                        bundled_from: None,
+                    })
+                    .egress(SandboxEgress::Internet)
+                    .lifecycle(Default::default())
+                    .build();
+                if linked {
+                    sandbox.gateway_links = vec![ResourceRef::new(Container::RESOURCE_TYPE, "api")];
+                }
+                let stack = Stack::new("test".into())
+                    .add(api, ResourceLifecycle::Live)
+                    .add(sandbox, ResourceLifecycle::Live)
+                    .build();
+                let config = DeploymentConfig::builder()
+                    .stack_settings(StackSettings::default())
+                    .environment_variables(empty_env_snapshot())
+                    .allow_frozen_changes(false)
+                    .external_bindings(ExternalBindings::default())
+                    .build();
+                let prepared = ManagementPermissionProfileMutation
+                    .mutate(stack, &StackState::new(platform), &config)
+                    .await
+                    .unwrap();
+                let granted = prepared.management().profile().is_some_and(|profile| {
+                    profile
+                        .0
+                        .values()
+                        .flatten()
+                        .any(|g| g.id() == GCP_CONTAINER_LINK_LOAD_BALANCER)
+                });
+                assert_eq!(
+                    granted,
+                    platform == Platform::Gcp && linked,
+                    "{platform:?} linked={linked}"
+                );
             }
         }
     }

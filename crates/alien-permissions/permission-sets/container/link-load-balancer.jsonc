@@ -1,0 +1,86 @@
+{
+  "id": "container/link-load-balancer",
+  "description": "Allows managing the internal load balancer Google Cloud puts in front of a container a sandbox links",
+  "platforms": {
+    "gcp": [
+      {
+        // Added beside `container/provision` only for a Google Cloud stack in which a sandbox
+        // links a container, so every other stack's management role is unchanged. The container
+        // controller puts an internal passthrough load balancer in front of the linked container:
+        // a regional health check, a regional backend service over the container's network
+        // endpoint groups (their verbs are in `container/provision`), an internal address in the
+        // workload subnet, a forwarding rule on that address for the container's ports, and a
+        // firewall rule that lets the deployment's egress gateway and Google's health checks
+        // reach those ports on the compute cluster's machines. Every name starts with the
+        // deployment's prefix, and Compute evaluates these conditions against
+        // `projects/<project id>/...` (the project number form never matches).
+        "label": "manage-container-link-load-balancer",
+        "description": "Create, read, update, use and delete the deployment's internal load balancer parts (regional health checks and backend services, internal addresses, forwarding rules) and its firewall rules.",
+        "grant": {
+          "permissions": [
+            "compute.regionHealthChecks.create",
+            "compute.regionHealthChecks.delete",
+            "compute.regionHealthChecks.get",
+            "compute.regionHealthChecks.update",
+            "compute.regionHealthChecks.useReadOnly",
+            "compute.regionBackendServices.create",
+            "compute.regionBackendServices.delete",
+            "compute.regionBackendServices.get",
+            "compute.regionBackendServices.update",
+            "compute.regionBackendServices.use",
+            "compute.addresses.createInternal",
+            "compute.addresses.deleteInternal",
+            "compute.addresses.get",
+            "compute.addresses.useInternal",
+            "compute.forwardingRules.create",
+            "compute.forwardingRules.delete",
+            "compute.forwardingRules.get",
+            "compute.firewalls.create",
+            "compute.firewalls.delete",
+            "compute.firewalls.get"
+          ]
+        },
+        "binding": {
+          "stack": {
+            "scope": "projects/${projectName}",
+            "condition": {
+              "title": "ContainerLinkLoadBalancerOnly",
+              "expression": "resource.name.startsWith(\"projects/${projectName}/regions/${region}/healthChecks/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/regions/${region}/backendServices/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/regions/${region}/addresses/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/regions/${region}/forwardingRules/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/global/firewalls/${stackPrefix}-\")"
+            }
+          },
+          "resource": {
+            "scope": "projects/${projectName}",
+            "condition": {
+              "title": "ContainerLinkLoadBalancerOnly",
+              "expression": "resource.name.startsWith(\"projects/${projectName}/regions/${region}/healthChecks/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/regions/${region}/backendServices/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/regions/${region}/addresses/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/regions/${region}/forwardingRules/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/global/firewalls/${stackPrefix}-\")"
+            }
+          }
+        }
+      },
+      {
+        // The address and forwarding rule are placed in the workload subnet, and a firewall rule
+        // changes the network's policy; these verbs name the network and subnet, not the new
+        // resource, so no name condition applies. The operation reads wait for the inserts.
+        "label": "use-network-for-container-link-load-balancer",
+        "description": "Project-wide: use networks and subnets, update a network's firewall policy, get regional and global operations.",
+        "grant": {
+          "permissions": [
+            "compute.networks.use",
+            "compute.networks.updatePolicy",
+            "compute.subnetworks.use",
+            "compute.regionOperations.get",
+            "compute.globalOperations.get"
+          ]
+        },
+        "binding": {
+          "stack": {
+            "scope": "projects/${projectName}"
+          },
+          "resource": {
+            "scope": "projects/${projectName}"
+          }
+        }
+      }
+    ]
+  }
+}
