@@ -4434,10 +4434,9 @@ mod tests {
                 }));
             });
             // A not-ready period is active, as after a failed health check.
-            controller.not_ready =
-                crate::kubernetes_workload_heartbeat::NotReadyObservations::since(
-                    chrono::Utc::now().timestamp() - 5,
-                );
+            controller.not_ready = crate::kubernetes_workload_heartbeat::NotReadyObservations::since(
+                chrono::Utc::now().timestamp() - 5,
+            );
             let result = controller.step(&ctx).await;
             assert!(result.is_ok(), "{result:?}");
             assert_eq!(
@@ -4683,11 +4682,23 @@ mod tests {
                         Some("pod web-new is waiting: ImagePullBackOff"),
                     ),
                     (
-                        "container config error",
+                        "container config error inside the grace period",
                         vec![fail_fast_test_pod(
                             "web-new",
                             new_labels.clone(),
                             10,
+                            "CreateContainerConfigError",
+                            0,
+                        )],
+                        vec![],
+                        None,
+                    ),
+                    (
+                        "container config error after the grace period",
+                        vec![fail_fast_test_pod(
+                            "web-new",
+                            new_labels.clone(),
+                            180,
                             "CreateContainerConfigError",
                             0,
                         )],

@@ -112,9 +112,10 @@ const FAIL_FAST_POD_REASONS: [&str; 5] = [
 /// Restarts a pod of the new revision needs before a rollout fails now, without waiting for its
 /// budget: the first restarts are ordinary start-up trouble (a database that is not up yet).
 const CRASH_LOOP_FAIL_FAST_RESTARTS: i32 = 3;
-/// How long a pod of the new revision may be unable to pull its image before the rollout fails
-/// now: registries have short outages that the pull's own back-off rides out.
-const IMAGE_PULL_FAIL_FAST_GRACE_SECS: i64 = 120;
+/// How long a pod of the new revision may be unable to pull its image, or wait on a rejected
+/// configuration, before the rollout fails now: registries have short outages, and the Secret or
+/// ConfigMap a pod references is often created moments later.
+const START_FAIL_FAST_GRACE_SECS: i64 = 120;
 
 /// Whether an update wait that ran out of time, over a pod template that did not change, goes
 /// back to the refresh check (which looks again later) instead of failing the update. An update
@@ -517,7 +518,7 @@ fn crash_loop_reason(
 
 /// The pod reason, from the pods of the new revision of a workload, that makes its rollout fail
 /// now: a crash loop of at least `CRASH_LOOP_FAIL_FAST_RESTARTS` restarts, an image that cannot be
-/// pulled for `IMAGE_PULL_FAIL_FAST_GRACE_SECS`, or a container whose configuration is rejected.
+/// pulled for `START_FAIL_FAST_GRACE_SECS`, or a container whose configuration is rejected.
 /// Same wording as `pod_waiting_reason`, so the error reads like the one the time bound gives.
 pub(crate) fn pod_fail_fast_reason(
     pods: &[k8s_openapi::api::core::v1::Pod],
@@ -544,8 +545,9 @@ pub(crate) fn pod_fail_fast_reason(
                 .iter()
                 .find_map(|status| status.state.as_ref()?.waiting.as_ref()?.reason.as_deref())?;
             let fails = match reason {
-                "CreateContainerConfigError" => true,
-                "ImagePullBackOff" | "ErrImagePull" => age_secs >= IMAGE_PULL_FAIL_FAST_GRACE_SECS,
+                "CreateContainerConfigError" | "ImagePullBackOff" | "ErrImagePull" => {
+                    age_secs >= START_FAIL_FAST_GRACE_SECS
+                }
                 _ => false,
             };
             fails.then(|| format!("pod {name} is waiting: {reason}"))
