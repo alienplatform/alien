@@ -50,31 +50,27 @@ pub(crate) async fn pull_credential(
     ctx: &ResourceControllerContext<'_>,
     resource_id: &str,
 ) -> Result<String> {
-    let unavailable = || {
-        invalid(
-            resource_id,
-            "Registry pull authority is unavailable or expired",
-        )
-    };
     if ctx.deployment_config.runtime_identity_audience.is_none() {
+        let missing = "Registry pull authority is unavailable: the deployment holds no \
+                       deployment token and the manager issues no runtime credentials";
         return ctx
             .deployment_config
             .deployment_token
             .clone()
-            .ok_or_else(|| {
-                invalid(
-                    resource_id,
-                    "The deployment holds no deployment token and the manager issues no runtime \
-                 credentials",
-                )
-            });
+            .ok_or_else(|| invalid(resource_id, missing));
     }
     let id = deployment_id(ctx, resource_id)?;
     let credential = ctx
         .service_provider
         .runtime_registry_pull_credential(id)
         .await?
-        .ok_or_else(unavailable)?;
+        .ok_or_else(|| {
+            invalid(
+                resource_id,
+                "Registry pull authority is unavailable: the deployment config names a runtime \
+                 credential audience, but this controller has no runtime credential source",
+            )
+        })?;
     let now = chrono::Utc::now();
     if credential.token.is_empty()
         || credential.expires_at <= now
@@ -83,7 +79,11 @@ pub(crate) async fn pull_credential(
                 + alien_client_core::runtime_credentials::REGISTRY_PULL_LIFETIME
                 + alien_client_core::runtime_credentials::ALLOWED_CLOCK_SKEW
     {
-        return Err(unavailable());
+        return Err(invalid(
+            resource_id,
+            "Registry pull authority is invalid: the manager returned a credential with an empty \
+             token or a lifetime outside its allowed window",
+        ));
     }
     Ok(credential.token)
 }
