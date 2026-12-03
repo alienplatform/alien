@@ -83,6 +83,38 @@ pub struct StackState {
 }
 
 impl StackState {
+    /// Takes the finished Frozen entries of `imported` (a setup's own: Running, with a
+    /// controller state) over this state's unfinished entries of the same id and type.
+    ///
+    /// A local entry that is Running, or Live, is never replaced. An id this state lacks is
+    /// added only when `add_missing` is true; a caller that cannot tell whether the target
+    /// release still declares the resource passes false, so a removed resource is never
+    /// brought back. Returns whether anything changed.
+    pub fn adopt_finished_frozen(&mut self, imported: &StackState, add_missing: bool) -> bool {
+        let mut changed = false;
+        for (id, entry) in &imported.resources {
+            let finished = entry.lifecycle == Some(ResourceLifecycle::Frozen)
+                && entry.status == ResourceStatus::Running
+                && entry.internal_state.is_some();
+            if !finished {
+                continue;
+            }
+            let replaces = match self.resources.get(id) {
+                None => add_missing,
+                Some(own) => {
+                    own.status != ResourceStatus::Running
+                        && own.lifecycle != Some(ResourceLifecycle::Live)
+                        && own.resource_type == entry.resource_type
+                }
+            };
+            if replaces {
+                self.resources.insert(id.clone(), entry.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Creates a new, empty StackState for a given platform with a generated resource prefix.
     pub fn new(platform: Platform) -> Self {
         // Generate a resource prefix that matches [a-zA-Z][a-zA-Z\d\-]*[a-zA-Z\d] pattern
@@ -446,6 +478,58 @@ mod tests {
         ExposeProtocol, PublicEndpointOutput, ResourceType, Storage, StorageOutputs, Worker,
         WorkerCode, WorkerOutputs,
     };
+
+    fn frozen_storage(id: &str, status: ResourceStatus, finished: bool) -> StackResourceState {
+        let mut entry = StackResourceState::new_pending(
+            "storage".to_string(),
+            Resource::new(Storage::new(id.to_string()).build()),
+            Some(ResourceLifecycle::Frozen),
+            Vec::new(),
+        );
+        entry.status = status;
+        if finished {
+            entry.internal_state = Some(serde_json::json!({"state": "ready"}));
+        }
+        entry
+    }
+
+    #[test]
+    fn adopting_finished_frozen_replaces_unfinished_and_never_resurrects_when_asked() {
+        let mut imported = StackState::new(Platform::Aws);
+        imported.resources.insert(
+            "a".into(),
+            frozen_storage("a", ResourceStatus::Running, true),
+        );
+        imported.resources.insert(
+            "removed".into(),
+            frozen_storage("removed", ResourceStatus::Running, true),
+        );
+        imported.resources.insert(
+            "b".into(),
+            frozen_storage("b", ResourceStatus::Running, true),
+        );
+        let mut local = StackState::new(Platform::Aws);
+        local.resources.insert(
+            "a".into(),
+            frozen_storage("a", ResourceStatus::Provisioning, false),
+        );
+        let mut running = frozen_storage("b", ResourceStatus::Running, true);
+        running.internal_state = Some(serde_json::json!({"state": "own"}));
+        local.resources.insert("b".into(), running);
+
+        // The report lacks "removed" (the target release dropped it): not added back.
+        assert!(local.adopt_finished_frozen(&imported, false));
+        assert_eq!(local.resources["a"].status, ResourceStatus::Running);
+        assert!(!local.resources.contains_key("removed"));
+        // A Running local entry is kept.
+        assert_eq!(
+            local.resources["b"].internal_state,
+            Some(serde_json::json!({"state": "own"}))
+        );
+        // With add_missing the absent id is taken.
+        assert!(local.adopt_finished_frozen(&imported, true));
+        assert!(local.resources.contains_key("removed"));
+    }
 
     /// State saved before `dependencyUpdatePending` existed reads as owing no update, and the
     /// field stays out of the saved form while it is false.

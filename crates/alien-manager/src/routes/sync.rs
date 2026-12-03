@@ -7847,10 +7847,9 @@ fn preserve_setup_update_authorization(incoming: &mut DeploymentState, stored: &
 /// resources are the setup's own (a service account with its role). The Operator's report
 /// replaces the saved stack state, so a report that still holds its own unfinished entry for
 /// one (none, provisioning or failed) must not erase the setup's. Same rule the Operator
-/// applies when it adopts them: a Running or Live reported entry is never replaced.
+/// applies when it adopts them (`StackState::adopt_finished_frozen`): a Running or Live
+/// reported entry is never replaced, and a resource the report lacks is not added back.
 fn keep_imported_setup_resources(incoming: &mut DeploymentState, stored: &DeploymentRecord) {
-    use alien_core::{ResourceLifecycle, ResourceStatus};
-
     let (Some(reported), Some(imported)) =
         (incoming.stack_state.as_mut(), stored.stack_state.as_ref())
     else {
@@ -7859,25 +7858,8 @@ fn keep_imported_setup_resources(incoming: &mut DeploymentState, stored: &Deploy
     if reported.platform != imported.platform {
         return;
     }
-    for (id, entry) in &imported.resources {
-        let finished = entry.lifecycle == Some(ResourceLifecycle::Frozen)
-            && entry.status == ResourceStatus::Running
-            && entry.internal_state.is_some();
-        if !finished {
-            continue;
-        }
-        let replaces = match reported.resources.get(id) {
-            None => true,
-            Some(own) => {
-                own.status != ResourceStatus::Running
-                    && own.lifecycle != Some(ResourceLifecycle::Live)
-                    && own.resource_type == entry.resource_type
-            }
-        };
-        if replaces {
-            reported.resources.insert(id.clone(), entry.clone());
-        }
-    }
+    // The target release is not known here, so a resource the report lacks is not added back.
+    reported.adopt_finished_frozen(imported, false);
 }
 
 fn preserve_recorded_gate_answers(

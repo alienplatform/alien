@@ -1962,28 +1962,7 @@ fn adopt_setup_import_resources(
         return false;
     }
 
-    let mut changed = false;
-    for (id, imported) in &manager_stack.resources {
-        let finished = imported.lifecycle == Some(ResourceLifecycle::Frozen)
-            && imported.status == ResourceStatus::Running
-            && imported.internal_state.is_some();
-        if !finished {
-            continue;
-        }
-        let replaces = match local_stack.resources.get(id) {
-            None => true,
-            Some(local) => {
-                local.status != ResourceStatus::Running
-                    && local.lifecycle != Some(ResourceLifecycle::Live)
-                    && local.resource_type == imported.resource_type
-            }
-        };
-        if replaces {
-            local_stack.resources.insert(id.clone(), imported.clone());
-            changed = true;
-        }
-    }
-    changed
+    local_stack.adopt_finished_frozen(manager_stack, true)
 }
 
 fn manager_state_is_delete_command(state: &alien_core::DeploymentState) -> bool {
