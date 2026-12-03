@@ -24,8 +24,9 @@ use alien_core::release_statement::{
 use alien_core::{Platform, SetupPins, Stack, StackSigning};
 use alien_error::{AlienError, Context, IntoAlienError};
 use alien_signing::{
-    display_fingerprint, fingerprint, Algorithm, Envelope, Kind, RecoveryCode, ReleaseBody, Role,
-    SetupTemplate, SignedStatement, Signer, SignerChain, SignerKind, SignerListBody,
+    display_fingerprint, fingerprint, Algorithm, Envelope, Kind, PublicKey, RecoveryCode,
+    ReleaseBody, Role, SetupTemplate, SignedStatement, Signer, SignerChain, SignerKind,
+    SignerListBody,
 };
 use base64::Engine as _;
 
@@ -101,6 +102,7 @@ pub async fn plan(
         }
     } else {
         let device = if interactive {
+            let algorithm = algorithm_for_list(&home, &list.body, algorithm)?;
             Some(home.device_or_create(algorithm)?)
         } else {
             home.device()?
@@ -376,6 +378,7 @@ async fn request_trust(
     body.previous = Some(list.digest.clone());
     body.recovered = false;
     body.signers.push(signer.clone());
+    refuse_p256_on_hybrid_list(&list.body, &body)?;
 
     let pending = api.pending(&project).await?;
     let waiting = pending.into_iter().find(|change| {
@@ -423,6 +426,63 @@ pub fn added_signers<'a>(current: &SignerListBody, next: &'a SignerListBody) -> 
         .iter()
         .filter(|signer| !current.signers.iter().any(|old| old.key == signer.key))
         .collect()
+}
+
+/// A list with no `ecdsa-p256` key is hybrid only: a key that is only P-256
+/// can't be added to it, because every signature must come from a listed
+/// key with that key's type, and one P-256 key would reopen the list to a
+/// forged P-256 signature. The admin who wants P-256 back starts a new list.
+pub fn refuse_p256_on_hybrid_list(current: &SignerListBody, next: &SignerListBody) -> Result<()> {
+    let is_p256 =
+        |key: &str| PublicKey::parse(key).is_ok_and(|key| key.algorithm() == Algorithm::EcdsaP256);
+    if current.signers.iter().any(|signer| is_p256(&signer.key)) {
+        return Ok(());
+    }
+    match added_signers(current, next)
+        .into_iter()
+        .find(|signer| is_p256(&signer.key))
+    {
+        Some(signer) => Err(AlienError::new(ErrorData::SigningFailed {
+            message: format!(
+                "{} has a {} key, and this device list has none: it only holds {} keys. Make that device's key with `--algorithm {}`.",
+                signer.id,
+                Algorithm::EcdsaP256.display_name(),
+                Algorithm::EcdsaP256MlDsa65.display_name(),
+                Algorithm::EcdsaP256MlDsa65.as_str()
+            ),
+        })),
+        None => Ok(()),
+    }
+}
+
+/// The key type to make for a device that has no key yet: asked for, or
+/// `ecdsa-p256+mldsa65` when the list holds no P-256 key (a P-256 key could
+/// not be added to it). Decided before any key is made, so nothing unusable
+/// is saved. A device that has a key keeps its type.
+pub fn algorithm_for_list(
+    home: &super::SigningHome,
+    list: &SignerListBody,
+    asked: Option<Algorithm>,
+) -> Result<Option<Algorithm>> {
+    if home.device()?.is_some() {
+        return Ok(asked);
+    }
+    let has_p256 = list.signers.iter().any(|signer| {
+        PublicKey::parse(&signer.key).is_ok_and(|key| key.algorithm() == Algorithm::EcdsaP256)
+    });
+    if has_p256 {
+        return Ok(asked);
+    }
+    match asked {
+        Some(Algorithm::EcdsaP256) => Err(AlienError::new(ErrorData::SigningFailed {
+            message: format!(
+                "This device list only holds {} keys; make this device's key with `--algorithm {}`.",
+                Algorithm::EcdsaP256MlDsa65.display_name(),
+                Algorithm::EcdsaP256MlDsa65.as_str()
+            ),
+        })),
+        _ => Ok(Some(Algorithm::EcdsaP256MlDsa65)),
+    }
 }
 
 /// Digests of the enforcer builds compiled into this CLI.
