@@ -770,6 +770,16 @@ mod yubikey {
             Algorithm::EcdsaP256 => None,
             Algorithm::EcdsaP256MlDsa65 => Some(pkcs11_module()?),
         };
+        // Generating replaces whatever key a slot holds, and 9d is often
+        // someone's decryption key: refuse before touching either slot.
+        let slots: &[&str] = if module.is_some() {
+            &["9c", "9d"]
+        } else {
+            &["9c"]
+        };
+        for slot in slots {
+            refuse_occupied_slot(dir, slot)?;
+        }
         run(
             tool("yubico-piv-tool").args([
                 "-a",
@@ -817,12 +827,42 @@ mod yubikey {
             None,
             "generate the YubiKey key-management key",
         )?;
-        let pin = Zeroizing::new(super::pin(
-            "Choose a YubiKey PIV PIN to seal the ML-DSA-65 key",
-        )?);
+        let pin = Zeroizing::new(super::pin("YubiKey PIV PIN")?);
         let mldsa = mldsa_key(dir, &module, &pin)?;
         PublicKey::hybrid_from_halves(&mldsa.public_key_bytes(), &super::p256_point(&p256)?)
             .context(signing_failed("join the YubiKey key's halves"))
+    }
+
+    /// Fails when PIV slot `slot` already holds a key. Firmware 5.3 and later
+    /// answer `get-metadata` for a slot with a key; older firmware does not
+    /// have it, so the slot's certificate in `status` is the only sign there
+    /// (a key without a certificate is not detectable on those).
+    fn refuse_occupied_slot(dir: &Path, slot: &str) -> Result<()> {
+        let holds_key = output(
+            tool("yubico-piv-tool").args(["-a", "get-metadata", "-s", slot]),
+            dir,
+            None,
+            "check the YubiKey slot",
+        )
+        .is_ok()
+            || output(
+                tool("yubico-piv-tool").args(["-a", "status"]),
+                dir,
+                None,
+                "check the YubiKey slots",
+            )?
+            .contains(&format!("Slot {slot}"));
+        if holds_key {
+            return Err(AlienError::new(ErrorData::SigningFailed {
+                message: format!(
+                    "PIV slot {slot} on this YubiKey already holds a key, and creating a device \
+                     key would replace it for good. Nothing was changed. Use a YubiKey whose \
+                     slot {slot} is empty, or free the slot first (back up what uses it, then \
+                     run 'yubico-piv-tool -a delete-key -s {slot}')."
+                ),
+            }));
+        }
+        Ok(())
     }
 
     pub(super) fn sign_all(
@@ -1583,10 +1623,12 @@ esac
     const FAKE_YUBICO_PIV_TOOL: &str = r#"#!/bin/sh
 set -e
 state="$(dirname "$0")/yubikey"; mkdir -p "$state"
-generate=0; sign=0; slot=; out=; input=
+generate=0; sign=0; meta=0; status=0; slot=; out=; input=
 while [ $# -gt 0 ]; do
   case "$1" in
     generate) generate=1 ;;
+    get-metadata) meta=1 ;;
+    status) status=1 ;;
     sign) sign=1 ;;
     -s) slot=$2; shift ;;
     -o) out=$2; shift ;;
@@ -1594,6 +1636,11 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+if [ $meta = 1 ]; then
+  [ -f "$state/$slot.pem" ] || { echo "Failed fetching metadata" >&2; exit 1; }
+  echo "Algorithm: ECCP256"
+fi
+if [ $status = 1 ]; then echo "PIV card"; fi
 if [ $generate = 1 ]; then
   openssl ecparam -name prime256v1 -genkey -noout -out "$state/$slot.pem" 2>/dev/null
   openssl ec -in "$state/$slot.pem" -pubout -out "$out" 2>/dev/null
@@ -1757,6 +1804,21 @@ openssl pkeyutl -derive -inkey "$state/9d.pem" -peerkey "$input" -peerform DER -
             .expect_err("a wrong PIN unseals nothing");
         assert!(error.message.contains("PIN"), "{}", error.message);
         assert_eq!(file_names(dir.path()).len(), 4, "a refusal leaves nothing");
+
+        // An occupied slot is refused and left untouched.
+        let before = std::fs::read(state.join("9d.pem")).unwrap();
+        let again = tempfile::tempdir().unwrap();
+        let error = DeviceKey::create(Backend::Yubikey, Algorithm::EcdsaP256MlDsa65, again.path())
+            .expect_err("an occupied slot is not replaced");
+        assert!(error.message.contains("slot 9c"), "{}", error.message);
+        assert_eq!(std::fs::read(state.join("9d.pem")).unwrap(), before);
+        assert!(file_names(again.path()).is_empty());
+        std::fs::remove_file(state.join("9c.pem")).unwrap();
+        let error = DeviceKey::create(Backend::Yubikey, Algorithm::EcdsaP256MlDsa65, again.path())
+            .expect_err("an occupied 9d slot is not replaced");
+        assert!(error.message.contains("slot 9d"), "{}", error.message);
+        assert_eq!(std::fs::read(state.join("9d.pem")).unwrap(), before);
+        std::fs::remove_file(state.join("9d.pem")).unwrap();
 
         // A P-256 YubiKey key still works as before.
         std::env::set_var(DEVICE_PIN_ENV, "4321");
