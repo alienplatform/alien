@@ -1790,6 +1790,7 @@ fn apply_manager_control_state(
     }
     let policy_changed = apply_manager_deletion_policy(local_state, manager_state);
     let authorization_changed = apply_manager_setup_authorization(local_state, manager_state);
+    let import_adopted = adopt_setup_import_resources(local_state, manager_state);
     if manager_state_is_delete_command(manager_state)
         && !local_state_is_delete_or_deleted(local_state)
     {
@@ -1818,7 +1819,7 @@ fn apply_manager_control_state(
         return true;
     }
 
-    protocol_changed || policy_changed || authorization_changed
+    protocol_changed || policy_changed || authorization_changed || import_adopted
 }
 
 /// The manager's control signals, without its copy of releases or resource
@@ -1913,6 +1914,61 @@ fn apply_manager_setup_authorization(
     }
     local.setup_update_authorization = Some(authorization.clone());
     true
+}
+
+/// A setup update brings finished setup-owned resources (a service account the setup created
+/// with its role) that the Operator has no finished entry for: it has none, or its own never
+/// finished (Pending, Provisioning or ProvisionFailed), for example from an earlier attempt. The Operator cannot create
+/// setup-owned identities, so it takes the setup's finished entry instead of creating the role.
+///
+/// This applies only while the Operator holds a setup update authorization and the manager's
+/// state carries that same authorization (a newer release reusing it counts), so the manager's resource
+/// entries are the import's. Only Frozen entries that are Running with a controller state are
+/// taken, and only setup-only types (no management permissions). Only an entry that never
+/// finished (absent, Pending, Provisioning, ProvisionFailed) is replaced; any other local
+/// entry stays, so the manager's copy never overwrites progress the Operator made. Returns whether the local state changed; once adopted
+/// the local entry is Running, so later syncs change nothing.
+fn adopt_setup_import_resources(
+    local_state: &mut alien_core::DeploymentState,
+    manager_state: &alien_core::DeploymentState,
+) -> bool {
+    use alien_core::{ResourceLifecycle, ResourceStatus};
+
+    let Some(authorization) = local_state
+        .runtime_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.setup_update_authorization.as_ref())
+    else {
+        return false;
+    };
+    let manager_authorization = manager_state
+        .runtime_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.setup_update_authorization.as_ref());
+    // The authorization is bound to the setup it was prepared for, not to the release that
+    // recorded it: a newer release needing the same setup runs under it too (the deployment
+    // update does the same), so the target release is not compared with its release id.
+    if manager_authorization != Some(authorization) {
+        return false;
+    }
+    let (Some(local_stack), Some(manager_stack)) = (
+        local_state.stack_state.as_mut(),
+        manager_state.stack_state.as_ref(),
+    ) else {
+        return false;
+    };
+    if local_stack.platform != manager_stack.platform {
+        return false;
+    }
+
+    // `add_missing` is true: a setup update can add a resource the Operator has no entry for.
+    // Assumption: the manager's entries are the import's, held for this authorization, and the
+    // target release declares them (the authorization is bound to the setup digests, which
+    // cover the Frozen resources). If the Operator drops such an entry from its own state and
+    // the manager's response lags that report by one sync, the entry can be added back for
+    // that sync. It is a finished setup-only entry, which the executor leaves to setup
+    // (`setup_owns_writes`), so no cloud call is made for it.
+    local_stack.adopt_finished_frozen(manager_stack, true)
 }
 
 fn manager_state_is_delete_command(state: &alien_core::DeploymentState) -> bool {
@@ -6046,6 +6102,316 @@ mod tests {
             local_state.runtime_metadata.unwrap().deletion_policy,
             alien_core::DeletionPolicy::Retain
         );
+    }
+
+    mod setup_import_adoption {
+        use super::*;
+        use alien_core::{ResourceLifecycle, ResourceStatus, ServiceAccount};
+
+        fn authorization(release: &str) -> alien_core::SetupUpdateAuthorization {
+            alien_core::SetupUpdateAuthorization {
+                nonce: "n".into(),
+                baseline_frozen_digest: "a".into(),
+                target_frozen_digest: "b".into(),
+                release_id: release.into(),
+                setup_target: "terraform".into(),
+                setup_fingerprint: "fp".into(),
+                setup_fingerprint_version: 1,
+            }
+        }
+
+        fn release(id: &str) -> alien_core::ReleaseInfo {
+            alien_core::ReleaseInfo {
+                release_id: Some(id.to_string()),
+                version: None,
+                description: None,
+                stack: alien_core::Stack::new("s".to_string()).build(),
+                signed: None,
+                signer_lists: Vec::new(),
+            }
+        }
+
+        fn entry(
+            status: ResourceStatus,
+            lifecycle: Option<ResourceLifecycle>,
+            controller_state: serde_json::Value,
+        ) -> alien_core::StackResourceState {
+            let mut entry = alien_core::StackResourceState::builder()
+                .resource_type("service-account".to_string())
+                .status(status)
+                .config(alien_core::Resource::new(
+                    ServiceAccount::new("worker-sa".to_string()).build(),
+                ))
+                .internal_state(controller_state)
+                .build();
+            entry.lifecycle = lifecycle;
+            entry
+        }
+
+        fn creating_role() -> serde_json::Value {
+            json!({"type": "AwsServiceAccountController", "state": "creatingRole", "roleArn": null})
+        }
+
+        fn ready() -> serde_json::Value {
+            json!({
+                "type": "AwsServiceAccountController",
+                "state": "ready",
+                "roleArn": "arn:aws:iam::123456789012:role/worker-sa",
+                "roleName": "worker-sa",
+                "runtimeCreated": false
+            })
+        }
+
+        fn deployment(
+            resources: Vec<(&str, alien_core::StackResourceState)>,
+            authorization: Option<alien_core::SetupUpdateAuthorization>,
+        ) -> DeploymentState {
+            let mut stack = alien_core::StackState::new(Platform::Aws);
+            for (id, resource) in resources {
+                stack.resources.insert(id.to_string(), resource);
+            }
+            DeploymentState {
+                platform: Platform::Aws,
+                status: DeploymentStatus::UpdatePending,
+                current_release: Some(release("rel_1")),
+                target_release: Some(release("rel_2")),
+                stack_state: Some(stack),
+                error: None,
+                environment_info: None,
+                runtime_metadata: Some(alien_core::RuntimeMetadata {
+                    setup_update_authorization: authorization,
+                    ..Default::default()
+                }),
+                retry_requested: false,
+                protocol_version: CURRENT_DEPLOYMENT_PROTOCOL_VERSION,
+            }
+        }
+
+        fn setup_entry() -> alien_core::StackResourceState {
+            entry(
+                ResourceStatus::Running,
+                Some(ResourceLifecycle::Frozen),
+                ready(),
+            )
+        }
+
+        fn local_with(
+            local: Option<alien_core::StackResourceState>,
+        ) -> (DeploymentState, DeploymentState) {
+            let local_resources: Vec<_> = local.into_iter().map(|e| ("worker-sa", e)).collect();
+            let local_state = deployment(local_resources, None);
+            let manager_state = deployment(
+                vec![("worker-sa", setup_entry())],
+                Some(authorization("rel_2")),
+            );
+            (local_state, manager_state)
+        }
+
+        fn worker_sa(state: &DeploymentState) -> &alien_core::StackResourceState {
+            &state.stack_state.as_ref().unwrap().resources["worker-sa"]
+        }
+
+        #[test]
+        fn a_provisioning_local_entry_is_replaced_by_the_setups_finished_one() {
+            let (mut local, manager) = local_with(Some(entry(
+                ResourceStatus::Provisioning,
+                Some(ResourceLifecycle::Frozen),
+                creating_role(),
+            )));
+            assert!(apply_manager_control_state(&mut local, &manager));
+            let adopted = worker_sa(&local);
+            assert_eq!(adopted.status, ResourceStatus::Running);
+            assert_eq!(adopted.internal_state, Some(ready()));
+        }
+
+        #[test]
+        fn the_authorization_and_the_entries_arriving_in_one_response_adopt_in_that_response() {
+            // The Operator holds no authorization yet: the manager's response carries the
+            // authorization and the setup entries together. The authorization is applied first
+            // inside `apply_manager_control_state`, so the same call adopts.
+            let (mut local, manager) = local_with(Some(entry(
+                ResourceStatus::Provisioning,
+                Some(ResourceLifecycle::Frozen),
+                creating_role(),
+            )));
+            assert!(local
+                .runtime_metadata
+                .as_ref()
+                .unwrap()
+                .setup_update_authorization
+                .is_none());
+            assert!(apply_manager_control_state(&mut local, &manager));
+            assert!(local
+                .runtime_metadata
+                .as_ref()
+                .unwrap()
+                .setup_update_authorization
+                .is_some());
+            assert_eq!(worker_sa(&local).internal_state, Some(ready()));
+        }
+
+        #[test]
+        fn a_failed_local_entry_is_replaced() {
+            let (mut local, manager) = local_with(Some(entry(
+                ResourceStatus::ProvisionFailed,
+                Some(ResourceLifecycle::Frozen),
+                creating_role(),
+            )));
+            assert!(apply_manager_control_state(&mut local, &manager));
+            assert_eq!(worker_sa(&local).internal_state, Some(ready()));
+        }
+
+        /// A setup update that adds a frozen service account has no local entry.
+        #[test]
+        fn an_absent_local_entry_is_adopted() {
+            let (mut local, manager) = local_with(None);
+            assert!(apply_manager_control_state(&mut local, &manager));
+            assert_eq!(worker_sa(&local).internal_state, Some(ready()));
+        }
+
+        #[test]
+        fn a_running_local_entry_is_kept() {
+            let newer = json!({"type": "AwsServiceAccountController", "state": "ready", "roleArn": "arn:newer"});
+            let (mut local, manager) = local_with(Some(entry(
+                ResourceStatus::Running,
+                Some(ResourceLifecycle::Frozen),
+                newer.clone(),
+            )));
+            apply_manager_control_state(&mut local, &manager); // takes the authorization
+            assert_eq!(worker_sa(&local).internal_state, Some(newer));
+            assert!(!apply_manager_control_state(&mut local, &manager));
+        }
+
+        #[test]
+        fn a_newer_release_reusing_the_authorization_adopts_too() {
+            // The authorization names rel_3, the Operator targets rel_2 (a different release
+            // than the one that recorded it): the setup is the same, so the entries are taken.
+            let (mut local, mut manager) = local_with(Some(entry(
+                ResourceStatus::Provisioning,
+                Some(ResourceLifecycle::Frozen),
+                creating_role(),
+            )));
+            manager
+                .runtime_metadata
+                .as_mut()
+                .unwrap()
+                .setup_update_authorization = Some(authorization("rel_3"));
+            assert!(apply_manager_control_state(&mut local, &manager));
+            assert_eq!(worker_sa(&local).internal_state, Some(ready()));
+        }
+
+        #[test]
+        fn nothing_is_adopted_without_an_authorization_from_the_manager() {
+            // The manager holds no authorization at all.
+            let (mut local, mut manager) = local_with(None);
+            manager
+                .runtime_metadata
+                .as_mut()
+                .unwrap()
+                .setup_update_authorization = None;
+            assert!(!apply_manager_control_state(&mut local, &manager));
+            assert!(!local
+                .stack_state
+                .as_ref()
+                .unwrap()
+                .resources
+                .contains_key("worker-sa"));
+        }
+
+        #[test]
+        fn entries_of_a_run_in_progress_stay() {
+            for status in [
+                ResourceStatus::Updating,
+                ResourceStatus::UpdateFailed,
+                ResourceStatus::Deleting,
+                ResourceStatus::DeleteFailed,
+                ResourceStatus::TeardownRequired,
+                ResourceStatus::Deleted,
+            ] {
+                let (mut local, manager) = local_with(Some(entry(
+                    status,
+                    Some(ResourceLifecycle::Frozen),
+                    creating_role(),
+                )));
+                apply_manager_control_state(&mut local, &manager);
+                assert_eq!(worker_sa(&local).status, status);
+                assert_eq!(worker_sa(&local).internal_state, Some(creating_role()));
+            }
+        }
+
+        #[test]
+        fn a_runtime_managed_frozen_type_is_never_taken() {
+            // compute-cluster is Frozen but the runtime reconciles it (updates, cleanup).
+            for status in [ResourceStatus::Updating, ResourceStatus::Provisioning] {
+                let mut own = entry(status, Some(ResourceLifecycle::Frozen), creating_role());
+                own.resource_type = "compute-cluster".to_string();
+                let (mut local, mut manager) = local_with(Some(own));
+                manager
+                    .stack_state
+                    .as_mut()
+                    .unwrap()
+                    .resources
+                    .get_mut("worker-sa")
+                    .unwrap()
+                    .resource_type = "compute-cluster".to_string();
+                apply_manager_control_state(&mut local, &manager);
+                assert_eq!(worker_sa(&local).status, status);
+            }
+        }
+
+        #[test]
+        fn a_second_sync_changes_nothing() {
+            let (mut local, manager) = local_with(Some(entry(
+                ResourceStatus::Provisioning,
+                Some(ResourceLifecycle::Frozen),
+                creating_role(),
+            )));
+            assert!(apply_manager_control_state(&mut local, &manager));
+            let after_first = serde_json::to_value(&local).unwrap();
+            assert!(!apply_manager_control_state(&mut local, &manager));
+            assert_eq!(serde_json::to_value(&local).unwrap(), after_first);
+        }
+
+        #[test]
+        fn only_finished_frozen_setup_entries_are_taken_and_live_is_untouched() {
+            let (mut local, mut manager) = local_with(Some(entry(
+                ResourceStatus::Provisioning,
+                Some(ResourceLifecycle::Live),
+                creating_role(),
+            )));
+            // A Live local entry is not replaced, even by a finished frozen one.
+            assert!(apply_manager_control_state(&mut local, &manager)); // authorization only
+            assert_eq!(worker_sa(&local).internal_state, Some(creating_role()));
+
+            // A setup entry that is itself unfinished or Live is not taken.
+            for imported in [
+                entry(
+                    ResourceStatus::Provisioning,
+                    Some(ResourceLifecycle::Frozen),
+                    creating_role(),
+                ),
+                entry(
+                    ResourceStatus::Running,
+                    Some(ResourceLifecycle::Live),
+                    ready(),
+                ),
+            ] {
+                let (mut local, _) = local_with(None);
+                manager
+                    .stack_state
+                    .as_mut()
+                    .unwrap()
+                    .resources
+                    .insert("worker-sa".into(), imported);
+                apply_manager_control_state(&mut local, &manager);
+                assert!(!local
+                    .stack_state
+                    .as_ref()
+                    .unwrap()
+                    .resources
+                    .contains_key("worker-sa"));
+            }
+        }
     }
 
     #[test]
