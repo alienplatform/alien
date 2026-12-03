@@ -631,7 +631,7 @@ mod tests {
     fn setup_fits_a_custom_role_description_as_the_runtime_generator_does() {
         let mut sets: Vec<PermissionSet> = list_permission_set_ids()
             .into_iter()
-            .filter_map(get_permission_set)
+            .map(|id| get_permission_set(id).expect("listed set"))
             .filter(|set| set.platforms.gcp.is_some())
             .cloned()
             .collect();

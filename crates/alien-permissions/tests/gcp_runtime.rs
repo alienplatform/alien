@@ -127,8 +127,7 @@ fn every_gcp_custom_role_description_fits_google_cloud_for_the_longest_names() {
             }
         }
     }
-    // Guards against the loop above rendering no roles: every set has at least one role
-    // per target.
+    // Guards against the loop above rendering no roles at all.
     assert!(roles > 100, "only {roles} roles rendered");
 }
 
