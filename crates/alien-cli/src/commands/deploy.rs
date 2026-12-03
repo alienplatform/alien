@@ -2779,6 +2779,42 @@ async fn deploy_task_with_environment(
     )
     .await?;
 
+    // A setup update that removes data-holding resources says so, first, and asks before it
+    // runs: the preflight refusal that sent the customer here has long scrolled away.
+    if matches!(plan, ExistingDeploymentPlan::SetupUpdate { .. }) {
+        if let (Some(installed), Some(target)) = (
+            current.current_release.as_ref(),
+            current.target_release.as_ref(),
+        ) {
+            if let Some(warning) = setup_update_data_warning(&installed.stack, &target.stack) {
+                steps.println(&warning);
+                match data_loss_decision(
+                    args.yes,
+                    crate::interaction::InteractionMode::current(false).is_machine(),
+                ) {
+                    DataLossDecision::Proceed => {}
+                    DataLossDecision::Refuse => {
+                        return Err(AlienError::new(ErrorData::ConfigurationError {
+                            message: format!(
+                                "{warning}\nThis setup update removes data. Pass --yes to run it anyway."
+                            ),
+                        }));
+                    }
+                    DataLossDecision::Ask => {
+                        if !crate::output::prompt_confirm(
+                            "Run the setup update and remove these resources?",
+                            false,
+                        )? {
+                            drop(steps);
+                            println!("{}", dim_label("Nothing changed."));
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Running deploy on a failed deployment is an implicit retry request
     if current.status.is_failed() {
         info!(
@@ -3664,6 +3700,42 @@ impl ExistingDeploymentPlan {
     }
 }
 
+/// What a setup update does to data, in the engine's words, or `None` when it removes none.
+fn setup_update_data_warning(
+    installed: &alien_core::Stack,
+    target: &alien_core::Stack,
+) -> Option<String> {
+    let changes = alien_preflights::compatibility::frozen_data_changes(installed, target);
+    if changes.is_empty() {
+        return None;
+    }
+    Some(
+        alien_preflights::compatibility::data_warning_text(&changes)
+            .trim_end()
+            .to_string(),
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DataLossDecision {
+    /// `--yes`: run it; the warning was printed.
+    Proceed,
+    /// No prompt is possible and no `--yes`: refuse.
+    Refuse,
+    /// Ask, default no.
+    Ask,
+}
+
+fn data_loss_decision(yes: bool, machine_mode: bool) -> DataLossDecision {
+    if yes {
+        DataLossDecision::Proceed
+    } else if machine_mode {
+        DataLossDecision::Refuse
+    } else {
+        DataLossDecision::Ask
+    }
+}
+
 /// Decides how to continue an existing deployment. `active_update` comes from
 /// the platform; a standalone manager has no blocked updates, so a running
 /// deployment there has nothing pending.
@@ -3928,7 +4000,11 @@ const SETUP_UPDATE_BUSY_MESSAGE: &str =
 fn setup_update_busy_message(body: &str) -> String {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()
-        .and_then(|value| value.get("message").and_then(|m| m.as_str().map(str::to_owned)))
+        .and_then(|value| {
+            value
+                .get("message")
+                .and_then(|m| m.as_str().map(str::to_owned))
+        })
         .filter(|message| !message.is_empty())
         .unwrap_or_else(|| SETUP_UPDATE_BUSY_MESSAGE.to_string())
 }
@@ -3937,7 +4013,11 @@ fn setup_update_busy_message(body: &str) -> String {
 fn setup_update_busy(body: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()
-        .and_then(|value| value.get("code").and_then(|code| code.as_str().map(str::to_owned)))
+        .and_then(|value| {
+            value
+                .get("code")
+                .and_then(|code| code.as_str().map(str::to_owned))
+        })
         .is_some_and(|code| code == "SETUP_UPDATE_BUSY")
 }
 
@@ -5202,7 +5282,10 @@ mod tests {
     fn a_busy_refusal_shows_the_platforms_explanation() {
         let body = r#"{"code":"SETUP_UPDATE_BUSY","message":"Another update is in the way. The last update failed (X); retry it or fix it first."}"#;
         assert!(setup_update_busy_message(body).contains("retry it or fix it first"));
-        assert_eq!(setup_update_busy_message("not json"), SETUP_UPDATE_BUSY_MESSAGE);
+        assert_eq!(
+            setup_update_busy_message("not json"),
+            SETUP_UPDATE_BUSY_MESSAGE
+        );
     }
 
     /// A running deployment whose setup is behind is offered the setup update, on the platform
@@ -5637,6 +5720,45 @@ mod tests {
                 .display()
                 .to_string()
         ));
+    }
+
+    #[test]
+    fn a_setup_update_that_removes_data_warns_and_one_that_does_not_is_silent() {
+        use alien_core::{Postgres, Resource, ResourceEntry, ResourceLifecycle, Stack};
+        let stack_with = |ids: &[&str]| {
+            let mut stack = Stack::new("app".to_string()).build();
+            for id in ids {
+                stack.resources.insert(
+                    id.to_string(),
+                    ResourceEntry {
+                        config: Resource::new(Postgres::new(id.to_string()).build()),
+                        lifecycle: ResourceLifecycle::Frozen,
+                        dependencies: Vec::new(),
+                        remote_access: false,
+                        enabled_when: None,
+                        description: None,
+                        display_name: None,
+                    },
+                );
+            }
+            stack
+        };
+        let warning =
+            setup_update_data_warning(&stack_with(&["db"]), &stack_with(&["postgres"])).unwrap();
+        assert!(warning.starts_with("This update removes data resources:\n- Database 'db'"));
+        assert!(warning.contains("'db' → 'postgres'"));
+        assert_eq!(
+            setup_update_data_warning(&stack_with(&["db"]), &stack_with(&["db", "more"])),
+            None
+        );
+    }
+
+    #[test]
+    fn a_data_removing_setup_update_asks_refuses_or_proceeds() {
+        assert_eq!(data_loss_decision(false, false), DataLossDecision::Ask);
+        assert_eq!(data_loss_decision(false, true), DataLossDecision::Refuse);
+        assert_eq!(data_loss_decision(true, true), DataLossDecision::Proceed);
+        assert_eq!(data_loss_decision(true, false), DataLossDecision::Proceed);
     }
 
     #[test]

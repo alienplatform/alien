@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 /// What the setup update does to the removed resource. The engine does not know how setup is
 /// applied (CloudFormation, Terraform or Helm) and the generated setups differ per method and
-/// cloud, so it only reports the removal; the platform refines the outcome from the setup method.
+/// cloud, so it only reports the removal; the consumer refines the outcome from the setup method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DataChangeOutcome {
@@ -38,7 +38,7 @@ pub struct DataChange {
 fn holds_data(resource_type: &str) -> bool {
     matches!(
         resource_type,
-        "postgres" | "redis" | "storage" | "kv" | "vault" | "key"
+        "postgres" | "redis" | "storage" | "kv" | "vault" | "key" | "experimental/aws-opensearch"
     )
 }
 
@@ -50,6 +50,7 @@ fn type_name(resource_type: &str) -> &str {
         "kv" => "Key-value store",
         "vault" => "Vault",
         "key" => "Encryption key",
+        "experimental/aws-opensearch" => "Search domain",
         other => other,
     }
 }
@@ -120,9 +121,6 @@ pub fn frozen_data_changes(old: &Stack, new: &Stack) -> Vec<DataChange> {
         if kept_by_setup {
             continue;
         }
-        let Some(entry) = old.resources.get(&id) else {
-            continue;
-        };
         let resource_type = entry.config.resource_type().to_string();
         if !holds_data(&resource_type) {
             continue;
