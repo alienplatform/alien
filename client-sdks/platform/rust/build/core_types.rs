@@ -2,7 +2,9 @@
 //! as `alien-core` values instead of a generated copy of the vendored spec, so a field that
 //! `alien-core` has and the spec lacks is serialized instead of silently dropped.
 //!
-//! Only the properties listed here change, so responses stay generated and lenient.
+//! Response properties that carry the same state are left as raw JSON (`serde_json::Value`). A
+//! generated response type would drop a field the spec lacks at decode time; raw JSON loses
+//! nothing, and the caller decodes each record into `alien-core` itself.
 
 use serde_json::{json, Map, Value};
 
@@ -28,6 +30,15 @@ const REQUEST_PROPERTIES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// (response schema, property): kept as raw JSON, wire format unchanged.
+const RAW_RESPONSE_PROPERTIES: &[(&str, &str)] = &[
+    ("Deployment", "runtimeMetadata"),
+    ("Deployment", "stackState"),
+    ("Deployment", "environmentInfo"),
+    ("SyncAcquireResponseDeployment", "current"),
+    ("SyncReconcileResponse", "current"),
+];
+
 /// Points the listed request properties at stub components that progenitor replaces with the
 /// `alien-core` types. Keeps `nullable` and fails when a listed property is gone, so a spec
 /// refresh cannot silently stop the replacement.
@@ -47,6 +58,14 @@ pub fn replace_core_types(spec: &mut Value) {
         } else {
             reference
         };
+    }
+    for (schema, property) in RAW_RESPONSE_PROPERTIES {
+        let slot = schemas
+            .get_mut(*schema)
+            .and_then(|s| s.get_mut("properties"))
+            .and_then(|p| p.get_mut(*property))
+            .unwrap_or_else(|| panic!("{schema}.{property} is missing from the Platform spec"));
+        *slot = json!({"nullable": true});
     }
     for (name, _) in CORE_TYPES {
         schemas.insert(

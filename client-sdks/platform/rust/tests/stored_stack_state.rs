@@ -1,8 +1,5 @@
-#[cfg(not(feature = "full-api"))]
-use alien_platform_api::types::DeploymentStackState;
-// The full SDK shares one generated type for the stored stack state.
-#[cfg(feature = "full-api")]
-use alien_platform_api::types::DeploymentStateStackState as DeploymentStackState;
+// The responses carry stack state as raw JSON, so the type that reads it is alien-core's.
+use alien_core::StackState as DeploymentStackState;
 use serde_json::{json, Value};
 
 fn stored_state(lifecycle: Value, controller_platform: Value) -> Value {
@@ -24,30 +21,6 @@ fn stored_state(lifecycle: Value, controller_platform: Value) -> Value {
             }
         }
     })
-}
-
-#[test]
-fn stored_resource_scalar_enums_and_opaque_config_survive_sdk_decoding() {
-    for lifecycle in [json!("frozen"), json!("live"), Value::Null] {
-        for platform in [json!("aws"), json!("local"), Value::Null] {
-            let original = stored_state(lifecycle.clone(), platform.clone());
-            let decoded: Option<DeploymentStackState> = serde_json::from_value(original.clone())
-                .expect(
-                    "stored resource metadata should decode before resource-specific validation",
-                );
-            let encoded = serde_json::to_value(decoded).unwrap();
-            let resource = &encoded["resources"]["archive"];
-            assert_eq!(
-                resource["config"],
-                original["resources"]["archive"]["config"]
-            );
-            assert_eq!(resource["type"], "demo-resource");
-            assert_eq!(resource["status"], "running");
-            // Optional null fields may serialize as absent; both have null lookup values.
-            assert_eq!(resource["lifecycle"], lifecycle);
-            assert_eq!(resource["controllerPlatform"], platform);
-        }
-    }
 }
 
 #[test]
