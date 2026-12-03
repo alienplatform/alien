@@ -1002,13 +1002,19 @@ impl PreflightRunner {
                 // independently required Frozen handoff behind a generic error.
                 // Intrinsically invalid releases still fail ordinary validation.
                 if !compatibility_summary.success && compile_checks_succeeded {
-                    let mut message = compatibility_summary
-                        .results
-                        .iter()
-                        .chain(all_results.iter())
-                        .flat_map(|result| result.errors.iter().cloned())
-                        .collect::<Vec<_>>()
-                        .join("; ");
+                    let data_changes =
+                        crate::compatibility::frozen_data_changes(old_stack, &mutated_stack);
+                    // What the update does to data leads the message, on its own lines.
+                    let mut message = crate::compatibility::data_warning_text(&data_changes);
+                    message.push_str(
+                        &compatibility_summary
+                            .results
+                            .iter()
+                            .chain(all_results.iter())
+                            .flat_map(|result| result.errors.iter().cloned())
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    );
                     if let Some(mismatch) = &authorization_mismatch {
                         message.push_str(&format!(
                             "; the recorded setup update authorization does not cover this update ({mismatch})"
@@ -1016,10 +1022,7 @@ impl PreflightRunner {
                     }
                     return Err(AlienError::new(ErrorData::SetupRequired {
                         message,
-                        data_changes: crate::compatibility::frozen_data_changes(
-                            old_stack,
-                            &mutated_stack,
-                        ),
+                        data_changes,
                     }));
                 }
                 all_results.extend(compatibility_summary.results);
@@ -2353,6 +2356,9 @@ mod setup_update_authorization_tests {
             .expect_err("a removed frozen resource needs setup");
         assert_eq!(error.code, "DEPLOYMENT_SETUP_REQUIRED");
         let context = error.context.expect("context");
+        assert!(context["message"].as_str().unwrap().starts_with(
+            "This update deletes data:\n- Database 'db' is deleted with all its data."
+        ));
         assert_eq!(
             context["data_changes"],
             serde_json::json!([{

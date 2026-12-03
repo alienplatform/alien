@@ -47,6 +47,62 @@ fn outcome_of(resource_type: &str) -> Option<DataChangeOutcome> {
     }
 }
 
+fn type_name(resource_type: &str) -> &str {
+    match resource_type {
+        "postgres" => "Database",
+        "redis" => "Cache",
+        "storage" => "Storage bucket",
+        "kv" => "Key-value store",
+        "vault" => "Vault",
+        "key" => "Encryption key",
+        other => other,
+    }
+}
+
+impl DataChange {
+    /// One plain sentence on what the update does to this resource and its data.
+    pub fn sentence(&self) -> String {
+        let name = format!("{} '{}'", type_name(&self.resource_type), self.resource_id);
+        let rename = self
+            .likely_replacement
+            .as_ref()
+            .map(|new| {
+                format!(
+                    " This looks like a rename ('{}' → '{new}'): the data does not move to the new one.",
+                    self.resource_id
+                )
+            })
+            .unwrap_or_default();
+        match self.outcome {
+            DataChangeOutcome::Deleted => {
+                format!("{name} is deleted with all its data. No final snapshot is kept.{rename}")
+            }
+            DataChangeOutcome::Kept => format!(
+                "{name} is no longer managed by setup. It is kept, still holds its data and keeps billing until you delete it yourself.{rename}"
+            ),
+            DataChangeOutcome::Removed => format!(
+                "{name} is removed. Check what happens to its data before you continue.{rename}"
+            ),
+        }
+    }
+}
+
+/// The text that leads a setup-required message when the update removes data: a heading and one
+/// line per resource, closed by a blank line, so it reads first and on its own lines.
+pub fn data_warning_text(changes: &[DataChange]) -> String {
+    if changes.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = changes
+        .iter()
+        .map(|c| format!("- {}", c.sentence()))
+        .collect();
+    format!("{DATA_WARNING_HEADING}\n{}\n\n", lines.join("\n"))
+}
+
+/// The first line of [`data_warning_text`].
+pub const DATA_WARNING_HEADING: &str = "This update deletes data:";
+
 /// The data-holding frozen resources of `old` that `new` no longer has.
 pub fn frozen_data_changes(old: &Stack, new: &Stack) -> Vec<DataChange> {
     let frozen_ids = |stack: &Stack| -> BTreeSet<String> {
@@ -136,6 +192,19 @@ mod tests {
                 likely_replacement: Some("postgres".into()),
             }]
         );
+    }
+
+    #[test]
+    fn the_warning_text_leads_with_data_loss_on_its_own_lines() {
+        let old = stack(vec![("db", postgres("db"))]);
+        let new = stack(vec![("postgres", postgres("postgres"))]);
+        let text = data_warning_text(&frozen_data_changes(&old, &new));
+        assert!(text.starts_with(
+            "This update deletes data:\n- Database 'db' is deleted with all its data."
+        ));
+        assert!(text.contains("the data does not move"));
+        assert!(text.ends_with("\n\n"));
+        assert_eq!(data_warning_text(&[]), "");
     }
 
     #[test]

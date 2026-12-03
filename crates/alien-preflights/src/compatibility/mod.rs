@@ -9,7 +9,9 @@ pub mod narrowing;
 pub mod permission_profiles_unchanged;
 pub mod sandbox_setup_inputs_unchanged;
 
-pub use data_changes::{frozen_data_changes, DataChange, DataChangeOutcome};
+pub use data_changes::{
+    data_warning_text, frozen_data_changes, DataChange, DataChangeOutcome, DATA_WARNING_HEADING,
+};
 pub use frozen_resources_unchanged::{
     resolve_empty_frozen_input_references, unused_frozen_additions, FrozenResourcesUnchangedCheck,
 };
