@@ -1,5 +1,7 @@
 use progenitor::{GenerationSettings, InterfaceStyle};
 
+#[path = "build/core_types.rs"]
+mod core_types;
 #[path = "build/merged_type_names.rs"]
 mod merged_type_names;
 #[path = "build/openapi_filter.rs"]
@@ -26,7 +28,9 @@ fn run() {
     // Keep the specification in rustc's dependency graph as well as Cargo's
     // build-script watch list so restored build caches cannot reuse code that
     // was generated from an older API schema.
-    let full_spec: serde_json::Value = serde_json::from_str(include_str!("openapi.json")).unwrap();
+    let mut full_spec: serde_json::Value =
+        serde_json::from_str(include_str!("openapi.json")).unwrap();
+    core_types::replace_core_types(&mut full_spec);
     let content = if cfg!(feature = "full-api") {
         let normalized_spec = openapi_filter::normalize_openapi(&full_spec).unwrap();
         let (merged_spec, unmerged_spec, positioned_spec) =
@@ -60,10 +64,15 @@ fn run() {
 
 fn generate(spec: serde_json::Value) -> syn::File {
     let spec = serde_json::from_value(spec).unwrap();
-    let mut generator = progenitor::Generator::new(
-        GenerationSettings::new()
-            .with_interface(InterfaceStyle::Builder)
-            .with_crate("std", progenitor::CrateVers::Any, None),
+    let mut settings = GenerationSettings::new();
+    settings.with_interface(InterfaceStyle::Builder).with_crate(
+        "std",
+        progenitor::CrateVers::Any,
+        None,
     );
+    for (name, path) in core_types::CORE_TYPES {
+        settings.with_replacement(*name, *path, std::iter::empty());
+    }
+    let mut generator = progenitor::Generator::new(&settings);
     syn::parse2(generator.generate_tokens(&spec).unwrap()).unwrap()
 }
