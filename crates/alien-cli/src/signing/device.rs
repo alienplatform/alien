@@ -951,9 +951,17 @@ mod yubikey {
     /// The ECDH secret of the 9d key and the peer key, through a named pipe.
     fn ecdh_secret(dir: &Path, module: &str, pin: &str) -> Result<Zeroizing<[u8; 32]>> {
         use std::io::Read as _;
-        let pipe = dir.join("secret.pipe");
+        // A fresh private directory per attempt: a pipe left by an interrupted
+        // attempt can't block the next one.
+        let scratch = tempfile::Builder::new()
+            .prefix("alien-ecdh-")
+            .tempdir()
+            .into_alien_error()
+            .context(file_failed(dir, "make a private directory for the pipe"))?;
+        let pipe = scratch.path().join("secret.pipe");
+        let pipe_name = pipe.to_string_lossy().to_string();
         run(
-            Command::new("mkfifo").args(["-m", "600", "secret.pipe"]),
+            Command::new("mkfifo").args(["-m", "600", &pipe_name]),
             dir,
             None,
             "make the pipe for the ECDH secret",
@@ -983,7 +991,7 @@ mod yubikey {
                 "--input-file",
                 super::PEER_FILE,
                 "--output-file",
-                "secret.pipe",
+                &pipe_name,
             ]);
             run(
                 &mut command,
@@ -998,7 +1006,6 @@ mod yubikey {
                 .context(signing_failed("read the ECDH secret from the YubiKey"))?;
             Ok(secret)
         })();
-        let _ = std::fs::remove_file(&pipe);
         result
     }
 
@@ -1102,7 +1109,7 @@ FileHandle.standardOutput.write(key.publicKey.derRepresentation.base64EncodedDat
     // Line 3: the ML-DSA-65 public key (`mldsa`), or the ECDH secret (`seed`)
     // that the CLI hashes into the seed. One authentication context covers
     // every key made here, so Touch ID asks once.
-    const CREATE_COMPOSITE: &str = r#"// alien-helper: create-composite
+    const CREATE_MLDSA: &str = r#"// alien-helper: create-mldsa
 import CryptoKit
 import Foundation
 import LocalAuthentication
@@ -1111,20 +1118,31 @@ guard let access = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUn
 let context = LAContext()
 let key = try SecureEnclave.P256.Signing.PrivateKey(accessControl: access, authenticationContext: context)
 try key.dataRepresentation.write(to: URL(fileURLWithPath: "key.blob"))
-var lines = [key.publicKey.derRepresentation.base64EncodedString()]
-if #available(macOS 26.0, *) {
-    let mldsa = try SecureEnclave.MLDSA65.PrivateKey(accessControl: access, authenticationContext: context)
-    try mldsa.dataRepresentation.write(to: URL(fileURLWithPath: "mldsa.blob"))
-    lines.append("mldsa")
-    lines.append(mldsa.publicKey.rawRepresentation.base64EncodedString())
-} else {
-    let agree = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: access, authenticationContext: context)
-    try agree.dataRepresentation.write(to: URL(fileURLWithPath: "agree.blob"))
-    let peer = try P256.KeyAgreement.PublicKey(derRepresentation: try Data(contentsOf: URL(fileURLWithPath: "peer.der")))
-    let secret = try agree.sharedSecretFromKeyAgreement(with: peer)
-    lines.append("seed")
-    lines.append(secret.withUnsafeBytes { Data($0) }.base64EncodedString())
-}
+guard #available(macOS 26.0, *) else { exit(4) }
+let mldsa = try SecureEnclave.MLDSA65.PrivateKey(accessControl: access, authenticationContext: context)
+try mldsa.dataRepresentation.write(to: URL(fileURLWithPath: "mldsa.blob"))
+let lines = [key.publicKey.derRepresentation.base64EncodedString(), "mldsa", mldsa.publicKey.rawRepresentation.base64EncodedString()]
+FileHandle.standardOutput.write(lines.joined(separator: "\n").data(using: .utf8)!)
+"#;
+
+    // Line 1: the P-256 public key (DER, base64). Line 2: `seed`. Line 3: the
+    // ECDH secret that the CLI hashes into the seed. This script names no
+    // macOS 26 type, so it compiles with an older SDK. One authentication
+    // context covers both keys, so Touch ID asks once.
+    const CREATE_SEALED: &str = r#"// alien-helper: create-sealed
+import CryptoKit
+import Foundation
+import LocalAuthentication
+var error: Unmanaged<CFError>?
+guard let access = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, [.privateKeyUsage, .userPresence], &error) else { exit(2) }
+let context = LAContext()
+let key = try SecureEnclave.P256.Signing.PrivateKey(accessControl: access, authenticationContext: context)
+try key.dataRepresentation.write(to: URL(fileURLWithPath: "key.blob"))
+let agree = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: access, authenticationContext: context)
+try agree.dataRepresentation.write(to: URL(fileURLWithPath: "agree.blob"))
+let peer = try P256.KeyAgreement.PublicKey(derRepresentation: try Data(contentsOf: URL(fileURLWithPath: "peer.der")))
+let secret = try agree.sharedSecretFromKeyAgreement(with: peer)
+let lines = [key.publicKey.derRepresentation.base64EncodedString(), "seed", secret.withUnsafeBytes { Data($0) }.base64EncodedString()]
 FileHandle.standardOutput.write(lines.joined(separator: "\n").data(using: .utf8)!)
 "#;
 
@@ -1195,16 +1213,23 @@ FileHandle.standardOutput.write(lines.joined(separator: "\n").data(using: .utf8)
                 .context(signing_failed("read the Secure Enclave public key"));
         }
         let peer = super::write_peer(dir)?;
+        // The script is chosen here, not in Swift: a name from a newer SDK
+        // fails to compile even behind `#available`.
+        let script = if can_hold_mldsa() {
+            CREATE_MLDSA
+        } else {
+            CREATE_SEALED
+        };
         let output = swift(
             dir,
-            CREATE_COMPOSITE,
+            script,
             &[],
             "create the Secure Enclave key and its ML-DSA-65 half",
         )?;
         public_from_created(&output, &peer)
     }
 
-    /// The composite public key from [`CREATE_COMPOSITE`]'s output.
+    /// The composite public key from [`CREATE_MLDSA`]'s or [`CREATE_SEALED`]'s output.
     pub(super) fn public_from_created(output: &str, peer: &[u8]) -> Result<PublicKey> {
         let lines: Vec<&str> = output.lines().map(str::trim).collect();
         let [p256, mode, material] = lines.as_slice() else {
@@ -1350,12 +1375,17 @@ FileHandle.standardOutput.write(lines.joined(separator: "\n").data(using: .utf8)
             .collect()
     }
 
-    fn swift(dir: &Path, script: &str, input: &[u8], action: &str) -> Result<String> {
+    fn swift(
+        dir: &Path,
+        script: &str,
+        input: &[u8],
+        action: &str,
+    ) -> Result<zeroize::Zeroizing<String>> {
         let path = dir.join("helper.swift");
         std::fs::write(&path, script)
             .into_alien_error()
             .context(file_failed(dir, "write the Secure Enclave helper"))?;
-        let output = output(tool("swift").arg("helper.swift"), dir, Some(input), action);
+        let output = secret_output(tool("swift").arg("helper.swift"), dir, Some(input), action);
         let _ = std::fs::remove_file(path);
         output
     }
@@ -1385,6 +1415,17 @@ fn run(command: &mut Command, dir: &Path, input: Option<&[u8]>, action: &str) ->
 }
 
 fn output(command: &mut Command, dir: &Path, input: Option<&[u8]>, action: &str) -> Result<String> {
+    secret_output(command, dir, input, action).map(|text| text.to_string())
+}
+
+/// Like [`output`], for a tool that prints key material: the captured bytes
+/// and the text are cleared when dropped.
+fn secret_output(
+    command: &mut Command,
+    dir: &Path,
+    input: Option<&[u8]>,
+    action: &str,
+) -> Result<zeroize::Zeroizing<String>> {
     let program = command.get_program().to_string_lossy().to_string();
     let mut child = command
         .current_dir(dir)
@@ -1420,7 +1461,16 @@ fn output(command: &mut Command, dir: &Path, input: Option<&[u8]>, action: &str)
             ),
         }));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    let mut stdout = zeroize::Zeroizing::new(output.stdout);
+    match String::from_utf8(std::mem::take(&mut *stdout)) {
+        Ok(text) => Ok(zeroize::Zeroizing::new(text)),
+        Err(error) => {
+            drop(zeroize::Zeroizing::new(error.into_bytes()));
+            Err(AlienError::new(ErrorData::SigningFailed {
+                message: format!("{action}: '{program}' printed text that isn't UTF-8"),
+            }))
+        }
+    }
 }
 
 fn public_from_der(path: &Path) -> Result<PublicKey> {
@@ -1600,7 +1650,7 @@ secret() {
   openssl pkeyutl -derive -inkey agree.blob -peerkey peer.der -peerform DER | b64
 }
 case "$(head -1 helper.swift)" in
-*create-composite*)
+*create-sealed*)
   openssl ecparam -name prime256v1 -genkey -noout -out key.blob 2>/dev/null
   openssl ecparam -name prime256v1 -genkey -noout -out agree.blob 2>/dev/null
   openssl ec -in key.blob -pubout -outform DER 2>/dev/null | b64; echo

@@ -102,6 +102,7 @@ pub async fn plan(
         }
     } else {
         let device = if interactive {
+            let algorithm = algorithm_for_list(&home, &list.body, algorithm)?;
             Some(home.device_or_create(algorithm)?)
         } else {
             home.device()?
@@ -451,6 +452,36 @@ pub fn refuse_p256_on_hybrid_list(current: &SignerListBody, next: &SignerListBod
             ),
         })),
         None => Ok(()),
+    }
+}
+
+/// The key type to make for a device that has no key yet: asked for, or
+/// `ecdsa-p256+mldsa65` when the list holds no P-256 key (a P-256 key could
+/// not be added to it). Decided before any key is made, so nothing unusable
+/// is saved. A device that has a key keeps its type.
+pub fn algorithm_for_list(
+    home: &super::SigningHome,
+    list: &SignerListBody,
+    asked: Option<Algorithm>,
+) -> Result<Option<Algorithm>> {
+    if home.device()?.is_some() {
+        return Ok(asked);
+    }
+    let has_p256 = list.signers.iter().any(|signer| {
+        PublicKey::parse(&signer.key).is_ok_and(|key| key.algorithm() == Algorithm::EcdsaP256)
+    });
+    if has_p256 {
+        return Ok(asked);
+    }
+    match asked {
+        Some(Algorithm::EcdsaP256) => Err(AlienError::new(ErrorData::SigningFailed {
+            message: format!(
+                "This device list only holds {} keys; make this device's key with `--algorithm {}`.",
+                Algorithm::EcdsaP256MlDsa65.display_name(),
+                Algorithm::EcdsaP256MlDsa65.as_str()
+            ),
+        })),
+        _ => Ok(Some(Algorithm::EcdsaP256MlDsa65)),
     }
 }
 

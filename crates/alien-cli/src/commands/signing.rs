@@ -1833,6 +1833,7 @@ async fn recover(ctx: &ExecutionMode, algorithm: Option<Algorithm>) -> Result<()
         })?;
     let recovery_signer = recovery_signer.clone();
     let home = SigningHome::current()?;
+    let algorithm = release::algorithm_for_list(&home, &list.body, algorithm)?;
     let (record, device) = home.device_or_create(algorithm)?;
     let mut body = list.body.clone();
     let lost: Vec<String> = body
@@ -1875,6 +1876,7 @@ async fn recover(ctx: &ExecutionMode, algorithm: Option<Algorithm>) -> Result<()
     }
     body.admin_threshold = 1;
     body.recovered = true;
+    release::refuse_p256_on_hybrid_list(&list.body, &body)?;
     let signer = StatementSigner::Key {
         id: recovery_signer.id.clone(),
         key: recovery,
