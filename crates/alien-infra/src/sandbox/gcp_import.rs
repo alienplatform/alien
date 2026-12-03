@@ -5,7 +5,7 @@ use alien_core::{
         data::{GcpAgentPlatformEngineImportData, GcpSandboxImportData},
         ImportContext,
     },
-    ErrorData as CoreErrorData, ResourceStatus, Result, StackResourceState,
+    ErrorData as CoreErrorData, ResourceStatus, Result, Sandbox, SandboxEgress, StackResourceState,
 };
 use alien_error::AlienError;
 
@@ -81,7 +81,11 @@ impl ResourceImporter for GcpSandboxImporter {
     /// the private endpoint are the controller's, so a re-import of the same sandbox keeps its
     /// state and takes only those two facts. Replacing it would send a serving sandbox back to its
     /// create entry, where an `internet` sandbox finds its signing key already written and stops.
-    /// A torn-down entry, or one in another region, holds nothing to keep.
+    ///
+    /// The fresh import still wins in three cases. A torn-down entry, or one in another region,
+    /// holds nothing to keep. An `internet` sandbox with no gateway and no key yet, one that served
+    /// before its gateway existed, gets the gateway only from the create entry; the template it
+    /// builds there replaces the old one, which the reap after it removes.
     fn merge_reimport(
         &self,
         existing: StackResourceState,
@@ -94,28 +98,36 @@ impl ResourceImporter for GcpSandboxImporter {
         ) else {
             return Ok(imported);
         };
-        let unreadable = |error: String| {
-            AlienError::new(CoreErrorData::GenericError {
-                message: format!(
-                    "sandbox '{}' has unreadable controller state: {error}",
-                    ctx.resource_id
-                ),
-            })
-        };
-        let imported_controller: GcpAgentPlatformTemplateController =
-            serde_json::from_value(imported_state)
-                .map_err(|error| unreadable(error.to_string()))?;
-        let mut merged: GcpAgentPlatformTemplateController = serde_json::from_value(existing_state)
-            .map_err(|error| unreadable(error.to_string()))?;
+        let imported_controller = read_controller(imported_state, ctx)?;
+        let mut merged = read_controller(existing_state, ctx)?;
 
         let torn_down = matches!(
             existing.status,
             ResourceStatus::Deleted | ResourceStatus::Deleting
         );
-        if torn_down || merged.region != imported_controller.region {
+        let needs_gateway = ctx
+            .resource
+            .config
+            .downcast_ref::<Sandbox>()
+            .is_some_and(|sandbox| sandbox.egress == SandboxEgress::Internet)
+            && !merged.egress_ready
+            && merged.egress_public_key.is_none();
+        if torn_down || needs_gateway || merged.region != imported_controller.region {
             return Ok(imported);
         }
-        merged.preview_service_account = imported_controller.preview_service_account;
+        merged.preview_service_account = imported_controller.preview_service_account.clone();
+
+        // A retry of a failed sandbox resumes from the state saved at the failure, so that state
+        // takes the new signing identity too.
+        let last_failed_state = match existing.last_failed_state.clone() {
+            Some(state) => {
+                let mut failed = read_controller(state, ctx)?;
+                failed.preview_service_account =
+                    imported_controller.preview_service_account.clone();
+                Some(write_controller(&failed, ctx)?)
+            }
+            None => None,
+        };
 
         let remote_binding_params = if ctx.resource.publishes_binding_params() {
             merged.get_binding_params().map_err(|error| {
@@ -129,24 +141,44 @@ impl ResourceImporter for GcpSandboxImporter {
         } else {
             None
         };
-        let outputs = merged.get_outputs();
-        let internal_state = serialize_controller(&merged).map_err(|error| {
-            AlienError::new(CoreErrorData::JsonSerializationFailed {
-                reason: format!(
-                    "controller serialization failed for resource '{}': {error}",
-                    ctx.resource_id
-                ),
-            })
-        })?;
 
         Ok(StackResourceState {
-            internal_state: Some(internal_state),
-            outputs,
+            internal_state: Some(write_controller(&merged, ctx)?),
+            outputs: merged.get_outputs(),
             remote_binding_params,
+            last_failed_state,
             lifecycle: Some(ctx.resource.lifecycle),
             ..existing
         })
     }
+}
+
+fn read_controller(
+    state: serde_json::Value,
+    ctx: &ImportContext<'_>,
+) -> Result<GcpAgentPlatformTemplateController> {
+    serde_json::from_value(state).map_err(|error| {
+        AlienError::new(CoreErrorData::GenericError {
+            message: format!(
+                "sandbox '{}' has unreadable controller state: {error}",
+                ctx.resource_id
+            ),
+        })
+    })
+}
+
+fn write_controller(
+    controller: &GcpAgentPlatformTemplateController,
+    ctx: &ImportContext<'_>,
+) -> Result<serde_json::Value> {
+    serialize_controller(controller).map_err(|error| {
+        AlienError::new(CoreErrorData::JsonSerializationFailed {
+            reason: format!(
+                "controller serialization failed for resource '{}': {error}",
+                ctx.resource_id
+            ),
+        })
+    })
 }
 
 #[cfg(test)]
@@ -186,13 +218,17 @@ mod tests {
     }
 
     fn sandbox_config() -> Resource {
+        sandbox_config_with(SandboxEgress::None)
+    }
+
+    fn sandbox_config_with(egress: SandboxEgress) -> Resource {
         Resource::new(
             Sandbox::new("agents".to_string())
                 .code(SandboxCode::Image {
                     image: "python:3.12".to_string(),
                     bundled_from: None,
                 })
-                .egress(SandboxEgress::None)
+                .egress(egress)
                 .lifecycle(SandboxLifecyclePolicy {
                     max_lifetime_seconds: None,
                     idle_pause_seconds: None,
@@ -278,8 +314,10 @@ mod tests {
         );
     }
 
-    /// Both halves of a GCP sandbox must be registered, or registration of the generated package
-    /// fails with `ImportRegistrationMissing` for whichever one is absent.
+    fn internet_sandbox_config() -> Resource {
+        sandbox_config_with(SandboxEgress::Internet)
+    }
+
     fn import(ctx: &ImportContext<'_>, preview_service_account: &str) -> StackResourceState {
         GcpSandboxImporter
             .import(
@@ -292,24 +330,38 @@ mod tests {
             .expect("a sandbox imports")
     }
 
-    /// The state of a sandbox that has served: its template, and the public half of the egress
-    /// signing key it wrote.
-    fn serving(mut state: StackResourceState) -> StackResourceState {
-        let mut controller: GcpAgentPlatformTemplateController =
-            serde_json::from_value(state.internal_state.take().unwrap()).unwrap();
-        controller.state = GcpAgentPlatformTemplateState::Ready;
-        controller.template_id = Some("4331723969716551680".to_string());
-        controller.egress_public_key = Some(crate::sandbox::egress::GatewayPublicKey {
-            kid: "kid-1".to_string(),
-            public_key: "public-1".to_string(),
-        });
-        state.internal_state = Some(serialize_controller(&controller).unwrap());
-        state.status = ResourceStatus::Running;
-        state
+    fn controller_of(state: serde_json::Value) -> GcpAgentPlatformTemplateController {
+        serde_json::from_value(state).unwrap()
     }
 
     fn controller(state: &StackResourceState) -> GcpAgentPlatformTemplateController {
-        serde_json::from_value(state.internal_state.clone().unwrap()).unwrap()
+        controller_of(state.internal_state.clone().unwrap())
+    }
+
+    fn with_controller(
+        mut state: StackResourceState,
+        edit: impl FnOnce(&mut GcpAgentPlatformTemplateController),
+    ) -> StackResourceState {
+        let mut controller = controller_of(state.internal_state.take().unwrap());
+        edit(&mut controller);
+        state.internal_state = Some(serialize_controller(&controller).unwrap());
+        state
+    }
+
+    /// The state of an `internet` sandbox that has served: its template, its gateway ready, and
+    /// the public half of the egress signing key it wrote.
+    fn serving(state: StackResourceState) -> StackResourceState {
+        let mut state = with_controller(state, |controller| {
+            controller.state = GcpAgentPlatformTemplateState::Ready;
+            controller.template_id = Some("1234567890".to_string());
+            controller.egress_ready = true;
+            controller.egress_public_key = Some(crate::sandbox::egress::GatewayPublicKey {
+                kid: "kid-1".to_string(),
+                public_key: "public-1".to_string(),
+            });
+        });
+        state.status = ResourceStatus::Running;
+        state
     }
 
     /// A setup rerun keeps a serving sandbox serving: without its key's public half an
@@ -317,7 +369,7 @@ mod tests {
     #[test]
     fn a_setup_rerun_keeps_the_template_and_signing_key_of_a_serving_sandbox() {
         let settings = StackSettings::default();
-        let sandbox = entry(sandbox_config(), ResourceLifecycle::Frozen);
+        let sandbox = entry(internet_sandbox_config(), ResourceLifecycle::Frozen);
         let ctx = import_context(&settings, &sandbox, "agents");
         let existing = serving(import(&ctx, "old-preview@proj.iam.gserviceaccount.com"));
 
@@ -332,7 +384,8 @@ mod tests {
         assert_eq!(merged.status, ResourceStatus::Running);
         let merged = controller(&merged);
         assert!(matches!(merged.state, GcpAgentPlatformTemplateState::Ready));
-        assert_eq!(merged.template_id.as_deref(), Some("4331723969716551680"));
+        assert_eq!(merged.template_id.as_deref(), Some("1234567890"));
+        assert!(merged.egress_ready);
         assert_eq!(
             merged.egress_public_key.map(|key| key.kid),
             Some("kid-1".to_string())
@@ -344,11 +397,69 @@ mod tests {
         );
     }
 
+    /// An `internet` sandbox that served before its gateway existed has no key yet, and only the
+    /// create entry gives it one, so its re-import starts it again.
+    #[test]
+    fn a_setup_rerun_gives_an_internet_sandbox_without_a_gateway_its_gateway() {
+        let settings = StackSettings::default();
+        let sandbox = entry(internet_sandbox_config(), ResourceLifecycle::Frozen);
+        let ctx = import_context(&settings, &sandbox, "agents");
+        let existing = with_controller(
+            serving(import(&ctx, "preview@proj.iam.gserviceaccount.com")),
+            |controller| {
+                controller.egress_ready = false;
+                controller.egress_public_key = None;
+            },
+        );
+
+        let merged = GcpSandboxImporter
+            .merge_reimport(
+                existing,
+                import(&ctx, "preview@proj.iam.gserviceaccount.com"),
+                &ctx,
+            )
+            .expect("a re-import merges");
+
+        assert_eq!(merged.status, ResourceStatus::Provisioning);
+        assert!(matches!(
+            controller(&merged).state,
+            GcpAgentPlatformTemplateState::CreateStart
+        ));
+    }
+
+    /// A retry of a failed sandbox resumes from the state saved at the failure, which must carry
+    /// the signing identity setup now holds, not the one it replaced.
+    #[test]
+    fn a_setup_rerun_gives_a_failed_sandbox_the_new_signing_identity_for_its_retry() {
+        let settings = StackSettings::default();
+        let sandbox = entry(internet_sandbox_config(), ResourceLifecycle::Frozen);
+        let ctx = import_context(&settings, &sandbox, "agents");
+        let mut existing = serving(import(&ctx, "old-preview@proj.iam.gserviceaccount.com"));
+        existing.last_failed_state = existing.internal_state.clone();
+        existing.status = ResourceStatus::UpdateFailed;
+
+        let merged = GcpSandboxImporter
+            .merge_reimport(
+                existing,
+                import(&ctx, "new-preview@proj.iam.gserviceaccount.com"),
+                &ctx,
+            )
+            .expect("a re-import merges");
+
+        assert_eq!(merged.status, ResourceStatus::UpdateFailed);
+        let failed = controller_of(merged.last_failed_state.expect("the failed state is kept"));
+        assert_eq!(failed.template_id.as_deref(), Some("1234567890"));
+        assert_eq!(
+            failed.preview_service_account.as_deref(),
+            Some("new-preview@proj.iam.gserviceaccount.com")
+        );
+    }
+
     /// A deleted sandbox holds nothing to keep, so its re-import starts it again.
     #[test]
     fn a_setup_rerun_over_a_deleted_sandbox_starts_it_again() {
         let settings = StackSettings::default();
-        let sandbox = entry(sandbox_config(), ResourceLifecycle::Frozen);
+        let sandbox = entry(internet_sandbox_config(), ResourceLifecycle::Frozen);
         let ctx = import_context(&settings, &sandbox, "agents");
         let mut existing = serving(import(&ctx, "preview@proj.iam.gserviceaccount.com"));
         existing.status = ResourceStatus::Deleted;
@@ -369,6 +480,8 @@ mod tests {
         assert_eq!(controller(&merged).template_id, None);
     }
 
+    /// Both halves of a GCP sandbox must be registered, or registration of the generated package
+    /// fails with `ImportRegistrationMissing` for whichever one is absent.
     #[test]
     fn both_gcp_sandbox_resources_have_a_registered_importer() {
         let registry = ImporterRegistry::built_in();
