@@ -24,7 +24,8 @@ use alien_core::release_statement::{
 use alien_core::{Platform, SetupPins, Stack, StackSigning};
 use alien_error::{AlienError, Context, IntoAlienError};
 use alien_signing::{
-    display_fingerprint, fingerprint, Algorithm, Envelope, Kind, RecoveryCode, ReleaseBody, Role,
+    display_fingerprint, fingerprint, Algorithm, Envelope, Kind, PublicKey, RecoveryCode, ReleaseBody,
+    Role,
     SetupTemplate, SignedStatement, Signer, SignerChain, SignerKind, SignerListBody,
 };
 use base64::Engine as _;
@@ -376,6 +377,7 @@ async fn request_trust(
     body.previous = Some(list.digest.clone());
     body.recovered = false;
     body.signers.push(signer.clone());
+    refuse_p256_on_hybrid_list(&list.body, &body)?;
 
     let pending = api.pending(&project).await?;
     let waiting = pending.into_iter().find(|change| {
@@ -423,6 +425,34 @@ pub fn added_signers<'a>(current: &SignerListBody, next: &'a SignerListBody) -> 
         .iter()
         .filter(|signer| !current.signers.iter().any(|old| old.key == signer.key))
         .collect()
+}
+
+/// A list with no `ecdsa-p256` key is hybrid only: a key that is only P-256
+/// can't be added to it, because every signature must come from a listed
+/// key with that key's type, and one P-256 key would reopen the list to a
+/// forged P-256 signature. The admin who wants P-256 back starts a new list.
+pub fn refuse_p256_on_hybrid_list(current: &SignerListBody, next: &SignerListBody) -> Result<()> {
+    let is_p256 = |key: &str| {
+        PublicKey::parse(key).is_ok_and(|key| key.algorithm() == Algorithm::EcdsaP256)
+    };
+    if current.signers.iter().any(|signer| is_p256(&signer.key)) {
+        return Ok(());
+    }
+    match added_signers(current, next)
+        .into_iter()
+        .find(|signer| is_p256(&signer.key))
+    {
+        Some(signer) => Err(AlienError::new(ErrorData::SigningFailed {
+            message: format!(
+                "{} has a {} key, and this device list has none: it only holds {} keys. Make that device's key with `--algorithm {}`.",
+                signer.id,
+                Algorithm::EcdsaP256.display_name(),
+                Algorithm::EcdsaP256MlDsa65.display_name(),
+                Algorithm::EcdsaP256MlDsa65.as_str()
+            ),
+        })),
+        None => Ok(()),
+    }
 }
 
 /// Digests of the enforcer builds compiled into this CLI.

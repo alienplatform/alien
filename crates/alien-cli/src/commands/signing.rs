@@ -208,6 +208,7 @@ impl Admin {
     /// Sign `body` as the next list version and store it. The signed list is
     /// checked to extend the verified chain before it is sent.
     fn sign_next(&self, body: SignerListBody, prompt: &str) -> Result<SignedStatement> {
+        release::refuse_p256_on_hybrid_list(&self.chain.current().body, &body)?;
         let envelope = next_list(&self.chain, body);
         if let Some(gesture) = self.signer.gesture() {
             print!("  {gesture} to {prompt} ▸ ");
@@ -2579,6 +2580,43 @@ mod tests {
             roles,
             label: Some(format!("{id}@example.com")),
         }
+    }
+
+    fn hybrid_signer(id: &str) -> Signer {
+        let mut signer = signer(id, 1, vec![Role::Release]);
+        signer.key = SecretKey::generate_with(Algorithm::EcdsaP256MlDsa65)
+            .unwrap()
+            .public_key()
+            .as_str()
+            .to_string();
+        signer
+    }
+
+    /// A list with no P-256 key refuses one; a list that still has one, or a
+    /// hybrid key on any list, is fine (that is how `rotate` moves a list).
+    #[test]
+    fn a_p256_only_key_is_not_added_to_a_list_without_one() {
+        let hybrid_only = body(vec![hybrid_signer("alice")]);
+        let mut with_p256 = hybrid_only.clone();
+        with_p256.signers.push(signer("bob", 2, vec![Role::Release]));
+        let error = release::refuse_p256_on_hybrid_list(&hybrid_only, &with_p256)
+            .expect_err("a P-256 key on a hybrid-only list");
+        assert!(error.message.contains("bob"), "{}", error.message);
+        assert!(error.message.contains("--algorithm ecdsa-p256+mldsa65"));
+
+        let mut with_hybrid = hybrid_only.clone();
+        with_hybrid.signers.push(hybrid_signer("carol"));
+        release::refuse_p256_on_hybrid_list(&hybrid_only, &with_hybrid).unwrap();
+
+        // The list already trusts a P-256 key: nothing new is exposed.
+        let mixed = body(vec![signer("alice", 1, vec![Role::Admin])]);
+        let mut more = mixed.clone();
+        more.signers.push(signer("bob", 2, vec![Role::Release]));
+        release::refuse_p256_on_hybrid_list(&mixed, &more).unwrap();
+
+        // Replacing the last P-256 key with a hybrid one is the rotation.
+        let rotated = body(vec![hybrid_signer("alice")]);
+        release::refuse_p256_on_hybrid_list(&mixed, &rotated).unwrap();
     }
 
     #[test]
