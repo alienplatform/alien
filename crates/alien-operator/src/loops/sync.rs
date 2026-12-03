@@ -6240,6 +6240,32 @@ mod tests {
         }
 
         #[test]
+        fn the_authorization_and_the_entries_arriving_in_one_response_adopt_in_that_response() {
+            // The Operator holds no authorization yet: the manager's response carries the
+            // authorization and the setup entries together. The authorization is applied first
+            // inside `apply_manager_control_state`, so the same call adopts.
+            let (mut local, manager) = local_with(Some(entry(
+                ResourceStatus::Provisioning,
+                Some(ResourceLifecycle::Frozen),
+                creating_role(),
+            )));
+            assert!(local
+                .runtime_metadata
+                .as_ref()
+                .unwrap()
+                .setup_update_authorization
+                .is_none());
+            assert!(apply_manager_control_state(&mut local, &manager));
+            assert!(local
+                .runtime_metadata
+                .as_ref()
+                .unwrap()
+                .setup_update_authorization
+                .is_some());
+            assert_eq!(worker_sa(&local).internal_state, Some(ready()));
+        }
+
+        #[test]
         fn a_failed_local_entry_is_replaced() {
             let (mut local, manager) = local_with(Some(entry(
                 ResourceStatus::ProvisionFailed,
