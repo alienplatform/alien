@@ -1470,7 +1470,7 @@ resource "google_project_iam_custom_role" "gcp_role_manage_container_link_load_b
   project     = var.gcp_project
   role_id     = format("role_%s_manage_container_link_load_balancer", local.gcp_custom_role_prefix)
   title       = "${local.deployment_name}: Manage Container Link Load Balancer"
-  description = "Used by ${local.deployment_name}. Create, read, use and delete the deployment's sandbox link load balancer parts (regional health checks and backend services, internal addresses, forwarding rules) and their firewall rules, by name. Resource prefix: ${local.resource_prefix}."
+  description = "Used by ${local.deployment_name}. Create, read, use and delete the deployment's internal load balancer parts (regional health checks and backend services, internal addresses, forwarding rules) and its firewall rules. Resource prefix: ${local.resource_prefix}."
   stage       = "GA"
   permissions = [
     "compute.addresses.create",
@@ -1539,7 +1539,7 @@ resource "google_project_iam_member" "gcp_role_manage_container_link_load_balanc
   condition {
     title       = "ContainerLinkLoadBalancerOnly"
     description = "Limit to ContainerLinkLoadBalancerOnly"
-    expression  = "(resource.name.startsWith(\"projects/${var.gcp_project}/regions/${var.gcp_region}/healthChecks/${local.resource_prefix}-\") || resource.name.startsWith(\"projects/${var.gcp_project}/regions/${var.gcp_region}/backendServices/${local.resource_prefix}-\") || resource.name.startsWith(\"projects/${var.gcp_project}/regions/${var.gcp_region}/addresses/${local.resource_prefix}-\") || resource.name.startsWith(\"projects/${var.gcp_project}/regions/${var.gcp_region}/forwardingRules/${local.resource_prefix}-\") || resource.name.startsWith(\"projects/${var.gcp_project}/global/firewalls/${local.resource_prefix}-\")) && resource.name.endsWith(\"-link\")"
+    expression  = "resource.name.startsWith(\"projects/${var.gcp_project}/regions/${var.gcp_region}/healthChecks/${local.resource_prefix}-\") || resource.name.startsWith(\"projects/${var.gcp_project}/regions/${var.gcp_region}/backendServices/${local.resource_prefix}-\") || resource.name.startsWith(\"projects/${var.gcp_project}/regions/${var.gcp_region}/addresses/${local.resource_prefix}-\") || resource.name.startsWith(\"projects/${var.gcp_project}/regions/${var.gcp_region}/forwardingRules/${local.resource_prefix}-\") || resource.name.startsWith(\"projects/${var.gcp_project}/global/firewalls/${local.resource_prefix}-\")"
   }
 }
 
