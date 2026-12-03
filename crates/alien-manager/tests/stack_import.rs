@@ -6526,3 +6526,34 @@ async fn an_unused_secret_value_is_not_refused_when_its_controller_defaults_to_o
     let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &body).await;
     assert_eq!(status, StatusCode::CREATED, "body = {json:#}");
 }
+
+/// The deployer declined a gated resource by leaving it out of the setup, which answers its gate
+/// off even though the request omits the value and the default is on. A secret that only applies
+/// when the gate is on is unused, so the early secret check must not refuse it.
+#[tokio::test]
+async fn an_unused_secret_value_is_not_refused_when_the_controller_is_answered_off_by_presence() {
+    let mut stack = stack_with_gated_storage("assets", "extras");
+    stack.inputs.push(
+        serde_json::from_value(serde_json::json!({
+            "id":"token", "kind":"secret", "providedBy":["deployer"], "required":false,
+            "label":"Token", "description":"Optional token",
+            "when":{"input":"extrasEnabled","equals":true}
+        }))
+        .unwrap(),
+    );
+    let fixture = make_fixture(Some(stack)).await;
+    let mut body = aws_s3_import_request("acme-prod", "us-east-1", "assets", "acme-imports");
+    body.resources.push(ImportedResource {
+        id: "deployer-secrets".to_string(),
+        resource_type: alien_core::Vault::RESOURCE_TYPE.into(),
+        import_data: serde_json::json!({
+            "accountId": "123456789012",
+            "region": "us-east-1",
+            "parameterPrefix": "acme-prod-deployer-secrets"
+        }),
+    });
+    body.input_values
+        .insert("token".into(), serde_json::json!("unused"));
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &body).await;
+    assert_eq!(status, StatusCode::CREATED, "body = {json:#}");
+}

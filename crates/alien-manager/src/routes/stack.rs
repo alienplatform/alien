@@ -385,8 +385,27 @@ async fn stack_import_as(
     } else {
         HashMap::new()
     };
+    // A gate the setup answered by leaving its resource out is answered, as on the normal path.
+    // An answer that cannot be derived is reported there.
+    let early_gate_answers = alien_deployment::resolve_frozen_gate_answers_from_presence(
+        source_stack,
+        &if automatic {
+            std::collections::HashSet::new()
+        } else {
+            req.resources
+                .iter()
+                .map(|resource| resource.id.clone())
+                .collect()
+        },
+        &req.input_values,
+        req.platform,
+    )
+    .unwrap_or_default();
     let early_values = {
         let mut values = early_group_values.clone();
+        for (id, value) in &early_gate_answers {
+            values.insert(id.clone(), serde_json::Value::Bool(*value));
+        }
         values.extend(req.input_values.clone());
         values
     };
