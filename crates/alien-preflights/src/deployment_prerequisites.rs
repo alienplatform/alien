@@ -809,8 +809,13 @@ impl DeploymentPrerequisiteCheck for ExternalBindingsRequiredCheck {
         let errors = external_binding_required_resources(stack, stack_state)
             .filter(|(resource_id, _, _)| !config.external_bindings.has(resource_id))
             .map(|(resource_id, _, resource_type)| {
+                let hint = if stack_state.platform == Platform::Kubernetes {
+                    format!(" Set the Helm value 'infrastructure.{resource_id}' to bind it.")
+                } else {
+                    String::new()
+                };
                 format!(
-                    "Platform '{}' requires an external binding for infrastructure resource '{resource_id}' of type '{resource_type}'.",
+                    "Platform '{}' requires an external binding for infrastructure resource '{resource_id}' of type '{resource_type}'.{hint}",
                     stack_state.platform.as_str()
                 )
             })
@@ -2262,6 +2267,29 @@ mod tests {
         assert_eq!(result.errors.len(), 1);
         assert!(result.errors[0].contains("container 'api' (public endpoint)"));
         assert!(!result.errors[0].contains("'web'"));
+    }
+
+    #[tokio::test]
+    async fn kubernetes_missing_binding_names_the_helm_value() {
+        let mut resources = IndexMap::new();
+        resources.insert("files".to_string(), create_storage_entry("files"));
+        let stack = create_stack(resources);
+        let result = ExternalBindingsRequiredCheck
+            .check(
+                &stack,
+                &stack_state(Platform::Kubernetes),
+                &deployment_config(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result.errors,
+            vec![
+                "Platform 'kubernetes' requires an external binding for infrastructure resource 'files' of type 'storage'. Set the Helm value 'infrastructure.files' to bind it."
+                    .to_string()
+            ]
+        );
     }
 
     #[tokio::test]
