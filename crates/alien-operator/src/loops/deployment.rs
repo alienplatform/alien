@@ -373,9 +373,13 @@ fn strip_frozen_lines(error: &mut AlienError) -> (bool, bool) {
     let (mut found_frozen, mut other_remains) = (false, false);
     let mut link = Some(error);
     while let Some(current) = link {
-        // A setup-required refusal joins every reason into its message with "; ".
+        // A setup-required refusal joins every reason into its message with "; ". The
+        // dropped authorization caused all of them: the runner skips every compatibility
+        // check when an update is authorized. Only compile, runtime and prerequisite
+        // failures, which are not in this link, count as another failure.
         const SETUP_REQUIRED_PREFIX: &str =
             "Update the existing installation before retrying this deployment: ";
+        let setup_required = current.message.starts_with(SETUP_REQUIRED_PREFIX);
         let (prefix, body) = match current.message.strip_prefix(SETUP_REQUIRED_PREFIX) {
             Some(body) => (SETUP_REQUIRED_PREFIX, body),
             None => ("", current.message.as_str()),
@@ -386,9 +390,16 @@ fn strip_frozen_lines(error: &mut AlienError) -> (bool, bool) {
                 .split("; ")
                 .filter(|reason| !is_frozen_line(reason))
                 .collect();
-            other_remains |= !kept.is_empty();
+            if !setup_required {
+                other_remains |= !kept.is_empty();
+            }
             current.message = if kept.is_empty() {
-                prefix.trim_end_matches(": ").to_string()
+                if setup_required {
+                    prefix.trim_end_matches(": ").to_string()
+                } else {
+                    "The release changes frozen resources that the installed chart has not applied"
+                        .to_string()
+                }
             } else {
                 format!("{prefix}{}", kept.join("; "))
             };
@@ -410,7 +421,9 @@ fn strip_frozen_lines(error: &mut AlienError) -> (bool, bool) {
                     }
                     _ => true,
                 });
-                other_remains |= !errors.is_empty();
+                if !setup_required {
+                    other_remains |= !errors.is_empty();
+                }
             }
         }
         link = current.source.as_deref_mut();
@@ -431,8 +444,14 @@ fn relabel_frozen_preflight_error(
     if !found_frozen {
         return None;
     }
+    // "The update continues" goes right after the instruction to set the chart; the hint
+    // about a newer chart follows it.
+    const NEWER_CHART_HINT: &str = " If the chart for release";
     let message = if other_remains {
         format!("{chart_message} The update also failed for another reason, listed below.")
+    } else if let Some(at) = chart_message.find(NEWER_CHART_HINT) {
+        let (set, hint) = chart_message.split_at(at);
+        format!("{set} Once the chart matches, the update continues.{hint}")
     } else {
         format!("{chart_message} Once the chart matches, the update continues.")
     };
@@ -1882,6 +1901,31 @@ mod tests {
         );
     }
 
+    /// Every reason of a setup-required refusal comes from the compatibility checks the
+    /// dropped authorization skipped, so none of them is "another failure".
+    #[test]
+    fn chart_mismatch_counts_every_setup_required_reason_as_the_mismatch() {
+        let mut refusal = AlienError::new(ErrorData::DeploymentFailed {
+            message: "Update the existing installation before retrying this deployment: \
+                      Cannot add frozen resources: 'scratch'; \
+                      Management permissions configuration was modified; \
+                      Permission profile 'execution' was modified"
+                .to_string(),
+        })
+        .into_generic();
+        let (found, other) = strip_frozen_lines(&mut refusal);
+        assert!(found && !other);
+        assert!(refusal.message.contains("Management permissions"));
+
+        let mut single = AlienError::new(ErrorData::DeploymentFailed {
+            message: "Cannot add frozen resources: 'scratch'".to_string(),
+        })
+        .into_generic();
+        let (found, other) = strip_frozen_lines(&mut single);
+        assert!(found && !other);
+        assert!(!single.message.is_empty());
+    }
+
     fn chart(release_id: &str, fingerprint: &str) -> alien_core::sync::InstalledSetup {
         alien_core::sync::InstalledSetup {
             release_id: release_id.to_string(),
@@ -1987,6 +2031,8 @@ mod tests {
         assert!(error.contains("Set the chart to release rel_2"), "{error}");
         assert!(!error.contains("Frozen resource"), "{error}");
         assert!(!error.contains("Cannot add frozen"), "{error}");
+        assert!(error.contains("the update continues"), "{error}");
+        assert!(!error.contains("failed for another reason"), "{error}");
         // The original refusal stays as the cause; its other reason is still listed.
         assert!(
             error.contains("Management permissions configuration was modified"),
