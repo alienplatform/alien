@@ -374,15 +374,13 @@ mod tests {
             }
         });
 
-        #[cfg(not(feature = "full-api"))]
-        type RuntimeMetadata = types::DeploymentDetailResponseRuntimeMetadata;
-        // The full SDK shares one generated type for runtime metadata.
-        #[cfg(feature = "full-api")]
-        type RuntimeMetadata = types::DeploymentStateRuntimeMetadata;
-        let sdk_metadata: RuntimeMetadata =
-            serde_json::from_value(runtime_metadata).expect("runtime metadata should deserialize");
-        let serialized =
-            serde_json::to_value(sdk_metadata).expect("runtime metadata should serialize");
+        // Responses keep runtime metadata as raw JSON: a generated type would drop a field the
+        // vendored spec lacks, and the caller decodes it into `alien_core` itself.
+        fn raw(detail: types::DeploymentDetailResponse) -> Option<serde_json::Value> {
+            detail.runtime_metadata
+        }
+        let _ = raw;
+        let serialized = runtime_metadata;
 
         assert_eq!(serialized["directSetupRevision"], "setup-revision-2");
         assert_eq!(serialized["pendingPreparedStack"]["id"], "updated-stack");

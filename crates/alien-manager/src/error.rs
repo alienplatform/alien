@@ -117,6 +117,16 @@ pub enum ErrorData {
     )]
     ImportedDeploymentConflict { reason: String },
 
+    /// A setup registration waits for the deployment's step in progress to settle
+    #[error(
+        code = "IMPORTED_DEPLOYMENT_BUSY",
+        message = "{reason}",
+        retryable = "true",
+        internal = "false",
+        http_status_code = 503
+    )]
+    ImportedDeploymentBusy { reason: String },
+
     /// A conditional write found the deployment changed since it was read
     #[error(
         code = "DEPLOYMENT_CHANGED_CONCURRENTLY",

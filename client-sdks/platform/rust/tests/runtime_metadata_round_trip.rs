@@ -1,15 +1,15 @@
-//! The Platform API stores a deployment's runtime metadata and hands it back through this
-//! client. A field the vendored spec does not know is silently dropped on decode, so a field
-//! added to `alien_core::RuntimeMetadata` without refreshing `openapi.json` loses durable
-//! state. These tests send fully populated values through the generated types and require
-//! them back unchanged.
+//! A manager writes a deployment's runtime metadata and state to the Platform API through
+//! request bodies that carry `alien_core`'s own types. A generated copy would silently drop a
+//! field the vendored spec does not know, losing durable state. These tests send fully
+//! populated values through those request bodies and require them back unchanged.
 
 use alien_core::{
     CloudSetupRequired, DeployerSecretLocation, DeployerSecretReport, DeployerSecretStatus,
     DeployerSecretStore, InstalledHelmRelease, RuntimeMetadata, SetupReportRefusal,
     SetupUpdateAuthorization,
 };
-use alien_platform_api::types::Deployment;
+#[cfg(feature = "full-api")]
+use alien_platform_api::types::PersistImportedDeploymentRequest;
 use serde_json::json;
 
 // Struct literals on purpose: adding a field to either type stops this from compiling until
@@ -110,6 +110,7 @@ fn reconcile_request_keeps_the_helm_setup_update_fields() {
     );
 }
 
+#[cfg(feature = "full-api")]
 #[test]
 fn deployment_keeps_the_helm_setup_update_fields() {
     assert_eq!(
@@ -118,12 +119,14 @@ fn deployment_keeps_the_helm_setup_update_fields() {
     );
 }
 
+#[cfg(feature = "full-api")]
 #[test]
 fn deployment_keeps_every_runtime_metadata_field() {
     let source = fully_populated_metadata();
     assert_eq!(deployment_round_trip(source.clone()), source);
 }
 
+#[cfg(feature = "full-api")]
 #[test]
 fn deployment_keeps_every_deployer_secret_report_field() {
     let source = RuntimeMetadata {
@@ -133,34 +136,31 @@ fn deployment_keeps_every_deployer_secret_report_field() {
     assert_eq!(deployment_round_trip(source.clone()), source);
 }
 
+// A manager writes runtime metadata in the persist-import request body. The request carries
+// `alien_core::RuntimeMetadata` itself, so a field `alien_core` gains cannot be dropped.
+#[cfg(feature = "full-api")]
 fn deployment_round_trip(source: RuntimeMetadata) -> RuntimeMetadata {
-    let deployment: Deployment = serde_json::from_value(json!({
-        "id": "dep_aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    let request: PersistImportedDeploymentRequest = serde_json::from_value(json!({
+        "mode": "persist",
         "name": "my-app",
-        "status": "running",
-        "projectId": "prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "platform": "azure",
-        "deploymentProtocolVersion": 1,
         "deploymentGroupId": "dg_aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "purpose": "application",
-        "stackSettings": {},
-        "releaseChannel": "stable",
-        "protected": false,
-        "retryRequested": false,
-        "createdAt": "2026-10-06T00:00:00Z",
-        "updatedAt": "2026-10-06T00:00:00Z",
         "managerId": "mgr_aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "workspaceId": "ws_AAAAAAAAAAAAAAAAAAAAAAAA",
+        "platform": "azure",
+        "stackSettings": {},
         "runtimeMetadata": serde_json::to_value(&source).expect("runtime metadata serializes"),
+        "deploymentProtocolVersion": 1,
+        "setupTarget": "azure",
+        "setupFingerprint": "fingerprint",
+        "setupFingerprintVersion": 1,
     }))
-    .expect("deployment decodes");
+    .expect("persist request decodes");
 
-    let encoded = serde_json::to_value(&deployment).expect("deployment encodes");
+    let encoded = serde_json::to_value(&request).expect("persist request encodes");
     serde_json::from_value(
         encoded
             .get("runtimeMetadata")
             .cloned()
-            .expect("deployment keeps its runtime metadata"),
+            .expect("persist request keeps its runtime metadata"),
     )
     .expect("runtime metadata decodes")
 }
@@ -168,6 +168,31 @@ fn deployment_round_trip(source: RuntimeMetadata) -> RuntimeMetadata {
 // Every `RuntimeMetadata` field set to a non-default value, with every list and map non-empty.
 // Struct literal with no `..Default::default()`: a field added to `alien_core` stops this
 // compiling until it is set here, and the round trip then checks the spec carries it.
+fn fully_populated_previous_setup(at: chrono::DateTime<chrono::Utc>) -> alien_core::PreviousSetup {
+    let prepared_stack: alien_core::Stack = serde_json::from_value(json!({
+        "id": "previous",
+        "resources": {},
+    }))
+    .expect("stack decodes");
+    alien_core::PreviousSetup {
+        setup_target: "aws".to_string(),
+        setup_fingerprint: "previous-fingerprint".to_string(),
+        setup_fingerprint_version: 2,
+        release_id: Some("rel_ffffffffffffffffffffffffffff".to_string()),
+        update_release_id: "rel_gggggggggggggggggggggggggggg".to_string(),
+        update_setup_fingerprint: "update-fingerprint".to_string(),
+        prepared_stack,
+        frozen_resources: [("bucket".to_string(), json!({"status": "running"}))]
+            .into_iter()
+            .collect(),
+        persisted_gate_answers: Default::default(),
+        recorded_at: at,
+        restored: true,
+        restored_request_digest: Some("digest".to_string()),
+        frozen_state_unchanged: false,
+    }
+}
+
 fn fully_populated_metadata() -> RuntimeMetadata {
     use alien_core::{
         AiAccessCheck, AiAccessCheckResult, AirgappedReportMetadata, AwsSandboxEgressScaffolding,
@@ -207,6 +232,7 @@ fn fully_populated_metadata() -> RuntimeMetadata {
             name: "my-app".to_string(),
             namespace: "my-app".to_string(),
         }),
+        previous_setup: Some(fully_populated_previous_setup(at)),
         deletion_policy: DeletionPolicy::Erase,
         airgapped_report: Some(AirgappedReportMetadata {
             written_at: Some(at),
