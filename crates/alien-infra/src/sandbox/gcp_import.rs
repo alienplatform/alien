@@ -8,6 +8,7 @@ use alien_core::{
     ResourceStatus, Result, StackResourceState,
 };
 
+use crate::core::serialize_controller;
 use crate::import::ResourceImporter;
 use crate::import_helpers::{make_imported_state, make_imported_state_with_status};
 use crate::sandbox::{
@@ -206,6 +207,95 @@ mod tests {
 
     /// Both halves of a GCP sandbox must be registered, or registration of the generated package
     /// fails with `ImportRegistrationMissing` for whichever one is absent.
+    fn import(ctx: &ImportContext<'_>, preview_service_account: &str) -> StackResourceState {
+        GcpSandboxImporter
+            .import(
+                GcpSandboxImportData {
+                    region: "us-central1".to_string(),
+                    preview_service_account: Some(preview_service_account.to_string()),
+                },
+                ctx,
+            )
+            .expect("a sandbox imports")
+    }
+
+    /// The state of a sandbox that has served: its template, and the public half of the egress
+    /// signing key it wrote.
+    fn serving(mut state: StackResourceState) -> StackResourceState {
+        let mut controller: GcpAgentPlatformTemplateController =
+            serde_json::from_value(state.internal_state.take().unwrap()).unwrap();
+        controller.state = GcpAgentPlatformTemplateState::Ready;
+        controller.template_id = Some("4331723969716551680".to_string());
+        controller.egress_public_key = Some(crate::sandbox::egress::GatewayPublicKey {
+            kid: "kid-1".to_string(),
+            public_key: "public-1".to_string(),
+        });
+        state.internal_state = Some(serialize_controller(&controller).unwrap());
+        state.status = ResourceStatus::Running;
+        state
+    }
+
+    fn controller(state: &StackResourceState) -> GcpAgentPlatformTemplateController {
+        serde_json::from_value(state.internal_state.clone().unwrap()).unwrap()
+    }
+
+    /// A setup rerun keeps a serving sandbox serving: without its key's public half an
+    /// `internet` sandbox cannot start again, since the key is already written.
+    #[test]
+    fn a_setup_rerun_keeps_the_template_and_signing_key_of_a_serving_sandbox() {
+        let settings = StackSettings::default();
+        let sandbox = entry(sandbox_config(), ResourceLifecycle::Frozen);
+        let ctx = import_context(&settings, &sandbox, "agents");
+        let existing = serving(import(&ctx, "old-preview@proj.iam.gserviceaccount.com"));
+
+        let merged = GcpSandboxImporter
+            .merge_reimport(
+                existing,
+                import(&ctx, "new-preview@proj.iam.gserviceaccount.com"),
+                &ctx,
+            )
+            .expect("a re-import merges");
+
+        assert_eq!(merged.status, ResourceStatus::Running);
+        let merged = controller(&merged);
+        assert!(matches!(merged.state, GcpAgentPlatformTemplateState::Ready));
+        assert_eq!(merged.template_id.as_deref(), Some("4331723969716551680"));
+        assert_eq!(
+            merged.egress_public_key.map(|key| key.kid),
+            Some("kid-1".to_string())
+        );
+        // What setup owns comes from the new import.
+        assert_eq!(
+            merged.preview_service_account.as_deref(),
+            Some("new-preview@proj.iam.gserviceaccount.com")
+        );
+    }
+
+    /// A deleted sandbox holds nothing to keep, so its re-import starts it again.
+    #[test]
+    fn a_setup_rerun_over_a_deleted_sandbox_starts_it_again() {
+        let settings = StackSettings::default();
+        let sandbox = entry(sandbox_config(), ResourceLifecycle::Frozen);
+        let ctx = import_context(&settings, &sandbox, "agents");
+        let mut existing = serving(import(&ctx, "preview@proj.iam.gserviceaccount.com"));
+        existing.status = ResourceStatus::Deleted;
+
+        let merged = GcpSandboxImporter
+            .merge_reimport(
+                existing,
+                import(&ctx, "preview@proj.iam.gserviceaccount.com"),
+                &ctx,
+            )
+            .expect("a re-import merges");
+
+        assert_eq!(merged.status, ResourceStatus::Provisioning);
+        assert!(matches!(
+            controller(&merged).state,
+            GcpAgentPlatformTemplateState::CreateStart
+        ));
+        assert_eq!(controller(&merged).template_id, None);
+    }
+
     #[test]
     fn both_gcp_sandbox_resources_have_a_registered_importer() {
         let registry = ImporterRegistry::built_in();
