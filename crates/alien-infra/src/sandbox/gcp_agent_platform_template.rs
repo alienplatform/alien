@@ -331,9 +331,8 @@ async fn copy_image_into_own_project(
             resource_id: Some(sandbox_id.to_string()),
         }));
     };
-    // The credential Kubernetes workloads pull from the manager's registry with. A verified-setup
-    // install stores no deployment token, so this is the one-hour pull credential the manager
-    // issues for the deployment.
+    // A verified-setup install holds no deployment token; it copies with the manager's bounded
+    // pull credential.
     let token = crate::registry_pull::pull_credential(ctx, sandbox_id).await?;
     let repository =
         alien_core::gar_repository::sandbox_image_repository(ctx.resource_prefix, sandbox_id)
