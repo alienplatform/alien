@@ -5,9 +5,9 @@ use alien_core::{
         data::{GcpAgentPlatformEngineImportData, GcpSandboxImportData},
         ImportContext,
     },
-    ErrorData as CoreErrorData, ResourceStatus, Result, Sandbox, SandboxEgress, StackResourceState,
+    ErrorData as CoreErrorData, ResourceStatus, Result, StackResourceState,
 };
-use alien_error::{AlienError, Context, IntoAlienError};
+use alien_error::{Context, IntoAlienError};
 
 use crate::core::{serialize_controller, ResourceController};
 use crate::import::ResourceImporter;
@@ -83,9 +83,7 @@ impl ResourceImporter for GcpSandboxImporter {
     /// create entry, where an `internet` sandbox finds its signing key already written and stops.
     ///
     /// A deleted entry, or one in another region, holds nothing to keep and takes the fresh
-    /// import. A serving `internet` sandbox with no signing key yet, one that served before its
-    /// gateway existed, keeps its template and goes to the key step: the template it builds next
-    /// carries the gateway, and the reap after it removes the old one.
+    /// import.
     fn merge_reimport(
         &self,
         existing: StackResourceState,
@@ -106,24 +104,6 @@ impl ResourceImporter for GcpSandboxImporter {
             return Ok(imported);
         }
         merged.preview_service_account = imported_controller.preview_service_account.clone();
-
-        let sandbox = ctx
-            .resource
-            .config
-            .downcast_ref::<Sandbox>()
-            .ok_or_else(|| {
-                AlienError::new(CoreErrorData::GenericError {
-                    message: format!("resource '{}' is not a sandbox", ctx.resource_id),
-                })
-            })?;
-        let mut status = existing.status;
-        if sandbox.egress == SandboxEgress::Internet
-            && merged.egress_public_key.is_none()
-            && existing.status == ResourceStatus::Running
-        {
-            merged.state = GcpAgentPlatformTemplateState::InitializingEgressKey;
-            status = merged.get_status();
-        }
 
         // A retry of a failed sandbox resumes from the state saved at the failure, so that state
         // takes the new signing identity too.
@@ -151,7 +131,6 @@ impl ResourceImporter for GcpSandboxImporter {
         };
 
         Ok(StackResourceState {
-            status,
             internal_state: Some(write_controller(&merged, ctx)?),
             outputs: merged.get_outputs(),
             remote_binding_params,
@@ -180,14 +159,14 @@ fn write_controller(
     controller: &GcpAgentPlatformTemplateController,
     ctx: &ImportContext<'_>,
 ) -> Result<serde_json::Value> {
-    serialize_controller(controller).map_err(|error| {
-        AlienError::new(CoreErrorData::JsonSerializationFailed {
+    serialize_controller(controller).into_alien_error().context(
+        CoreErrorData::JsonSerializationFailed {
             reason: format!(
-                "controller serialization failed for resource '{}': {error}",
+                "controller serialization failed for resource '{}'",
                 ctx.resource_id
             ),
-        })
-    })
+        },
+    )
 }
 
 #[cfg(test)]
@@ -449,11 +428,10 @@ mod tests {
         );
     }
 
-    /// An `internet` sandbox that served before its gateway existed has no key yet. It keeps
-    /// serving its template while it goes to the key step, which leads to a template with the
-    /// gateway.
+    /// An `internet` sandbox that served before its gateway existed has no key, and its project
+    /// can never host a gateway template, so a re-import leaves it serving as it was.
     #[test]
-    fn a_setup_rerun_sends_an_internet_sandbox_without_a_gateway_to_its_key_step() {
+    fn a_setup_rerun_keeps_an_internet_sandbox_without_a_gateway_as_it_was() {
         let settings = StackSettings::default();
         let sandbox = published(internet_sandbox_config());
         let ctx = import_context(&settings, &sandbox, "agents");
@@ -468,14 +446,11 @@ mod tests {
 
         let merged = merge(&ctx, existing, "preview@proj.iam.gserviceaccount.com");
 
-        assert_eq!(merged.status, ResourceStatus::Provisioning);
-        assert!(published_preview_account(&merged).is_some());
+        assert_eq!(merged.status, ResourceStatus::Running);
         let merged = controller(&merged);
-        assert!(matches!(
-            merged.state,
-            GcpAgentPlatformTemplateState::InitializingEgressKey
-        ));
+        assert!(matches!(merged.state, GcpAgentPlatformTemplateState::Ready));
         assert_eq!(merged.template_id.as_deref(), Some("1234567890"));
+        assert!(merged.egress_public_key.is_none());
     }
 
     /// An `internet` sandbox between writing its key and publishing its gateway configuration
