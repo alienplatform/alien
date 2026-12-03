@@ -118,10 +118,12 @@ adding a link never needs a setup update.
 ### Removing a link
 
 Removing a link from the stack removes it from the gateway's configuration on the next
-heartbeat of the sandbox that publishes that configuration. New connections to the service are
-refused from then on, and tunnels already open to it are closed by the gateway's periodic
-check, within about 30 seconds. While that sandbox's refresh has failed it publishes nothing,
-so the removal takes effect when that sandbox is next updated or its refresh is retried.
+heartbeat of the sandbox that publishes that configuration. The gateway re-reads its
+configuration every 60 seconds; from then on it refuses new connections to the service, and its
+periodic check closes tunnels already open to it within about 30 seconds. While that sandbox's
+refresh has failed it publishes nothing, so the removal takes effect when that sandbox is next
+updated or its refresh is retried. A gateway that cannot read its configuration keeps the last
+one it read for up to 10 minutes, then refuses all connections.
 
 ### Azure
 
