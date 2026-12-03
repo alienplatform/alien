@@ -231,7 +231,7 @@ pub trait ComputeApi: Send + Sync + Debug {
     /// See: https://cloud.google.com/compute/docs/reference/rest/v1/healthChecks/get
     async fn get_health_check(&self, health_check_name: String) -> Result<HealthCheck>;
 
-    /// Regional counterpart of `get_health_check`; returns provider operations without polling.
+    /// Regional counterpart of `get_health_check`.
     async fn get_regional_health_check(
         &self,
         region: String,
@@ -274,7 +274,7 @@ pub trait ComputeApi: Send + Sync + Debug {
     /// See: https://cloud.google.com/compute/docs/reference/rest/v1/backendServices/get
     async fn get_backend_service(&self, backend_service_name: String) -> Result<BackendService>;
 
-    /// Regional counterpart of `get_backend_service`; returns provider operations without polling.
+    /// Regional counterpart of `get_backend_service`.
     async fn get_regional_backend_service(
         &self,
         region: String,
@@ -289,7 +289,7 @@ pub trait ComputeApi: Send + Sync + Debug {
         group: String,
     ) -> Result<BackendServiceGroupHealth>;
 
-    /// Regional counterpart of `get_backend_service_health`; returns provider operations without polling.
+    /// Regional counterpart of `get_backend_service_health`.
     async fn get_regional_backend_service_health(
         &self,
         region: String,
@@ -323,14 +323,6 @@ pub trait ComputeApi: Send + Sync + Debug {
     /// See: https://cloud.google.com/compute/docs/reference/rest/v1/backendServices/patch
     async fn patch_backend_service(
         &self,
-        backend_service_name: String,
-        backend_service: BackendService,
-    ) -> Result<Operation>;
-
-    /// Regional counterpart of `patch_backend_service`; returns provider operations without polling.
-    async fn patch_regional_backend_service(
-        &self,
-        region: String,
         backend_service_name: String,
         backend_service: BackendService,
     ) -> Result<Operation>;
@@ -1554,27 +1546,6 @@ impl ComputeApi for ComputeClient {
         let path = format!(
             "projects/{}/global/backendServices/{}",
             self.project_id, backend_service_name
-        );
-        self.base
-            .execute_request(
-                Method::PATCH,
-                &path,
-                None,
-                Some(backend_service),
-                &backend_service_name,
-            )
-            .await
-    }
-
-    async fn patch_regional_backend_service(
-        &self,
-        region: String,
-        backend_service_name: String,
-        backend_service: BackendService,
-    ) -> Result<Operation> {
-        let path = format!(
-            "projects/{}/regions/{}/backendServices/{}",
-            self.project_id, region, backend_service_name
         );
         self.base
             .execute_request(

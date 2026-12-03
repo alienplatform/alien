@@ -46,15 +46,6 @@ async fn regional_backend_lifecycle_uses_regional_routes_and_returns_pending_ope
             then.status(200).json_body(body.clone());
         })
         .await;
-    let patch = server
-        .mock_async(|when, then| {
-            when.method(httpmock::Method::PATCH)
-                .path("/projects/test-project/regions/us-central1/backendServices/gateway")
-                .json_body(body.clone());
-            then.status(200)
-                .json_body(json!({"name":"update", "status":"PENDING"}));
-        })
-        .await;
     let health = server.mock_async(|when, then| {
         when.method(POST).path("/projects/test-project/regions/us-central1/backendServices/gateway/getHealth")
             .json_body(json!({"group":"projects/test-project/zones/us-central1-a/networkEndpointGroups/gateway"}));
@@ -84,13 +75,6 @@ async fn regional_backend_lifecycle_uses_regional_routes_and_returns_pending_ope
             .network,
         backend.network
     );
-    assert_eq!(
-        api.patch_regional_backend_service("us-central1".into(), "gateway".into(), backend)
-            .await
-            .unwrap()
-            .status,
-        Some(OperationStatus::Pending)
-    );
     let health_result = api
         .get_regional_backend_service_health(
             "us-central1".into(),
@@ -111,7 +95,7 @@ async fn regional_backend_lifecycle_uses_regional_routes_and_returns_pending_ope
             .status,
         Some(OperationStatus::Pending)
     );
-    for request in [create, read, patch, health, delete] {
+    for request in [create, read, health, delete] {
         request.assert_async().await;
     }
 }
