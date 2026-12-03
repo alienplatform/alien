@@ -2356,15 +2356,16 @@ mod setup_update_authorization_tests {
             .expect_err("a removed frozen resource needs setup");
         assert_eq!(error.code, "DEPLOYMENT_SETUP_REQUIRED");
         let context = error.context.expect("context");
-        assert!(context["message"].as_str().unwrap().starts_with(
-            "This update deletes data:\n- Database 'db' is deleted with all its data."
-        ));
+        assert!(context["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("This update removes data resources:\n- Database 'db' is removed."));
         assert_eq!(
             context["data_changes"],
             serde_json::json!([{
                 "resourceId": "db",
                 "resourceType": "postgres",
-                "outcome": "deleted",
+                "outcome": "removed",
                 "likelyReplacement": "postgres"
             }])
         );

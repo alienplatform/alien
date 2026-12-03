@@ -617,6 +617,7 @@ fn refuse_changes_requiring_setup(
              credentials that set it up",
                 changes.join("; ")
             ),
+            data_changes: Vec::new(),
         },
     ))
     .context(ErrorData::PreflightChecksFailed)

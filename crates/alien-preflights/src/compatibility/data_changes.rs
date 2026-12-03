@@ -9,15 +9,13 @@ use alien_core::{ResourceLifecycle, Stack};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// What the setup update does to the removed resource.
+/// What the setup update does to the removed resource. The engine does not know how setup is
+/// applied (CloudFormation, Terraform or Helm) and the generated setups differ per method and
+/// cloud, so it only reports the removal; the platform refines the outcome from the setup method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DataChangeOutcome {
-    /// The resource is deleted together with the data in it.
-    Deleted,
-    /// The resource is kept with its data, but setup no longer manages it: it still bills.
-    Kept,
-    /// The resource is removed; whether its data survives depends on the cloud.
+    /// The resource is removed; what happens to its data depends on how setup is applied.
     Removed,
 }
 
@@ -36,15 +34,12 @@ pub struct DataChange {
     pub likely_replacement: Option<String>,
 }
 
-fn outcome_of(resource_type: &str) -> Option<DataChangeOutcome> {
-    match resource_type {
-        // The generated templates delete these with the setup update, with no final snapshot.
-        "postgres" | "redis" => Some(DataChangeOutcome::Deleted),
-        // The generated templates retain the bucket.
-        "storage" => Some(DataChangeOutcome::Kept),
-        "kv" | "vault" | "key" => Some(DataChangeOutcome::Removed),
-        _ => None,
-    }
+/// The resource types that hold data a removal can lose.
+fn holds_data(resource_type: &str) -> bool {
+    matches!(
+        resource_type,
+        "postgres" | "redis" | "storage" | "kv" | "vault" | "key"
+    )
 }
 
 fn type_name(resource_type: &str) -> &str {
@@ -74,14 +69,8 @@ impl DataChange {
             })
             .unwrap_or_default();
         match self.outcome {
-            DataChangeOutcome::Deleted => {
-                format!("{name} is deleted with all its data. No final snapshot is kept.{rename}")
-            }
-            DataChangeOutcome::Kept => format!(
-                "{name} is no longer managed by setup. It is kept, still holds its data and keeps billing until you delete it yourself.{rename}"
-            ),
             DataChangeOutcome::Removed => format!(
-                "{name} is removed. Check what happens to its data before you continue.{rename}"
+                "{name} is removed. What happens to its data depends on how setup is applied: check it before you continue.{rename}"
             ),
         }
     }
@@ -101,7 +90,7 @@ pub fn data_warning_text(changes: &[DataChange]) -> String {
 }
 
 /// The first line of [`data_warning_text`].
-pub const DATA_WARNING_HEADING: &str = "This update deletes data:";
+pub const DATA_WARNING_HEADING: &str = "This update removes data resources:";
 
 /// The data-holding frozen resources of `old` that `new` no longer has.
 pub fn frozen_data_changes(old: &Stack, new: &Stack) -> Vec<DataChange> {
@@ -119,16 +108,25 @@ pub fn frozen_data_changes(old: &Stack, new: &Stack) -> Vec<DataChange> {
         .collect();
     let mut changes = Vec::new();
     for id in old_ids {
-        if new.resources.contains_key(&id) {
+        // Still frozen with the same type: setup keeps it. A resource that went live, or whose
+        // id is reused for another type, leaves setup's hands and its data with it.
+        let Some(entry) = old.resources.get(&id) else {
+            continue;
+        };
+        let kept_by_setup = new.resources.get(&id).is_some_and(|n| {
+            n.lifecycle == ResourceLifecycle::Frozen
+                && n.config.resource_type() == entry.config.resource_type()
+        });
+        if kept_by_setup {
             continue;
         }
         let Some(entry) = old.resources.get(&id) else {
             continue;
         };
         let resource_type = entry.config.resource_type().to_string();
-        let Some(outcome) = outcome_of(&resource_type) else {
+        if !holds_data(&resource_type) {
             continue;
-        };
+        }
         let likely_replacement = added
             .iter()
             .find(|candidate| {
@@ -140,7 +138,7 @@ pub fn frozen_data_changes(old: &Stack, new: &Stack) -> Vec<DataChange> {
         changes.push(DataChange {
             resource_id: id,
             resource_type,
-            outcome,
+            outcome: DataChangeOutcome::Removed,
             likely_replacement,
         });
     }
@@ -180,7 +178,7 @@ mod tests {
     }
 
     #[test]
-    fn a_renamed_postgres_is_a_deleted_database_with_its_likely_replacement() {
+    fn a_renamed_postgres_is_a_removed_database_with_its_likely_replacement() {
         let old = stack(vec![("db", postgres("db"))]);
         let new = stack(vec![("postgres", postgres("postgres"))]);
         assert_eq!(
@@ -188,7 +186,7 @@ mod tests {
             vec![DataChange {
                 resource_id: "db".into(),
                 resource_type: "postgres".into(),
-                outcome: DataChangeOutcome::Deleted,
+                outcome: DataChangeOutcome::Removed,
                 likely_replacement: Some("postgres".into()),
             }]
         );
@@ -200,7 +198,7 @@ mod tests {
         let new = stack(vec![("postgres", postgres("postgres"))]);
         let text = data_warning_text(&frozen_data_changes(&old, &new));
         assert!(text.starts_with(
-            "This update deletes data:\n- Database 'db' is deleted with all its data."
+            "This update removes data resources:\n- Database 'db' is removed. What happens to its data depends on how setup is applied"
         ));
         assert!(text.contains("the data does not move"));
         assert!(text.ends_with("\n\n"));
@@ -208,12 +206,12 @@ mod tests {
     }
 
     #[test]
-    fn a_removed_storage_is_kept_and_has_no_replacement() {
+    fn a_removed_storage_has_no_replacement() {
         let old = stack(vec![("files", storage("files"))]);
         let new = stack(vec![("db", postgres("db"))]);
         let changes = frozen_data_changes(&old, &new);
         assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].outcome, DataChangeOutcome::Kept);
+        assert_eq!(changes[0].outcome, DataChangeOutcome::Removed);
         assert_eq!(changes[0].likely_replacement, None);
     }
 
@@ -225,6 +223,25 @@ mod tests {
             ("files", storage("files")),
             ("more", storage("more")),
         ]);
+        assert!(frozen_data_changes(&old, &new).is_empty());
+    }
+
+    #[test]
+    fn a_frozen_resource_that_goes_live_or_changes_type_is_a_data_change() {
+        let old = stack(vec![("db", postgres("db")), ("files", storage("files"))]);
+        let mut new = stack(vec![("db", postgres("db")), ("files", postgres("files"))]);
+        new.resources.get_mut("db").unwrap().lifecycle = ResourceLifecycle::Live;
+        let ids: Vec<_> = frozen_data_changes(&old, &new)
+            .into_iter()
+            .map(|c| c.resource_id)
+            .collect();
+        assert_eq!(ids, vec!["db".to_string(), "files".to_string()]);
+    }
+
+    #[test]
+    fn a_resource_still_frozen_with_the_same_type_is_not_a_data_change() {
+        let old = stack(vec![("db", postgres("db"))]);
+        let new = stack(vec![("db", postgres("db"))]);
         assert!(frozen_data_changes(&old, &new).is_empty());
     }
 }
