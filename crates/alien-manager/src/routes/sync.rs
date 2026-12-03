@@ -6169,6 +6169,90 @@ pub(crate) mod tests {
         assert_eq!(serde_json::from_str::<Value>(&stored.value).unwrap(), *key);
     }
 
+    /// The keep applies the same rule as the Operator's adoption: only a never-finished
+    /// reported entry of a setup-only type is replaced, and an id the report lacks stays out.
+    #[test]
+    fn the_keep_replaces_only_never_finished_setup_only_entries() {
+        use alien_core::{ResourceLifecycle, ResourceStatus, ServiceAccount, StackResourceState};
+
+        fn entry(rtype: &str, status: ResourceStatus, state: &str) -> StackResourceState {
+            let mut entry = StackResourceState::builder()
+                .resource_type(rtype.to_string())
+                .status(status)
+                .config(alien_core::Resource::new(
+                    ServiceAccount::new("worker-sa".to_string()).build(),
+                ))
+                .internal_state(json!({ "state": state }))
+                .build();
+            entry.lifecycle = Some(ResourceLifecycle::Frozen);
+            entry
+        }
+        fn stack(rtype: &str, status: ResourceStatus, state: &str) -> StackState {
+            let mut stack = StackState::new(Platform::Aws);
+            stack
+                .resources
+                .insert("r".to_string(), entry(rtype, status, state));
+            stack
+        }
+        let authorization = alien_core::SetupUpdateAuthorization {
+            nonce: "n".into(),
+            baseline_frozen_digest: "a".into(),
+            target_frozen_digest: "b".into(),
+            release_id: "rel_2".into(),
+            setup_target: "terraform".into(),
+            setup_fingerprint: "fp".into(),
+            setup_fingerprint_version: 1,
+        };
+        let run = |rtype: &str, reported: Option<ResourceStatus>| -> StackState {
+            let mut stored = deployment_record_with_state(
+                "update-pending",
+                Some(stack(rtype, ResourceStatus::Running, "imported")),
+            );
+            stored.runtime_metadata = Some(RuntimeMetadata {
+                setup_update_authorization: Some(authorization.clone()),
+                ..RuntimeMetadata::default()
+            });
+            let mut incoming = uninitialized_state();
+            incoming.runtime_metadata = Some(RuntimeMetadata::default());
+            incoming.stack_state = Some(match reported {
+                Some(status) => stack(rtype, status, "own"),
+                None => StackState::new(Platform::Aws),
+            });
+            crate::routes::sync::keep_imported_setup_resources(&mut incoming, &stored);
+            incoming.stack_state.unwrap()
+        };
+        let state_of = |stack: &StackState| stack.resources["r"].internal_state.clone();
+
+        // The staging case: the Operator's own service account is still provisioning.
+        for status in [
+            ResourceStatus::Pending,
+            ResourceStatus::Provisioning,
+            ResourceStatus::ProvisionFailed,
+        ] {
+            let kept = run("service-account", Some(status));
+            assert_eq!(state_of(&kept), Some(json!({"state": "imported"})));
+        }
+        // Entries of a run in progress, and finished ones, stay as reported.
+        for status in [
+            ResourceStatus::Running,
+            ResourceStatus::Updating,
+            ResourceStatus::UpdateFailed,
+            ResourceStatus::Deleting,
+            ResourceStatus::TeardownRequired,
+            ResourceStatus::Deleted,
+        ] {
+            let kept = run("service-account", Some(status));
+            assert_eq!(state_of(&kept), Some(json!({"state": "own"})), "{status:?}");
+        }
+        // A runtime-managed frozen type is not taken, even mid-provisioning or mid-update.
+        for status in [ResourceStatus::Provisioning, ResourceStatus::Updating] {
+            let kept = run("compute-cluster", Some(status));
+            assert_eq!(state_of(&kept), Some(json!({"state": "own"})));
+        }
+        // An id the report lacks (dropped by the Operator or the target release) stays out.
+        assert!(run("service-account", None).resources.is_empty());
+    }
+
     #[test]
     fn a_report_from_the_operator_does_not_erase_the_recorded_setup_refusal() {
         let mut stored = deployment_record_with_state("update-failed", None);
@@ -7849,7 +7933,10 @@ fn preserve_setup_update_authorization(incoming: &mut DeploymentState, stored: &
 /// one (none, provisioning or failed) must not erase the setup's. Same rule the Operator
 /// applies when it adopts them (`StackState::adopt_finished_frozen`): a Running or Live
 /// reported entry is never replaced, and a resource the report lacks is not added back.
-fn keep_imported_setup_resources(incoming: &mut DeploymentState, stored: &DeploymentRecord) {
+pub(crate) fn keep_imported_setup_resources(
+    incoming: &mut DeploymentState,
+    stored: &DeploymentRecord,
+) {
     let (Some(reported), Some(imported)) =
         (incoming.stack_state.as_mut(), stored.stack_state.as_ref())
     else {

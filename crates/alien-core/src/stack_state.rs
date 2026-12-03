@@ -4,8 +4,8 @@
 //! resource outputs, error tracking, and pending user actions.
 
 use crate::{
-    Platform, Resource, ResourceLifecycle, ResourceOutputs, ResourceOutputsDefinition, ResourceRef,
-    ResourceStatus, ResourceType,
+    ownership_policy_for_resource_type, Platform, Resource, ResourceLifecycle, ResourceOutputs,
+    ResourceOutputsDefinition, ResourceRef, ResourceStatus, ResourceType,
 };
 
 use alien_error::AlienError;
@@ -86,23 +86,37 @@ impl StackState {
     /// Takes the finished Frozen entries of `imported` (a setup's own: Running, with a
     /// controller state) over this state's unfinished entries of the same id and type.
     ///
-    /// A local entry that is Running, or Live, is never replaced. An id this state lacks is
+    /// A local entry is replaced only if it never finished (Pending, Provisioning or
+    /// ProvisionFailed); Running, Live, Updating, UpdateFailed and teardown entries stay. An id this state lacks is
     /// added only when `add_missing` is true; a caller that cannot tell whether the target
     /// release still declares the resource passes false, so a removed resource is never
     /// brought back. Returns whether anything changed.
     pub fn adopt_finished_frozen(&mut self, imported: &StackState, add_missing: bool) -> bool {
         let mut changed = false;
         for (id, entry) in &imported.resources {
+            // Setup-only types: Frozen with no management permissions, the same test the
+            // executor uses (`setup_owns_writes`). Runtime-managed Frozen types are not taken.
             let finished = entry.lifecycle == Some(ResourceLifecycle::Frozen)
                 && entry.status == ResourceStatus::Running
-                && entry.internal_state.is_some();
+                && entry.internal_state.is_some()
+                && !ownership_policy_for_resource_type(entry.resource_type.as_ref())
+                    .requires_management_permissions();
             if !finished {
                 continue;
             }
             let replaces = match self.resources.get(id) {
                 None => add_missing,
                 Some(own) => {
-                    own.status != ResourceStatus::Running
+                    // Only an entry that never finished is replaced. Updating, UpdateFailed,
+                    // Deleting, TeardownRequired and Deleted entries belong to a run in
+                    // progress and stay as they are.
+                    let never_finished = matches!(
+                        own.status,
+                        ResourceStatus::Pending
+                            | ResourceStatus::Provisioning
+                            | ResourceStatus::ProvisionFailed
+                    );
+                    never_finished
                         && own.lifecycle != Some(ResourceLifecycle::Live)
                         && own.resource_type == entry.resource_type
                 }
@@ -529,6 +543,64 @@ mod tests {
         // With add_missing the absent id is taken.
         assert!(local.adopt_finished_frozen(&imported, true));
         assert!(local.resources.contains_key("removed"));
+    }
+
+    fn entry_of(rtype: &str, status: ResourceStatus, finished: bool) -> StackResourceState {
+        let mut entry = frozen_storage("x", status, finished);
+        entry.resource_type = rtype.to_string();
+        entry
+    }
+
+    fn adopt_one(rtype: &str, local: Option<ResourceStatus>) -> (bool, StackState) {
+        let mut imported = StackState::new(Platform::Aws);
+        imported
+            .resources
+            .insert("r".into(), entry_of(rtype, ResourceStatus::Running, true));
+        let mut state = StackState::new(Platform::Aws);
+        if let Some(status) = local {
+            state
+                .resources
+                .insert("r".into(), entry_of(rtype, status, false));
+        }
+        let changed = state.adopt_finished_frozen(&imported, true);
+        (changed, state)
+    }
+
+    #[test]
+    fn only_a_never_finished_local_entry_is_replaced() {
+        for status in [
+            ResourceStatus::Pending,
+            ResourceStatus::Provisioning,
+            ResourceStatus::ProvisionFailed,
+        ] {
+            let (changed, state) = adopt_one("service-account", Some(status));
+            assert!(changed, "{status:?} is replaced");
+            assert_eq!(state.resources["r"].status, ResourceStatus::Running);
+        }
+        for status in [
+            ResourceStatus::Updating,
+            ResourceStatus::UpdateFailed,
+            ResourceStatus::Deleting,
+            ResourceStatus::DeleteFailed,
+            ResourceStatus::TeardownRequired,
+            ResourceStatus::Deleted,
+        ] {
+            let (changed, state) = adopt_one("service-account", Some(status));
+            assert!(!changed, "{status:?} stays");
+            assert_eq!(state.resources["r"].status, status);
+        }
+    }
+
+    #[test]
+    fn runtime_managed_frozen_types_are_never_taken() {
+        for rtype in ["compute-cluster", "artifact-registry", "key", "redis"] {
+            let (changed, _) = adopt_one(rtype, Some(ResourceStatus::Provisioning));
+            assert!(!changed, "{rtype} provisioning is not replaced");
+            let (changed, _) = adopt_one(rtype, Some(ResourceStatus::Updating));
+            assert!(!changed, "{rtype} updating stays");
+            let (changed, state) = adopt_one(rtype, None);
+            assert!(!changed && state.resources.is_empty(), "{rtype} not added");
+        }
     }
 
     /// State saved before `dependencyUpdatePending` existed reads as owing no update, and the

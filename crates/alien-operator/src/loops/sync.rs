@@ -1921,8 +1921,8 @@ fn apply_manager_setup_authorization(
 /// provisioning or failed, for example from an earlier attempt. The Operator cannot create
 /// setup-owned identities, so it takes the setup's finished entry instead of creating the role.
 ///
-/// This applies only while the Operator holds the setup update authorization for its target
-/// release and the manager's state carries that same authorization, so the manager's resource
+/// This applies only while the Operator holds a setup update authorization and the manager's
+/// state carries that same authorization (a newer release reusing it counts), so the manager's resource
 /// entries are the import's. Only Frozen entries that are Running with a controller state are
 /// taken. A local entry that is Running, or Live, is never replaced; the manager's copy never
 /// overwrites progress the Operator made. Returns whether the local state changed; once adopted
@@ -1944,12 +1944,10 @@ fn adopt_setup_import_resources(
         .runtime_metadata
         .as_ref()
         .and_then(|metadata| metadata.setup_update_authorization.as_ref());
-    let targets_authorized_release = local_state
-        .target_release
-        .as_ref()
-        .and_then(|release| release.release_id.as_deref())
-        == Some(authorization.release_id.as_str());
-    if manager_authorization != Some(authorization) || !targets_authorized_release {
+    // The authorization is bound to the setup it was prepared for, not to the release that
+    // recorded it: a newer release needing the same setup runs under it too (the deployment
+    // update does the same), so the target release is not compared with its release id.
+    if manager_authorization != Some(authorization) {
         return false;
     }
     let (Some(local_stack), Some(manager_stack)) = (
@@ -1962,6 +1960,13 @@ fn adopt_setup_import_resources(
         return false;
     }
 
+    // `add_missing` is true: a setup update can add a resource the Operator has no entry for.
+    // Assumption: the manager's entries are the import's, held for this authorization, and the
+    // target release declares them (the authorization is bound to the setup digests, which
+    // cover the Frozen resources). If the Operator drops such an entry from its own state and
+    // the manager's response lags that report by one sync, the entry can be added back for
+    // that sync. It is a finished setup-only entry, which the executor leaves to setup
+    // (`setup_owns_writes`), so no cloud call is made for it.
     local_stack.adopt_finished_frozen(manager_stack, true)
 }
 
@@ -6277,22 +6282,25 @@ mod tests {
         }
 
         #[test]
-        fn nothing_is_adopted_without_an_authorization_for_the_target_release() {
-            // The manager authorizes a different release than the one the Operator targets.
-            let (mut local, mut manager) = local_with(None);
+        fn a_newer_release_reusing_the_authorization_adopts_too() {
+            // The authorization names rel_3, the Operator targets rel_2 (a different release
+            // than the one that recorded it): the setup is the same, so the entries are taken.
+            let (mut local, mut manager) = local_with(Some(entry(
+                ResourceStatus::Provisioning,
+                Some(ResourceLifecycle::Frozen),
+                creating_role(),
+            )));
             manager
                 .runtime_metadata
                 .as_mut()
                 .unwrap()
                 .setup_update_authorization = Some(authorization("rel_3"));
-            assert!(apply_manager_control_state(&mut local, &manager)); // takes the authorization
-            assert!(!local
-                .stack_state
-                .as_ref()
-                .unwrap()
-                .resources
-                .contains_key("worker-sa"));
+            assert!(apply_manager_control_state(&mut local, &manager));
+            assert_eq!(worker_sa(&local).internal_state, Some(ready()));
+        }
 
+        #[test]
+        fn nothing_is_adopted_without_an_authorization_from_the_manager() {
             // The manager holds no authorization at all.
             let (mut local, mut manager) = local_with(None);
             manager
@@ -6307,6 +6315,46 @@ mod tests {
                 .unwrap()
                 .resources
                 .contains_key("worker-sa"));
+        }
+
+        #[test]
+        fn entries_of_a_run_in_progress_stay() {
+            for status in [
+                ResourceStatus::Updating,
+                ResourceStatus::UpdateFailed,
+                ResourceStatus::Deleting,
+                ResourceStatus::TeardownRequired,
+                ResourceStatus::Deleted,
+            ] {
+                let (mut local, manager) = local_with(Some(entry(
+                    status,
+                    Some(ResourceLifecycle::Frozen),
+                    creating_role(),
+                )));
+                apply_manager_control_state(&mut local, &manager);
+                assert_eq!(worker_sa(&local).status, status);
+                assert_eq!(worker_sa(&local).internal_state, Some(creating_role()));
+            }
+        }
+
+        #[test]
+        fn a_runtime_managed_frozen_type_is_never_taken() {
+            // compute-cluster is Frozen but the runtime reconciles it (updates, cleanup).
+            for status in [ResourceStatus::Updating, ResourceStatus::Provisioning] {
+                let mut own = entry(status, Some(ResourceLifecycle::Frozen), creating_role());
+                own.resource_type = "compute-cluster".to_string();
+                let (mut local, mut manager) = local_with(Some(own));
+                manager
+                    .stack_state
+                    .as_mut()
+                    .unwrap()
+                    .resources
+                    .get_mut("worker-sa")
+                    .unwrap()
+                    .resource_type = "compute-cluster".to_string();
+                apply_manager_control_state(&mut local, &manager);
+                assert_eq!(worker_sa(&local).status, status);
+            }
         }
 
         #[test]
