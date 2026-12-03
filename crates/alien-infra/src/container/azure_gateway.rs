@@ -426,8 +426,8 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "gcp"))]
-mod gcp_tests {
+#[cfg(all(test, feature = "gcp", feature = "azure"))]
+mod override_tests {
     use super::AzureSandboxGatewayDeclarationController;
     use crate::core::state_utils::StackResourceStateExt;
     use crate::core::{DefaultControllerFactory, ResourceRegistry};
@@ -438,6 +438,7 @@ mod gcp_tests {
         ResourceLifecycle, ResourceSpec, ResourceStatus, Sandbox, SandboxCode, SandboxEgress,
         SandboxLifecyclePolicy, Stack, StackSettings, StackState,
     };
+    use alien_azure_clients::AzureClientConfigExt;
     use alien_gcp_clients::GcpClientConfigExt;
     use std::sync::Arc;
 
@@ -486,36 +487,59 @@ mod gcp_tests {
             .build()
     }
 
-    /// A process that also loads Container controllers for Google Cloud (the registry is keyed
-    /// by resource type and platform, so the later registration replaces the declaration)
-    /// must still run the gateway as its declaration: setup created its VMs, and a Container
-    /// controller would deploy a second gateway without the deployment's secrets.
-    #[tokio::test]
-    async fn the_gateway_stays_a_declaration_when_another_gcp_container_controller_is_registered() {
+    /// Runs the stack on `platform` in a process that also registers another Container
+    /// controller for it, as a platform extension does (the registry is keyed by resource type
+    /// and platform, so the later registration replaces the declaration).
+    async fn run_with_another_container_controller(
+        platform: Platform,
+        client_config: ClientConfig,
+    ) -> alien_core::StackResourceState {
         let mut registry = ResourceRegistry::with_built_ins();
         registry.register_controller_factory(
             Container::RESOURCE_TYPE,
-            Platform::Gcp,
+            platform,
             Box::new(DefaultControllerFactory::<crate::kv::GcpKvController>::new()),
         );
         let stack = stack();
         let config = config();
-        let executor = StackExecutor::builder(
-            &stack,
-            ClientConfig::Gcp(Box::new(alien_gcp_clients::GcpClientConfig::mock())),
-        )
-        .deployment_config(&config)
-        .lifecycle_filter(vec![ResourceLifecycle::Live])
-        .resource_registry(Arc::new(registry))
-        .build()
-        .expect("a Container has a controller on Google Cloud");
+        let executor = StackExecutor::builder(&stack, client_config)
+            .deployment_config(&config)
+            .lifecycle_filter(vec![ResourceLifecycle::Live])
+            .resource_registry(Arc::new(registry))
+            .build()
+            .expect("a Container has a controller");
 
-        let mut state = StackState::new(Platform::Gcp);
+        let mut state = StackState::new(platform);
         for _ in 0..4 {
             state = executor.step(state).await.unwrap().next_state;
         }
+        state.resources[SANDBOX_EGRESS_GATEWAY_ID].clone()
+    }
 
-        let gateway = &state.resources[SANDBOX_EGRESS_GATEWAY_ID];
+    /// Setup created the gateway VMs, so the gateway must run as its declaration: a Container
+    /// controller would deploy a second gateway without the deployment's secrets.
+    #[tokio::test]
+    async fn the_gateway_stays_a_declaration_when_another_gcp_container_controller_is_registered()
+    {
+        let gateway = run_with_another_container_controller(
+            Platform::Gcp,
+            ClientConfig::Gcp(Box::new(alien_gcp_clients::GcpClientConfig::mock())),
+        )
+        .await;
+        assert_eq!(gateway.status, ResourceStatus::Running);
+        assert!(gateway
+            .get_internal_controller_typed::<AzureSandboxGatewayDeclarationController>()
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_gateway_stays_a_declaration_when_another_azure_container_controller_is_registered(
+    ) {
+        let gateway = run_with_another_container_controller(
+            Platform::Azure,
+            ClientConfig::Azure(Box::new(alien_azure_clients::AzureClientConfig::mock())),
+        )
+        .await;
         assert_eq!(gateway.status, ResourceStatus::Running);
         assert!(gateway
             .get_internal_controller_typed::<AzureSandboxGatewayDeclarationController>()

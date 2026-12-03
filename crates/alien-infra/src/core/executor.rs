@@ -685,16 +685,17 @@ impl StackExecutor {
 
     /// The controller a Pending resource starts with.
     ///
-    /// On Google Cloud the managed egress gateway is two VMs that setup creates, and its Container
-    /// only declares them, so it always gets the declaration controller. A Container controller
-    /// registered for Google Cloud deploys Container workloads, which the declaration is not.
+    /// On Google Cloud and Azure the managed egress gateway is two VMs that setup creates, and its
+    /// Container only declares them, so it always gets the declaration controller. A Container
+    /// controller registered for those clouds deploys Container workloads, which the declaration
+    /// is not.
     fn new_controller(
         &self,
         resource: &Resource,
         platform: Platform,
     ) -> Result<Box<dyn ResourceController>> {
-        #[cfg(feature = "gcp")]
-        if platform == Platform::Gcp
+        #[cfg(any(feature = "gcp", feature = "azure"))]
+        if matches!(platform, Platform::Gcp | Platform::Azure)
             && resource
                 .downcast_ref::<alien_core::Container>()
                 .is_some_and(|container| {
