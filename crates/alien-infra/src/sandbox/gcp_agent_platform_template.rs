@@ -2812,9 +2812,11 @@ mod tests {
             // The copy then reads the manifest again by the digest it resolved.
             let by_digest = digest_of(body.as_bytes());
             source.mock(|w, t| {
-                w.method(GET).path(format!(
-                    "/v2/vendor/artifacts-prj-abc/prj_abc/agent/manifests/{by_digest}"
-                ));
+                w.method(GET)
+                    .path(format!(
+                        "/v2/vendor/artifacts-prj-abc/prj_abc/agent/manifests/{by_digest}"
+                    ))
+                    .header("authorization", format!("Bearer {bearer}"));
                 t.status(200)
                     .header("content-type", "application/vnd.oci.image.manifest.v1+json")
                     .body(body);
@@ -2822,9 +2824,11 @@ mod tests {
             for blob in [CONFIG, LAYER] {
                 let d = digest_of(blob);
                 source.mock(|w, t| {
-                    w.method(GET).path(format!(
-                        "/v2/vendor/artifacts-prj-abc/prj_abc/agent/blobs/{d}"
-                    ));
+                    w.method(GET)
+                        .path(format!(
+                            "/v2/vendor/artifacts-prj-abc/prj_abc/agent/blobs/{d}"
+                        ))
+                        .header("authorization", format!("Bearer {bearer}"));
                     t.status(200).body(blob);
                 });
             }
@@ -2999,6 +3003,17 @@ mod tests {
         /// registry with the bounded pull credential the manager issues for this deployment.
         #[tokio::test]
         async fn a_deployment_without_a_token_copies_with_the_managers_pull_credential() {
+            copies_with_the_managers_pull_credential(false).await;
+        }
+
+        /// Where the manager issues runtime credentials, the copy reads with its bounded pull
+        /// credential even when the deployment also holds a deployment token.
+        #[tokio::test]
+        async fn a_deployment_with_a_token_copies_with_the_managers_pull_credential() {
+            copies_with_the_managers_pull_credential(true).await;
+        }
+
+        async fn copies_with_the_managers_pull_credential(holds_deployment_token: bool) {
             let (body, digest) = manifest();
             let (source, dest) = (MockServer::start(), MockServer::start());
             serve_source_to(&source, &body, "bounded-pull-credential");
@@ -3035,29 +3050,32 @@ mod tests {
                         },
                     ))
                 });
-            let mut executor = executor_builder(
+            let mut builder = executor_builder(
                 alien_core::InitialSetupAuthority::ImportedHandoff,
                 false,
                 SOURCE_IMAGE,
                 &source,
                 &dest,
                 Arc::new(provider),
-            )
-            .without_deployment_token()
-            .runtime_identity_audience(source.base_url())
-            .environment_variables(alien_core::EnvironmentVariablesSnapshot {
-                variables: vec![alien_core::EnvironmentVariable {
-                    name: alien_core::ENV_ALIEN_DEPLOYMENT_ID.into(),
-                    value: "dep-verified".into(),
-                    var_type: alien_core::EnvironmentVariableType::Plain,
-                    target_resources: None,
-                }],
-                hash: String::new(),
-                created_at: String::new(),
-            })
-            .build()
-            .await
-            .expect("executor builds");
+            );
+            if !holds_deployment_token {
+                builder = builder.without_deployment_token();
+            }
+            let mut executor = builder
+                .runtime_identity_audience(source.base_url())
+                .environment_variables(alien_core::EnvironmentVariablesSnapshot {
+                    variables: vec![alien_core::EnvironmentVariable {
+                        name: alien_core::ENV_ALIEN_DEPLOYMENT_ID.into(),
+                        value: "dep-verified".into(),
+                        var_type: alien_core::EnvironmentVariableType::Plain,
+                        target_resources: None,
+                    }],
+                    hash: String::new(),
+                    created_at: String::new(),
+                })
+                .build()
+                .await
+                .expect("executor builds");
             executor.run_until_terminal().await.expect("create runs");
             assert_eq!(executor.status(), ResourceStatus::Running);
         }
