@@ -4,12 +4,11 @@
 //! resources they are granted on, follow that order.
 
 use alien_core::{
-    ClientConfig, SetupUpdateAuthorization,
     permissions::{PermissionProfile, PermissionsConfig},
-    AwsManagementConfig, ComputePoolSelection, ComputeSettings, Container, ContainerCode,
-    DeploymentConfig, EnvironmentVariablesSnapshot, ExternalBindings, ManagementConfig, Platform,
-    ResourceLifecycle, ResourceSpec, ServiceAccount, Stack, StackResourceState, StackSettings,
-    StackState, Storage,
+    AwsManagementConfig, ClientConfig, ComputePoolSelection, ComputeSettings, Container,
+    ContainerCode, DeploymentConfig, EnvironmentVariablesSnapshot, ExternalBindings,
+    ManagementConfig, Platform, ResourceLifecycle, ResourceSpec, ServiceAccount,
+    SetupUpdateAuthorization, Stack, StackResourceState, StackSettings, StackState, Storage,
 };
 use alien_preflights::runner::PreflightRunner;
 
@@ -42,7 +41,10 @@ fn release(profiles: [&str; 2]) -> Stack {
         );
     }
     Stack::new("test-stack".to_string())
-        .add(Storage::new("files".into()).build(), ResourceLifecycle::Frozen)
+        .add(
+            Storage::new("files".into()).build(),
+            ResourceLifecycle::Frozen,
+        )
         .add(container("api", "api"), ResourceLifecycle::Live)
         .add(container("worker", "worker"), ResourceLifecycle::Live)
         .permissions(permissions)
@@ -155,5 +157,8 @@ async fn an_authorized_setup_update_passes_whatever_order_the_release_lists_its_
         .await
         .expect("the authorized update passes");
     assert!(authorized);
-    assert_eq!(prepared.setup_update_digest(), recorded.setup_update_digest());
+    assert_eq!(
+        prepared.setup_update_digest(),
+        recorded.setup_update_digest()
+    );
 }
