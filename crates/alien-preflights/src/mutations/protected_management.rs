@@ -132,8 +132,8 @@ impl StackMutation for ProtectedManagementRefusalMutation {
                     id,
                 ));
             }
-            // A link puts an internal load balancer and a firewall rule in front of the linked
-            // container after setup, and a protected install's management creates neither.
+            // A link puts a firewall rule in front of the linked container after setup, and on a
+            // protected install only setup creates firewall rules.
             if let Some((id, _)) = stack.resources().find(|(_, entry)| {
                 entry
                     .config
@@ -142,9 +142,9 @@ impl StackMutation for ProtectedManagementRefusalMutation {
             }) {
                 return Err(refusal(
                     format!(
-                        "the sandbox '{id}' links a service. On a protected GCP install management \
-                         does not create the load balancer and firewall rule a link needs. Remove \
-                         the link"
+                        "the sandbox '{id}' links a service. On a protected GCP install only setup \
+                         creates firewall rules, and a link needs one in front of the linked \
+                         container. Remove the link"
                     ),
                     id,
                 ));

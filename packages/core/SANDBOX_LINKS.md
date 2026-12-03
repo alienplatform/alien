@@ -94,13 +94,14 @@ commands do not receive their bindings.
 | Kubernetes | supported | The Service's cluster name, within the cluster's Service range. The gateway's NetworkPolicy opens only the linked pods and ports. |
 | AWS | supported | The container's overlay name `<id>.svc`, within the compute cluster's overlay range. Only the gateway gets a path to the linked container's ports. |
 | Local (`alien dev`) | supported | `<id>.svc` on the local deployment network (see below). |
-| Google Cloud | supported | The linked container gets an internal passthrough load balancer with a static address in the deployment's workload subnet, and the gateway reaches the service at that one address. The compute cluster admits only the gateway's subnet (and Google's health checks) on the linked ports. |
+| Google Cloud | supported | The linked container gets an internal passthrough load balancer with a static address in the deployment's workload subnet, and the gateway reaches the service at that one address. A firewall rule admits the gateway's subnet and Google's health checks to the linked ports. |
 | Azure | supported | The linked container gets an internal load balancer with a static private address in the deployment's private subnet, and the gateway reaches the service at that one address. |
 
 Planning also refuses links while the deployment installs a gateway image that predates them.
 Stacks without links keep the same gateway configuration and the same bindings on every
 platform. On Google Cloud, the management role of every container carries the load balancer
-permissions a link needs, linked or not, so adding a link never needs a setup update.
+permissions a link needs, linked or not, so on an install set up with this version or later,
+adding a link never needs a setup update.
 
 ### Limits
 
@@ -143,8 +144,8 @@ These limits apply on Google Cloud:
   other containers with the reason.
 - The load balancer forwards the declared ports unchanged, so one machine runs at most one
   replica of a linked container.
-- A protected (signed) deployment refuses links: its management role does not create the
-  load balancer and firewall rule a link needs.
+- A protected (signed) deployment refuses links: only its setup creates firewall rules, and a
+  link needs one in front of the linked container.
 - Removing the last link stops the gateway from reaching the container on the next heartbeat.
   The idle internal load balancer stays until the container is replaced.
 

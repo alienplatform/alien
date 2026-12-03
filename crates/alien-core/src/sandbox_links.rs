@@ -684,7 +684,7 @@ mod builder_tests {
 }
 
 #[cfg(test)]
-mod azure_tests {
+mod link_refusal_tests {
     use super::{azure_link_refusal, gcp_link_refusal};
     use crate::{
         Container, ContainerCode, ExposeProtocol, PublicEndpoint, ResourceLifecycle, ResourceSpec,

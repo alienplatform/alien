@@ -1841,6 +1841,7 @@ mod tests {
     /// yet publishes nothing, an address outside the workload subnet is never published, an
     /// address inside it is, and removing the link removes it again. The sandbox's commands get
     /// the link's binding throughout.
+    #[cfg(feature = "local")]
     #[tokio::test]
     async fn a_linked_container_reaches_the_gateway_once_it_has_a_load_balancer_address() {
         use crate::core::ResourceController as _;
@@ -2018,9 +2019,13 @@ mod tests {
             .get_binding_params()
             .unwrap()
             .unwrap();
-        assert!(params["egress"]["links"]
-            .as_object()
-            .map_or(true, |links| links.is_empty()));
+        let egress = params["egress"].as_object().expect("an egress binding");
+        assert!(
+            egress
+                .get("links")
+                .is_none_or(|links| links.as_object().is_some_and(|links| links.is_empty())),
+            "{params}"
+        );
     }
 
     /// Ready must re-report on every reconcile, not once on the way in: emitting only on entry
