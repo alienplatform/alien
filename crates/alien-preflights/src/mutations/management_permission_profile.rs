@@ -781,13 +781,16 @@ pub(crate) fn generate_auto_management_profile(
 
     // The container controller puts an internal load balancer in front of a container a sandbox
     // links, after setup, so the grant is stack-wide; its names are limited to the deployment's
-    // prefix by a condition (see the set). A stack with such a link gets it, and keeps it while
-    // a deployed container still publishes a link address: the load balancer stays when the last
-    // link is removed, until the container is deleted, and both the container's updates and its
-    // delete still manage it.
+    // prefix by a condition (see the set). Like the private endpoint above, it is decided from
+    // the stack alone, so a setup package and the manager derive the same profile: every stack
+    // with an `internet` sandbox and a container gets it, linked or not. The load balancer stays
+    // when the last link is removed, until the container is deleted, and both still manage it;
+    // adding or removing a link changes no permission.
     if platform == Platform::Gcp
-        && (!alien_core::sandbox_links::gateway_link_targets(stack).is_empty()
-            || has_container_link_address(stack_state))
+        && alien_core::sandbox_egress::has_internet_sandbox(stack)
+        && stack
+            .resources()
+            .any(|(_, entry)| entry.config.downcast_ref::<Container>().is_some())
     {
         permission_set_ids.insert(GCP_CONTAINER_LINK_LOAD_BALANCER.to_string());
     }
@@ -871,18 +874,6 @@ pub(crate) fn generate_auto_management_profile(
     }
 
     Ok(Some(PermissionProfile(management_permissions)))
-}
-
-/// Whether a deployed container still has a link load balancer, as its published link address
-/// shows.
-fn has_container_link_address(stack_state: &StackState) -> bool {
-    stack_state.resources.values().any(|resource| {
-        resource
-            .outputs
-            .as_ref()
-            .and_then(|outputs| outputs.downcast_ref::<alien_core::ContainerOutputs>())
-            .is_some_and(|outputs| outputs.link_address.is_some())
-    })
 }
 
 /// Future resources can only be covered by grants whose binding exists before the resource.
@@ -2123,12 +2114,13 @@ mod tests {
         }
     }
 
-    /// The link load balancer grant goes only to a Google Cloud stack in which an `internet`
-    /// sandbox links a container, or whose deployed container still has a link load balancer
-    /// (kept after the last link is removed, until the container is deleted). Any other stack,
+    /// The link load balancer grant goes to a Google Cloud stack with an `internet` sandbox and a
+    /// container, whether a link exists and whatever the stack state holds, so a setup package
+    /// (prepared with an empty state) and the manager agree. Any other stack,
     /// or another cloud, keeps the management profile it had.
     #[tokio::test]
-    async fn link_load_balancer_permission_is_only_for_gcp_stacks_with_a_link_load_balancer() {
+    async fn link_load_balancer_permission_is_for_gcp_stacks_with_an_internet_sandbox_and_a_container(
+    ) {
         use alien_core::{
             Container, ContainerCode, ResourceRef, ResourceSpec, Sandbox, SandboxCode,
             SandboxEgress,
@@ -2152,23 +2144,30 @@ mod tests {
         };
         for platform in [Platform::Gcp, Platform::Aws, Platform::Azure] {
             // `deployed_address`: the container's load balancer still exists from an earlier
-            // release, as its published link address shows.
-            for (linked, deployed_address) in [(false, false), (true, false), (false, true)] {
+            // release, as its published link address shows; the grant must not depend on it.
+            for (egress, with_container, linked, deployed_address) in [
+                (SandboxEgress::Internet, true, false, false),
+                (SandboxEgress::Internet, true, true, false),
+                (SandboxEgress::Internet, true, false, true),
+                (SandboxEgress::Internet, false, false, false),
+                (SandboxEgress::None, true, false, false),
+            ] {
                 let mut sandbox = Sandbox::new("agents".into())
                     .code(SandboxCode::Image {
                         image: "us-central1-docker.pkg.dev/p/r/agents:1".into(),
                         bundled_from: None,
                     })
-                    .egress(SandboxEgress::Internet)
+                    .egress(egress.clone())
                     .lifecycle(Default::default())
                     .build();
                 if linked {
                     sandbox.gateway_links = vec![ResourceRef::new(Container::RESOURCE_TYPE, "api")];
                 }
-                let stack = Stack::new("test".into())
-                    .add(api(), ResourceLifecycle::Live)
-                    .add(sandbox, ResourceLifecycle::Live)
-                    .build();
+                let mut stack = Stack::new("test".into()).add(sandbox, ResourceLifecycle::Live);
+                if with_container {
+                    stack = stack.add(api(), ResourceLifecycle::Live);
+                }
+                let stack = stack.build();
                 let mut state = StackState::new(platform);
                 if deployed_address {
                     state.resources.insert(
@@ -2215,8 +2214,11 @@ mod tests {
                 });
                 assert_eq!(
                     granted,
-                    platform == Platform::Gcp && (linked || deployed_address),
-                    "{platform:?} linked={linked} deployed_address={deployed_address}"
+                    platform == Platform::Gcp
+                        && egress == SandboxEgress::Internet
+                        && with_container,
+                    "{platform:?} {egress:?} container={with_container} linked={linked} \
+                     deployed_address={deployed_address}"
                 );
             }
         }

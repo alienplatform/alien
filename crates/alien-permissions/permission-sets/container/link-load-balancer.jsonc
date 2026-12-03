@@ -4,8 +4,9 @@
   "platforms": {
     "gcp": [
       {
-        // Added beside `container/provision` only for a Google Cloud stack in which a sandbox
-        // links a container, so every other stack's management role is unchanged. The container
+        // Added beside `container/provision` only for a Google Cloud stack with an `internet`
+        // sandbox and a container, whether a link exists yet or not, so adding or removing a link
+        // never changes the management role; every other stack's role is unchanged. The container
         // controller puts an internal passthrough load balancer in front of the linked container:
         // a regional health check, a regional backend service over the container's network
         // endpoint groups (their verbs are in `container/provision`), an internal address in the

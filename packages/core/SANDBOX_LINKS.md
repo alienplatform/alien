@@ -99,7 +99,8 @@ commands do not receive their bindings.
 
 Planning also refuses links while the deployment installs a gateway image that predates them.
 Stacks without links are unchanged on every platform: the same templates, the same gateway
-configuration and the same bindings.
+configuration and the same bindings. The one exception is the Google Cloud management permission
+described below.
 
 ### Limits
 
@@ -144,6 +145,9 @@ These limits apply on Google Cloud:
   replica of a linked container.
 - Removing the last link stops the gateway from reaching the container on the next heartbeat.
   The idle internal load balancer stays until the container is replaced.
+- A stack with an `internet` sandbox and a container gives the management role the load
+  balancer permissions whether or not anything is linked, so adding or removing a link never
+  needs a setup update. Their names are limited to the deployment's prefix.
 
 ### Local development
 
