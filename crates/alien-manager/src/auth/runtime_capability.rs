@@ -505,14 +505,14 @@ mod controller_tests {
     use alien_infra::RuntimeRegistryCredentialProvider;
     use serde_json::json;
 
-    fn deployment(id: &str) -> crate::traits::DeploymentRecord {
+    fn deployment() -> crate::traits::DeploymentRecord {
         crate::traits::DeploymentRecord {
             supplied_stacks: None,
             deployment_protocol_version: alien_core::CURRENT_DEPLOYMENT_PROTOCOL_VERSION,
-            id: id.into(),
+            id: "dep-one".into(),
             workspace_id: "workspace-one".into(),
             project_id: "project-one".into(),
-            name: id.into(),
+            name: "deployment-one".into(),
             deployment_group_id: "group-one".into(),
             platform: alien_core::Platform::Gcp,
             base_platform: None,
@@ -545,13 +545,13 @@ mod controller_tests {
         }
     }
 
-    /// The pull credential a controller receives pulls images for its own deployment only, and
-    /// none is issued for another deployment.
+    /// The pull credential a controller receives verifies as a registry pull scoped to its own
+    /// deployment, and none is issued for another deployment.
     #[tokio::test]
     async fn controller_pull_credential_is_a_registry_pull_for_its_deployment() {
         let credentials = Arc::new(RuntimeCredentials::new("manager-one".into(), [7; 32]).unwrap());
         let provider =
-            DeploymentRegistryCredentials::new(credentials.clone(), &deployment("dep-one"), vec![]);
+            DeploymentRegistryCredentials::new(credentials.clone(), &deployment(), vec![]);
         let issued = provider.registry_pull_credential("dep-one").await.unwrap();
         let subject = credentials.verify(&issued.token).unwrap();
         assert_eq!(subject.role, Role::RegistryPull);

@@ -331,9 +331,6 @@ async fn copy_image_into_own_project(
             resource_id: Some(sandbox_id.to_string()),
         }));
     };
-    // The manager's bounded pull credential where the manager issues runtime credentials, which a
-    // verified-setup install needs since it holds no deployment token; otherwise the deployment
-    // token.
     let token = crate::registry_pull::pull_credential(ctx, sandbox_id).await?;
     let repository =
         alien_core::gar_repository::sandbox_image_repository(ctx.resource_prefix, sandbox_id)
