@@ -322,8 +322,7 @@ fn bind_setup_authorization(
         // that is newer than the update as well as one that is older.
         let message = format!(
             "This Operator runs the chart for release {installed}; this update needs the chart for release {needed}. \
-             Set the chart to release {needed} (helm upgrade, or the Terraform module's chart version) \
-             and the update continues. If the chart for release {installed} is the newer one, \
+             Set the chart to release {needed} (helm upgrade, or the Terraform module's chart version). If the chart for release {installed} is the newer one, \
              the update is out of date: promote a release built from that chart instead.",
             installed = installed.release_id,
             needed = authorization.release_id,
@@ -364,55 +363,82 @@ async fn chart_mismatch_for_target(
     Ok((target == Some(stored.needed_release_id.as_str())).then_some(stored.message))
 }
 
-/// Whether `error` is the frozen-resource preflight refusal. A preflight failure keeps
-/// its check messages in the context of a `VALIDATION_FAILED` link of the chain
-/// (`results[].errors`), not in any link's message, so both are read.
-fn is_frozen_preflight_refusal(error: &AlienError) -> bool {
-    fn frozen(text: &str) -> bool {
-        text.contains("Cannot add frozen resources") || text.contains("Frozen resource '")
-    }
-    let mut link = Some(error);
-    while let Some(current) = link {
-        if frozen(&current.message) {
-            return true;
-        }
-        let in_results = current
-            .context
-            .as_ref()
-            .and_then(|context| context.get("results"))
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|results| {
-                results
-                    .iter()
-                    .filter_map(|result| result.get("errors")?.as_array())
-                    .flatten()
-                    .filter_map(serde_json::Value::as_str)
-                    .any(frozen)
-            });
-        if in_results {
-            return true;
-        }
-        link = current.source.as_deref();
-    }
-    false
+fn is_frozen_line(text: &str) -> bool {
+    text.contains("Cannot add frozen resources") || text.contains("Frozen resource '")
 }
 
-/// The error to store when the failed pass was the frozen-resource preflight that the
-/// dropped authorization caused; `None` for any other failure, which keeps its own error.
+/// Removes the frozen-resource lines from the `results[].errors` of every link of the chain.
+/// Returns whether a frozen line was found and whether any other failure remains.
+fn strip_frozen_lines(error: &mut AlienError) -> (bool, bool) {
+    let (mut found_frozen, mut other_remains) = (false, false);
+    let mut link = Some(error);
+    while let Some(current) = link {
+        // A setup-required refusal joins every reason into its message with "; ".
+        const SETUP_REQUIRED_PREFIX: &str =
+            "Update the existing installation before retrying this deployment: ";
+        let (prefix, body) = match current.message.strip_prefix(SETUP_REQUIRED_PREFIX) {
+            Some(body) => (SETUP_REQUIRED_PREFIX, body),
+            None => ("", current.message.as_str()),
+        };
+        if is_frozen_line(body) {
+            found_frozen = true;
+            let kept: Vec<&str> = body
+                .split("; ")
+                .filter(|reason| !is_frozen_line(reason))
+                .collect();
+            other_remains |= !kept.is_empty();
+            current.message = if kept.is_empty() {
+                prefix.trim_end_matches(": ").to_string()
+            } else {
+                format!("{prefix}{}", kept.join("; "))
+            };
+        }
+        if let Some(results) = current
+            .context
+            .as_mut()
+            .and_then(|context| context.get_mut("results"))
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for result in results {
+                let Some(errors) = result.get_mut("errors").and_then(|e| e.as_array_mut()) else {
+                    continue;
+                };
+                errors.retain(|line| match line.as_str() {
+                    Some(text) if is_frozen_line(text) => {
+                        found_frozen = true;
+                        false
+                    }
+                    _ => true,
+                });
+                other_remains |= !errors.is_empty();
+            }
+        }
+        link = current.source.as_deref_mut();
+    }
+    (found_frozen, other_remains)
+}
+
+/// The error to store when the failed pass included the frozen-resource preflight refusal
+/// that the dropped authorization caused; `None` when it did not. The original error stays
+/// as the cause with only its frozen lines removed, so another failure in the same
+/// preflight is still shown; "the update continues" is said only when nothing else failed.
 fn relabel_frozen_preflight_error(
     error: Option<&AlienError>,
     chart_message: &str,
 ) -> Option<AlienError> {
-    let error = error?;
-    if !is_frozen_preflight_refusal(error) {
+    let mut cause = error?.clone();
+    let (found_frozen, other_remains) = strip_frozen_lines(&mut cause);
+    if !found_frozen {
         return None;
     }
-    Some(
-        AlienError::new(ErrorData::DeploymentFailed {
-            message: chart_message.to_string(),
-        })
-        .into_generic(),
-    )
+    let message = if other_remains {
+        format!("{chart_message} The update also failed for another reason, listed below.")
+    } else {
+        format!("{chart_message} Once the chart matches, the update continues.")
+    };
+    let mut relabelled = AlienError::new(ErrorData::DeploymentFailed { message }).into_generic();
+    relabelled.source = Some(Box::new(cause));
+    Some(relabelled)
 }
 
 /// Stores the relabelled error by compare and set against the state this pass last wrote,
@@ -1799,6 +1825,63 @@ mod tests {
         assert!(relabel_frozen_preflight_error(None, "chart mismatch").is_none());
     }
 
+    /// The preflight chain as the real refusal builds it: a wrapper over a validation
+    /// failure whose context lists every failed check line.
+    fn preflight_failure(lines: &[&str]) -> AlienError {
+        let mut validation = AlienError::new(ErrorData::DeploymentFailed {
+            message: "Validation failed".to_string(),
+        })
+        .into_generic();
+        validation.context = Some(serde_json::json!({
+            "results": [{ "errors": lines }],
+        }));
+        let mut wrapper = AlienError::new(ErrorData::DeploymentFailed {
+            message: "Preflight checks failed".to_string(),
+        })
+        .into_generic();
+        wrapper.source = Some(Box::new(validation));
+        wrapper
+    }
+
+    /// A frozen refusal next to another failure: the original error stays as the cause with
+    /// only the frozen lines removed, and the update is not promised to continue.
+    #[test]
+    fn chart_mismatch_keeps_another_failure_in_the_same_preflight() {
+        let both = preflight_failure(&[
+            "Cannot add frozen resources: 'scratch'",
+            "Frozen resource 'db' was removed",
+            "Compile check: unsupported runtime",
+        ]);
+        let replaced = relabel_frozen_preflight_error(Some(&both), "chart mismatch.")
+            .expect("the frozen lines are replaced");
+        assert!(replaced.message.contains("chart mismatch."));
+        assert!(
+            !replaced.message.contains("update continues"),
+            "{}",
+            replaced.message
+        );
+        let cause = replaced
+            .source
+            .as_ref()
+            .expect("original error stays as the cause");
+        let shown = serde_json::to_string(cause).unwrap();
+        assert!(
+            shown.contains("Compile check: unsupported runtime"),
+            "{shown}"
+        );
+        assert!(!shown.contains("Cannot add frozen"), "{shown}");
+        assert!(!shown.contains("Frozen resource"), "{shown}");
+
+        let only_frozen = preflight_failure(&["Cannot add frozen resources: 'scratch'"]);
+        let replaced =
+            relabel_frozen_preflight_error(Some(&only_frozen), "chart mismatch.").unwrap();
+        assert!(
+            replaced.message.contains("the update continues"),
+            "{}",
+            replaced.message
+        );
+    }
+
     fn chart(release_id: &str, fingerprint: &str) -> alien_core::sync::InstalledSetup {
         alien_core::sync::InstalledSetup {
             release_id: release_id.to_string(),
@@ -1808,6 +1891,35 @@ mod tests {
             release_name: None,
             namespace: None,
         }
+    }
+
+    /// The setup update digest of the stack the preflight prepares for `updating`'s target
+    /// release: the same runner the update uses, set up as a direct setup so the added frozen
+    /// resource is accepted.
+    async fn prepared_target_digest(
+        installed: &DeploymentState,
+        updating: &DeploymentState,
+    ) -> String {
+        let target = updating.target_release.as_ref().unwrap().stack.clone();
+        let client = ClientConfig::Local {
+            state_directory: "/unused".to_string(),
+        };
+        let (prepared, _, _) = alien_preflights::runner::PreflightRunner::new()
+            .run_deployment_time_preflights(
+                target,
+                installed.stack_state.as_ref().unwrap(),
+                &test_deployment_config(),
+                &client,
+                installed
+                    .runtime_metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.prepared_stack.as_ref()),
+                None,
+                Some(alien_core::InitialSetupAuthority::DirectSetup),
+            )
+            .await
+            .expect("the target stack prepares");
+        prepared.setup_update_digest()
     }
 
     /// The real chain: a release that adds a frozen resource, applied by an Operator whose
@@ -1874,6 +1986,12 @@ mod tests {
         let error = error.expect("a failed update stores its error");
         assert!(error.contains("Set the chart to release rel_2"), "{error}");
         assert!(!error.contains("Frozen resource"), "{error}");
+        assert!(!error.contains("Cannot add frozen"), "{error}");
+        // The original refusal stays as the cause; its other reason is still listed.
+        assert!(
+            error.contains("Management permissions configuration was modified"),
+            "{error}"
+        );
 
         // The sync loop replaces the local state without the authorization; a retry from
         // UpdateFailed still explains the refusal.
@@ -1915,33 +2033,16 @@ mod tests {
                 setup_fingerprint: "fp_new".into(),
                 setup_fingerprint_version: 1,
             };
-        // The digests cover the mutated stacks the preflight builds, so they are read from the
-        // refusal of one pass with placeholder digests ("computed X, recorded Y").
-        fixed
+        // The digests cover the prepared stacks the preflight builds: the installed one is
+        // recorded in the runtime metadata, the target one is computed by the same runner.
+        let baseline_digest = installed
             .runtime_metadata
-            .as_mut()
-            .unwrap()
-            .setup_update_authorization = Some(authorization("x".into(), "y".into()));
-        state.db.set_deployment_state(&fixed).await.unwrap();
-        let mut computed = Vec::new();
-        for _ in 0..40 {
-            run_deployment_continuously(&state).await.unwrap();
-            let (status, error) = stored_error(Arc::clone(&state.db)).await;
-            if status == DeploymentStatus::UpdateFailed {
-                let error = error.unwrap();
-                computed = error
-                    .split("computed ")
-                    .skip(1)
-                    .map(|rest| rest.split(',').next().unwrap().to_string())
-                    .collect();
-                break;
-            }
-        }
-        assert_eq!(
-            computed.len(),
-            2,
-            "baseline and target digests are reported"
-        );
+            .as_ref()
+            .and_then(|metadata| metadata.prepared_stack.as_ref())
+            .expect("installed prepared stack")
+            .setup_update_digest();
+        let target_digest = prepared_target_digest(&installed, &updating).await;
+        let computed = [baseline_digest, target_digest];
         let mut fixed = state.db.get_deployment_state().await.unwrap().unwrap();
         fixed.retry_requested = true;
         fixed.error = None;
@@ -1975,9 +2076,30 @@ mod tests {
         let installed = state.db.get_deployment_state().await.unwrap().unwrap();
         let mut target = installed.current_release.clone().unwrap();
         target.release_id = Some("rel_3".into());
+        target.stack.resources.insert(
+            "scratch".to_string(),
+            alien_core::ResourceEntry {
+                display_name: None,
+                description: None,
+                config: alien_core::Resource::new(
+                    alien_core::Storage::new("scratch".into()).build(),
+                ),
+                lifecycle: alien_core::ResourceLifecycle::Frozen,
+                dependencies: Vec::new(),
+                remote_access: false,
+                enabled_when: None,
+            },
+        );
         let mut updating = installed.clone();
         crate::loops::sync::accept_target_release(&mut updating, target);
         state.db.set_deployment_state(&updating).await.unwrap();
+        state
+            .db
+            .set_deployment_config(&test_deployment_config())
+            .await
+            .unwrap();
+        // An explanation recorded for release rel_2 while rel_3 is refused without any
+        // authorization: rel_3 keeps its own frozen-resource error.
         state
             .db
             .set_setup_chart_mismatch(Some(
@@ -1989,18 +2111,18 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert!(chart_mismatch_for_target(&state.db, &updating)
-            .await
-            .unwrap()
-            .is_none());
-        updating.target_release.as_mut().unwrap().release_id = Some("rel_2".into());
-        assert_eq!(
-            chart_mismatch_for_target(&state.db, &updating)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("chart mismatch")
-        );
+        for _ in 0..10 {
+            run_deployment_continuously(&state).await.unwrap();
+            let stored = state.db.get_deployment_state().await.unwrap().unwrap();
+            if stored.status == DeploymentStatus::UpdateFailed {
+                break;
+            }
+        }
+        let stored = state.db.get_deployment_state().await.unwrap().unwrap();
+        assert_eq!(stored.status, DeploymentStatus::UpdateFailed);
+        let error = serde_json::to_string(&stored.error.expect("the refusal is stored")).unwrap();
+        assert!(!error.contains("chart mismatch"), "{error}");
+        assert!(error.contains("Cannot add frozen resources"), "{error}");
     }
 
     /// After a rollback the Operator restarts with the older fingerprint, so an
