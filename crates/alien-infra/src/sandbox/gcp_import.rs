@@ -5,10 +5,11 @@ use alien_core::{
         data::{GcpAgentPlatformEngineImportData, GcpSandboxImportData},
         ImportContext,
     },
-    ResourceStatus, Result, StackResourceState,
+    ErrorData as CoreErrorData, ResourceStatus, Result, StackResourceState,
 };
+use alien_error::AlienError;
 
-use crate::core::serialize_controller;
+use crate::core::{serialize_controller, ResourceController};
 use crate::import::ResourceImporter;
 use crate::import_helpers::{make_imported_state, make_imported_state_with_status};
 use crate::sandbox::{
@@ -73,6 +74,78 @@ impl ResourceImporter for GcpSandboxImporter {
             ..Default::default()
         };
         make_imported_state_with_status(controller, ctx, ResourceStatus::Provisioning)
+    }
+
+    /// A setup rerun re-imports the sandbox, and the import knows only what setup owns: the region
+    /// and the preview signing identity. The template, the egress signing key's public half and
+    /// the private endpoint are the controller's, so a re-import of the same sandbox keeps its
+    /// state and takes only those two facts. Replacing it would send a serving sandbox back to its
+    /// create entry, where an `internet` sandbox finds its signing key already written and stops.
+    /// A torn-down entry, or one in another region, holds nothing to keep.
+    fn merge_reimport(
+        &self,
+        existing: StackResourceState,
+        imported: StackResourceState,
+        ctx: &ImportContext<'_>,
+    ) -> Result<StackResourceState> {
+        let (Some(existing_state), Some(imported_state)) = (
+            existing.internal_state.clone(),
+            imported.internal_state.clone(),
+        ) else {
+            return Ok(imported);
+        };
+        let unreadable = |error: String| {
+            AlienError::new(CoreErrorData::GenericError {
+                message: format!(
+                    "sandbox '{}' has unreadable controller state: {error}",
+                    ctx.resource_id
+                ),
+            })
+        };
+        let imported_controller: GcpAgentPlatformTemplateController =
+            serde_json::from_value(imported_state)
+                .map_err(|error| unreadable(error.to_string()))?;
+        let mut merged: GcpAgentPlatformTemplateController = serde_json::from_value(existing_state)
+            .map_err(|error| unreadable(error.to_string()))?;
+
+        let torn_down = matches!(
+            existing.status,
+            ResourceStatus::Deleted | ResourceStatus::Deleting
+        );
+        if torn_down || merged.region != imported_controller.region {
+            return Ok(imported);
+        }
+        merged.preview_service_account = imported_controller.preview_service_account;
+
+        let remote_binding_params = if ctx.resource.publishes_binding_params() {
+            merged.get_binding_params().map_err(|error| {
+                AlienError::new(CoreErrorData::GenericError {
+                    message: format!(
+                        "binding params extraction failed for resource '{}': {error}",
+                        ctx.resource_id
+                    ),
+                })
+            })?
+        } else {
+            None
+        };
+        let outputs = merged.get_outputs();
+        let internal_state = serialize_controller(&merged).map_err(|error| {
+            AlienError::new(CoreErrorData::JsonSerializationFailed {
+                reason: format!(
+                    "controller serialization failed for resource '{}': {error}",
+                    ctx.resource_id
+                ),
+            })
+        })?;
+
+        Ok(StackResourceState {
+            internal_state: Some(internal_state),
+            outputs,
+            remote_binding_params,
+            lifecycle: Some(ctx.resource.lifecycle),
+            ..existing
+        })
     }
 }
 
