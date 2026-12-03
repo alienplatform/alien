@@ -2682,7 +2682,18 @@ async fn deploy_task_with_environment(
             current_release.as_ref(),
             target_release.as_ref(),
         ) {
-            if let Some(warning) = setup_update_data_warning(&installed.stack, &target.stack) {
+            let check_config = data_check_config(deployment.stack_settings.as_ref())?;
+            if let Some(warning) = setup_update_data_warning(
+                typed_metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.prepared_stack.as_ref()),
+                &installed.stack,
+                &target.stack,
+                installed_stack_state.as_ref(),
+                &check_config,
+            )
+            .await
+            {
                 steps.println(&warning);
                 match data_loss_decision(
                     args.yes,
@@ -3700,11 +3711,69 @@ impl ExistingDeploymentPlan {
     }
 }
 
+/// The deployment config the data check prepares the target with: the recorded stack settings.
+fn data_check_config(
+    stack_settings: Option<&serde_json::Value>,
+) -> Result<alien_core::DeploymentConfig> {
+    let settings: alien_core::StackSettings = stack_settings
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .into_alien_error()
+        .context(ErrorData::ConfigurationError {
+            message: "Failed to deserialize stack_settings".to_string(),
+        })?
+        .unwrap_or_default();
+    let mut config: alien_core::DeploymentConfig = serde_json::from_value(serde_json::json!({
+        "stackSettings": serde_json::to_value(&settings).unwrap_or_default(),
+        "environmentVariables": { "variables": [], "hash": "", "createdAt": "" }
+    }))
+    .into_alien_error()
+    .context(ErrorData::ConfigurationError {
+        message: "Failed to construct deployment config".to_string(),
+    })?;
+    if let Some(bindings) = settings.external_bindings {
+        config.external_bindings = bindings;
+    }
+    Ok(config)
+}
+
 /// What a setup update does to data, in the engine's words, or `None` when it removes none.
-fn setup_update_data_warning(
-    installed: &alien_core::Stack,
-    target: &alien_core::Stack,
+///
+/// Setup applies PREPARED stacks, so the comparison is the engine's: the installed side is the
+/// prepared stack the deployment recorded (generated resources included) and the target side is
+/// the release stack after the same mutations. Comparing raw release stacks would miss generated
+/// frozen resources, such as the secrets vault that goes with the last Worker. Without the
+/// recorded prepared stack or state, or if preparing fails, the raw release stacks are compared.
+async fn setup_update_data_warning(
+    installed_prepared: Option<&alien_core::Stack>,
+    installed_release: &alien_core::Stack,
+    target_release: &alien_core::Stack,
+    stack_state: Option<&alien_core::StackState>,
+    config: &alien_core::DeploymentConfig,
 ) -> Option<String> {
+    let installed = installed_prepared.unwrap_or(installed_release);
+    let prepared_target = match (installed_prepared, stack_state) {
+        (Some(_), Some(state)) => {
+            match alien_preflights::runner::PreflightRunner::new()
+                .apply_mutations(target_release.clone(), state, config)
+                .await
+            {
+                Ok(prepared) => Some(prepared),
+                Err(error) => {
+                    tracing::warn!(error = %error, "could not prepare the target to check what the setup update removes; comparing the release stacks");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    let installed = if prepared_target.is_some() {
+        installed
+    } else {
+        installed_release
+    };
+    let target = prepared_target.as_ref().unwrap_or(target_release);
     let changes = alien_preflights::compatibility::frozen_data_changes(installed, target);
     if changes.is_empty() {
         return None;
@@ -5722,33 +5791,90 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_setup_update_that_removes_data_warns_and_one_that_does_not_is_silent() {
-        use alien_core::{Postgres, Resource, ResourceEntry, ResourceLifecycle, Stack};
+    fn frozen_stack_with<T: alien_core::ResourceDefinition + 'static>(
+        resources: Vec<T>,
+    ) -> alien_core::Stack {
+        use alien_core::{Resource, ResourceEntry, ResourceLifecycle, Stack};
+        let mut stack = Stack::new("app".to_string()).build();
+        for resource in resources {
+            stack.resources.insert(
+                resource.id().to_string(),
+                ResourceEntry {
+                    config: Resource::new(resource),
+                    lifecycle: ResourceLifecycle::Frozen,
+                    dependencies: Vec::new(),
+                    remote_access: false,
+                    enabled_when: None,
+                    description: None,
+                    display_name: None,
+                },
+            );
+        }
+        stack
+    }
+
+    fn data_check_state_and_config() -> (alien_core::StackState, alien_core::DeploymentConfig) {
+        let config = data_check_config(None).expect("config");
+        (alien_core::StackState::new(Platform::Aws), config)
+    }
+
+    #[tokio::test]
+    async fn a_setup_update_that_removes_data_warns_and_one_that_does_not_is_silent() {
+        use alien_core::Postgres;
         let stack_with = |ids: &[&str]| {
-            let mut stack = Stack::new("app".to_string()).build();
-            for id in ids {
-                stack.resources.insert(
-                    id.to_string(),
-                    ResourceEntry {
-                        config: Resource::new(Postgres::new(id.to_string()).build()),
-                        lifecycle: ResourceLifecycle::Frozen,
-                        dependencies: Vec::new(),
-                        remote_access: false,
-                        enabled_when: None,
-                        description: None,
-                        display_name: None,
-                    },
-                );
-            }
-            stack
+            frozen_stack_with(
+                ids.iter()
+                    .map(|id| Postgres::new(id.to_string()).build())
+                    .collect(),
+            )
         };
-        let warning =
-            setup_update_data_warning(&stack_with(&["db"]), &stack_with(&["postgres"])).unwrap();
+        let (state, config) = data_check_state_and_config();
+        let (db, renamed, grown) = (
+            stack_with(&["db"]),
+            stack_with(&["postgres"]),
+            stack_with(&["db", "more"]),
+        );
+        let warning = setup_update_data_warning(Some(&db), &db, &renamed, Some(&state), &config)
+            .await
+            .unwrap();
         assert!(warning.starts_with("This update removes data resources:\n- Database 'db'"));
         assert!(warning.contains("'db' → 'postgres'"));
         assert_eq!(
-            setup_update_data_warning(&stack_with(&["db"]), &stack_with(&["db", "more"])),
+            setup_update_data_warning(Some(&db), &db, &grown, Some(&state), &config).await,
+            None
+        );
+    }
+
+    /// Setup applies prepared stacks: a generated frozen vault that the installed deployment has
+    /// and the target no longer needs (the last Worker went) is removed data the raw release
+    /// stacks do not show.
+    #[tokio::test]
+    async fn a_generated_frozen_vault_that_the_target_drops_is_reported() {
+        use alien_core::Vault;
+        let (state, config) = data_check_state_and_config();
+        let installed_release = frozen_stack_with::<Vault>(Vec::new());
+        let installed_prepared = frozen_stack_with(vec![Vault::new("secrets".to_string()).build()]);
+        let target_release = frozen_stack_with::<Vault>(Vec::new());
+        let warning = setup_update_data_warning(
+            Some(&installed_prepared),
+            &installed_release,
+            &target_release,
+            Some(&state),
+            &config,
+        )
+        .await
+        .expect("the secrets vault is reported");
+        assert!(warning.contains("Vault 'secrets'"), "{warning}");
+        // Without the recorded prepared stack the raw release stacks are all there is.
+        assert_eq!(
+            setup_update_data_warning(
+                None,
+                &installed_release,
+                &target_release,
+                Some(&state),
+                &config
+            )
+            .await,
             None
         );
     }
