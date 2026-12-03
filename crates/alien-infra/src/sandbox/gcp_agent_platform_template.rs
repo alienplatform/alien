@@ -323,17 +323,18 @@ async fn copy_image_into_own_project(
         return Ok(());
     };
     let (path, reference) = (path.to_string(), reference.to_string());
-    let (Some(manager_url), Some(token)) = (
-        ctx.deployment_config.manager_url.as_deref(),
-        ctx.deployment_config.deployment_token.as_deref(),
-    ) else {
+    let Some(manager_url) = ctx.deployment_config.manager_url.as_deref() else {
         return Err(AlienError::new(ErrorData::ResourceConfigInvalid {
-            message: "the sandbox image is in the manager's registry, and the deployment has no \
-                      manager token to copy it with"
+            message: "the sandbox image is in the manager's registry, and the deployment names \
+                      no manager to copy it from"
                 .to_string(),
             resource_id: Some(sandbox_id.to_string()),
         }));
     };
+    // The credential Kubernetes workloads pull from the manager's registry with. A verified-setup
+    // install stores no deployment token, so this is the one-hour pull credential the manager
+    // issues for the deployment.
+    let token = crate::registry_pull::pull_credential(ctx, sandbox_id).await?;
     let repository =
         alien_core::gar_repository::sandbox_image_repository(ctx.resource_prefix, sandbox_id)
             .ok_or_else(|| {
@@ -369,7 +370,7 @@ async fn copy_image_into_own_project(
     let source = CopySource {
         base_url: manager_url,
         repository: &path,
-        token,
+        token: &token,
     };
     // The service override lets tests point the registry host at a local server.
     let destination_base = gcp_config.get_service_endpoint(

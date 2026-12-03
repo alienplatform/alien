@@ -72,6 +72,8 @@ mod kubernetes_priority_events;
 mod kubernetes_public_endpoint;
 #[cfg(feature = "kubernetes")]
 mod kubernetes_registry;
+#[cfg(any(feature = "kubernetes", feature = "gcp"))]
+mod registry_pull;
 #[cfg(feature = "kubernetes")]
 mod kubernetes_runtime_credentials;
 #[cfg(feature = "kubernetes")]

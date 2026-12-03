@@ -3,8 +3,8 @@
 //!
 //! Agent Platform checks that the caller of the template create can read the image, and a
 //! Google-owned agent pulls it later, so the image has to be somewhere the deployment's project
-//! owns. Nothing is granted on the manager's side: the pull uses the deployment token the
-//! controller already holds, the push uses the project's own credentials.
+//! owns. Nothing is granted on the manager's side: the pull uses the manager's pull credential for
+//! the deployment, the push uses the project's own credentials.
 //!
 //! Blobs are streamed, never held in memory or written to disk. Artifact Registry verifies every
 //! blob's and the manifest's digest on upload, so a corrupted or substituted byte is refused by the
@@ -31,7 +31,7 @@ pub(crate) struct CopySource<'a> {
     pub base_url: &'a str,
     /// Repository path on the proxy, as the release names it (no host).
     pub repository: &'a str,
-    /// The deployment token.
+    /// The manager's pull credential for the deployment.
     pub token: &'a str,
 }
 
