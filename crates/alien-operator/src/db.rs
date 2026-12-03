@@ -1269,6 +1269,74 @@ impl OperatorDb {
     }
 
     // =========================================================================
+    // Setup Chart Mismatch
+    // =========================================================================
+
+    const KEY_SETUP_CHART_MISMATCH: &str = "setup_chart_mismatch";
+
+    /// Why the Operator ignores the manager's setup update authorization (the chart it
+    /// runs is not the one the update needs). Kept so every later pass and a retry
+    /// from a failed state can still explain the refusal.
+    pub async fn get_setup_chart_mismatch(&self) -> Result<Option<String>> {
+        let conn = self.conn.lock().await;
+        let mut rows = conn
+            .query(
+                "SELECT value FROM state WHERE key = ?",
+                (Self::KEY_SETUP_CHART_MISMATCH,),
+            )
+            .await
+            .into_alien_error()
+            .context(ErrorData::DatabaseError {
+                message: "Failed to query setup_chart_mismatch".to_string(),
+            })?;
+        let Some(row) = rows
+            .next()
+            .await
+            .into_alien_error()
+            .context(ErrorData::DatabaseError {
+                message: "Failed to fetch setup_chart_mismatch row".to_string(),
+            })?
+        else {
+            return Ok(None);
+        };
+        let message: String = row
+            .get(0)
+            .into_alien_error()
+            .context(ErrorData::DatabaseError {
+                message: "Failed to read setup_chart_mismatch value".to_string(),
+            })?;
+        Ok(Some(message))
+    }
+
+    /// Records the explanation, or forgets it when it is `None`.
+    pub async fn set_setup_chart_mismatch(&self, message: Option<&str>) -> Result<()> {
+        let conn = self.conn.lock().await;
+        let result = match message {
+            Some(message) => {
+                conn.execute(
+                    "INSERT INTO state (key, value, updated_at) VALUES (?, ?, datetime('now'))
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (Self::KEY_SETUP_CHART_MISMATCH, message),
+                )
+                .await
+            }
+            None => {
+                conn.execute(
+                    "DELETE FROM state WHERE key = ?",
+                    (Self::KEY_SETUP_CHART_MISMATCH,),
+                )
+                .await
+            }
+        };
+        result
+            .into_alien_error()
+            .context(ErrorData::DatabaseError {
+                message: "Failed to set setup_chart_mismatch".to_string(),
+            })?;
+        Ok(())
+    }
+
+    // =========================================================================
     // Installed Target
     // =========================================================================
 
