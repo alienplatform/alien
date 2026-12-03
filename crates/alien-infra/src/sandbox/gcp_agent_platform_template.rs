@@ -1138,9 +1138,9 @@ impl GcpAgentPlatformTemplateController {
         // The gateway learns links on every heartbeat, as on Azure: a linked Container's load
         // balancer address can arrive after this sandbox is Running (links are not
         // dependencies), and a link added or removed in an update must reach both the binding
-        // and the configuration. It runs before the template check, so a link removed from the
-        // stack leaves the configuration even while the template read fails or has drifted. Only
-        // the owner writes the configuration, and an unchanged one writes nothing.
+        // and the configuration. It runs before the template check, so the heartbeat that finds
+        // the template unreadable or drifted still publishes the link change. Only the owner
+        // writes the configuration, and an unchanged one writes nothing.
         if let (true, Some(alien_core::bindings::SandboxEgressBinding::Gateway(gateway))) =
             (uses_gateway_path(config), self.egress_gateway.as_mut())
         {
@@ -2021,7 +2021,11 @@ mod tests {
             .gateway_links
             .clear();
         drifted.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = executor.step().await;
+        let error = executor
+            .step()
+            .await
+            .expect_err("a drifted template fails the heartbeat");
+        assert_eq!(error.code, "RESOURCE_DRIFT", "{error}");
         assert!(stored().await.unwrap().get("links").is_none());
         let params = executor
             .internal_state::<GcpAgentPlatformTemplateController>()
