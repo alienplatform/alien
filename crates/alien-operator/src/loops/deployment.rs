@@ -23,7 +23,7 @@ use alien_core::{
 use alien_deployment::loop_contract::{LoopOperation, LoopOutcome, LoopStopReason};
 use alien_deployment::runner::{RunnerPolicy, RunnerResult};
 use alien_deployment::transport::{DeploymentLoopTransport, StepReconcileResult};
-use alien_error::{AlienError, Context};
+use alien_error::{AlienError, Context, IntoAlienError};
 use alien_infra::ClientConfigExt;
 use async_trait::async_trait;
 use std::sync::{
@@ -273,18 +273,34 @@ impl DeploymentLoopTransport for OperatorTransport {
 /// fingerprint and must not apply an authorization that belongs to the newer
 /// chart. Without a recorded setup (not installed from a chart that carries one)
 /// the authorization is left as it is.
+///
+/// Reports what it found, so a refusal that follows can say why the already applied
+/// setup update is not accepted.
+#[derive(Debug, PartialEq)]
+enum AuthorizationBinding {
+    /// No authorization to check (none present, or no recorded setup).
+    Absent,
+    /// The authorization belongs to the installed setup and is kept.
+    Matches,
+    /// The authorization was dropped: the release it was for and the plain-language explanation.
+    Dropped {
+        needed_release_id: String,
+        message: String,
+    },
+}
+
 fn bind_setup_authorization(
     state: &mut DeploymentState,
     installed: Option<&alien_core::sync::InstalledSetup>,
-) {
+) -> AuthorizationBinding {
     let Some(installed) = installed else {
-        return;
+        return AuthorizationBinding::Absent;
     };
     let Some(metadata) = state.runtime_metadata.as_mut() else {
-        return;
+        return AuthorizationBinding::Absent;
     };
     let Some(authorization) = metadata.setup_update_authorization.as_ref() else {
-        return;
+        return AuthorizationBinding::Absent;
     };
     if authorization.setup_fingerprint != installed.setup_fingerprint {
         // The loop runs every second; say it once per authorization.
@@ -294,12 +310,176 @@ fn bind_setup_authorization(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if warned.as_deref() != Some(authorization.nonce.as_str()) {
             warn!(
+                installed_setup_fingerprint = %installed.setup_fingerprint,
+                authorized_setup_fingerprint = %authorization.setup_fingerprint,
+                installed_release_id = %installed.release_id,
+                authorized_release_id = %authorization.release_id,
                 "Ignoring a setup update authorization for a different installed setup; upgrade to the chart version the deployment is waiting for"
             );
             *warned = Some(authorization.nonce.clone());
         }
+        // Release ids carry no order, so the text names both releases and covers a chart
+        // that is newer than the update as well as one that is older.
+        let message = format!(
+            "This Operator runs the chart for release {installed}; this update needs the chart for release {needed}. \
+             Set the chart to release {needed} (helm upgrade, or the Terraform module's chart version). If the chart for release {installed} is the newer one, \
+             the update is out of date: promote a release built from that chart instead.",
+            installed = installed.release_id,
+            needed = authorization.release_id,
+        );
+        let needed_release_id = authorization.release_id.clone();
         metadata.setup_update_authorization = None;
+        return AuthorizationBinding::Dropped {
+            needed_release_id,
+            message,
+        };
     }
+    AuthorizationBinding::Matches
+}
+
+/// The stored explanation: the release whose update was refused, with the message. It is
+/// shown only while that release is the target, so another release's refusal keeps its own.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+struct ChartMismatch {
+    needed_release_id: String,
+    message: String,
+}
+
+/// The stored explanation when it belongs to the current target release.
+async fn chart_mismatch_for_target(
+    db: &OperatorDb,
+    current: &DeploymentState,
+) -> Result<Option<String>> {
+    let Some(raw) = db.get_setup_chart_mismatch().await? else {
+        return Ok(None);
+    };
+    let Ok(stored) = serde_json::from_str::<ChartMismatch>(&raw) else {
+        return Ok(None);
+    };
+    let target = current
+        .target_release
+        .as_ref()
+        .and_then(|release| release.release_id.as_deref());
+    Ok((target == Some(stored.needed_release_id.as_str())).then_some(stored.message))
+}
+
+fn is_frozen_line(text: &str) -> bool {
+    text.contains("Cannot add frozen resources") || text.contains("Frozen resource '")
+}
+
+/// Removes the frozen-resource lines from the `results[].errors` of every link of the chain.
+/// Returns whether a frozen line was found and whether any other failure remains.
+fn strip_frozen_lines(error: &mut AlienError) -> (bool, bool) {
+    let (mut found_frozen, mut other_remains) = (false, false);
+    let mut link = Some(error);
+    while let Some(current) = link {
+        // A setup-required refusal joins every reason into its message with "; ". The
+        // dropped authorization caused all of them: the runner skips every compatibility
+        // check when an update is authorized. Only compile, runtime and prerequisite
+        // failures, which are not in this link, count as another failure.
+        const SETUP_REQUIRED_PREFIX: &str =
+            "Update the existing installation before retrying this deployment: ";
+        let setup_required = current.message.starts_with(SETUP_REQUIRED_PREFIX);
+        let (prefix, body) = match current.message.strip_prefix(SETUP_REQUIRED_PREFIX) {
+            Some(body) => (SETUP_REQUIRED_PREFIX, body),
+            None => ("", current.message.as_str()),
+        };
+        if is_frozen_line(body) {
+            found_frozen = true;
+            let kept: Vec<&str> = body
+                .split("; ")
+                .filter(|reason| !is_frozen_line(reason))
+                .collect();
+            if !setup_required {
+                other_remains |= !kept.is_empty();
+            }
+            current.message = if kept.is_empty() {
+                if setup_required {
+                    prefix.trim_end_matches(": ").to_string()
+                } else {
+                    "The release changes frozen resources that the installed chart has not applied"
+                        .to_string()
+                }
+            } else {
+                format!("{prefix}{}", kept.join("; "))
+            };
+        }
+        if let Some(results) = current
+            .context
+            .as_mut()
+            .and_then(|context| context.get_mut("results"))
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for result in results {
+                let Some(errors) = result.get_mut("errors").and_then(|e| e.as_array_mut()) else {
+                    continue;
+                };
+                errors.retain(|line| match line.as_str() {
+                    Some(text) if is_frozen_line(text) => {
+                        found_frozen = true;
+                        false
+                    }
+                    _ => true,
+                });
+                if !setup_required {
+                    other_remains |= !errors.is_empty();
+                }
+            }
+        }
+        link = current.source.as_deref_mut();
+    }
+    (found_frozen, other_remains)
+}
+
+/// The error to store when the failed pass included the frozen-resource preflight refusal
+/// that the dropped authorization caused; `None` when it did not. The original error stays
+/// as the cause with only its frozen lines removed, so another failure in the same
+/// preflight is still shown; "the update continues" is said only when nothing else failed.
+fn relabel_frozen_preflight_error(
+    error: Option<&AlienError>,
+    chart_message: &str,
+) -> Option<AlienError> {
+    let mut cause = error?.clone();
+    let (found_frozen, other_remains) = strip_frozen_lines(&mut cause);
+    if !found_frozen {
+        return None;
+    }
+    // "The update continues" goes right after the instruction to set the chart; the hint
+    // about a newer chart follows it.
+    const NEWER_CHART_HINT: &str = " If the chart for release";
+    let message = if other_remains {
+        format!("{chart_message} The update also failed for another reason, listed below.")
+    } else if let Some(at) = chart_message.find(NEWER_CHART_HINT) {
+        let (set, hint) = chart_message.split_at(at);
+        format!("{set} Once the chart matches, the update continues.{hint}")
+    } else {
+        format!("{chart_message} Once the chart matches, the update continues.")
+    };
+    let mut relabelled = AlienError::new(ErrorData::DeploymentFailed { message }).into_generic();
+    relabelled.source = Some(Box::new(cause));
+    Some(relabelled)
+}
+
+/// Stores the relabelled error by compare and set against the state this pass last wrote,
+/// so a newer target the sync loop accepted meanwhile is not overwritten. `false` when a
+/// newer target was stored instead (the pass ends).
+async fn store_relabelled_error(
+    state: &OperatorState,
+    transport: &OperatorTransport,
+    current: &DeploymentState,
+) -> std::result::Result<bool, AlienError> {
+    // Without a recorded last write there is nothing to compare against: do not write.
+    let Some(applying_from) = &transport.applying_from else {
+        return Ok(false);
+    };
+    let mut written = applying_from.lock().await;
+    if checkpoint_apply(&state.db, &written, current, async |_| {}).await?
+        != ApplyCheckpoint::Stored
+    {
+        return Ok(false);
+    }
+    *written = current.clone();
+    Ok(true)
 }
 
 /// Run the deployment loop
@@ -441,7 +621,32 @@ pub(crate) async fn run_deployment_continuously(
         None => return Ok((0, Duration::ZERO)),
     };
 
-    bind_setup_authorization(&mut current, state.config.installed_setup.as_ref());
+    // Persisted, so later passes and a retry from a failed state still explain a refusal
+    // after the sync loop and the step checkpoints have replaced the dropped authorization.
+    match bind_setup_authorization(&mut current, state.config.installed_setup.as_ref()) {
+        AuthorizationBinding::Dropped {
+            needed_release_id,
+            message,
+        } => {
+            let stored = serde_json::to_string(&ChartMismatch {
+                needed_release_id,
+                message,
+            })
+            .into_alien_error()
+            .context(ErrorData::DeploymentFailed {
+                message: "Failed to encode the setup chart mismatch explanation".to_string(),
+            })?;
+            if state.db.get_setup_chart_mismatch().await?.as_deref() != Some(stored.as_str()) {
+                state.db.set_setup_chart_mismatch(Some(&stored)).await?;
+            }
+        }
+        AuthorizationBinding::Matches => {
+            if state.db.get_setup_chart_mismatch().await?.is_some() {
+                state.db.set_setup_chart_mismatch(None).await?;
+            }
+        }
+        AuthorizationBinding::Absent => {}
+    }
 
     // Check if there's a target to deploy
     let target_release = match &current.target_release {
@@ -710,6 +915,30 @@ pub(crate) async fn run_deployment_continuously(
         steps_executed,
         ..
     } = result;
+
+    // The update was refused while the authorization was ignored for a chart mismatch: say
+    // that instead of the frozen-resource diff, which only describes the symptom.
+    if loop_result.outcome == LoopOutcome::Failure {
+        if let Some(message) = chart_mismatch_for_target(&state.db, &current).await? {
+            if let Some(updated) = relabel_frozen_preflight_error(current.error.as_ref(), &message)
+            {
+                current.error = Some(updated);
+                if !store_relabelled_error(state, &transport, &current)
+                    .await
+                    .context(ErrorData::DeploymentFailed {
+                        message: "Failed to store the setup chart mismatch explanation".to_string(),
+                    })?
+                {
+                    debug!("Relabel superseded by a newer target; the next pass starts it");
+                    return Ok((0, Duration::ZERO));
+                }
+            }
+        }
+    } else if loop_result.outcome == LoopOutcome::Success
+        && loop_result.final_status == DeploymentStatus::Running
+    {
+        state.db.set_setup_chart_mismatch(None).await?;
+    }
 
     if loop_result.outcome == LoopOutcome::Neutral {
         debug!(
@@ -1595,6 +1824,353 @@ mod tests {
         }
     }
 
+    /// Only the frozen-resource preflight refusal is replaced; any other failure keeps
+    /// its own error.
+    #[test]
+    fn chart_mismatch_replaces_only_the_frozen_preflight_error() {
+        let failure = |message: &str| {
+            AlienError::new(ErrorData::DeploymentFailed {
+                message: message.to_string(),
+            })
+            .into_generic()
+        };
+        let frozen = failure("Cannot add frozen resources during update: 'scratch'");
+        let replaced = relabel_frozen_preflight_error(Some(&frozen), "chart mismatch")
+            .expect("frozen preflight error is replaced");
+        assert!(format!("{replaced}").contains("chart mismatch"));
+
+        let other = failure("AccessDenied calling sts:AssumeRole");
+        assert!(relabel_frozen_preflight_error(Some(&other), "chart mismatch").is_none());
+        assert!(relabel_frozen_preflight_error(None, "chart mismatch").is_none());
+    }
+
+    /// The preflight chain as the real refusal builds it: a wrapper over a validation
+    /// failure whose context lists every failed check line.
+    fn preflight_failure(lines: &[&str]) -> AlienError {
+        let mut validation = AlienError::new(ErrorData::DeploymentFailed {
+            message: "Validation failed".to_string(),
+        })
+        .into_generic();
+        validation.context = Some(serde_json::json!({
+            "results": [{ "errors": lines }],
+        }));
+        let mut wrapper = AlienError::new(ErrorData::DeploymentFailed {
+            message: "Preflight checks failed".to_string(),
+        })
+        .into_generic();
+        wrapper.source = Some(Box::new(validation));
+        wrapper
+    }
+
+    /// A frozen refusal next to another failure: the original error stays as the cause with
+    /// only the frozen lines removed, and the update is not promised to continue.
+    #[test]
+    fn chart_mismatch_keeps_another_failure_in_the_same_preflight() {
+        let both = preflight_failure(&[
+            "Cannot add frozen resources: 'scratch'",
+            "Frozen resource 'db' was removed",
+            "Compile check: unsupported runtime",
+        ]);
+        let replaced = relabel_frozen_preflight_error(Some(&both), "chart mismatch.")
+            .expect("the frozen lines are replaced");
+        assert!(replaced.message.contains("chart mismatch."));
+        assert!(
+            !replaced.message.contains("update continues"),
+            "{}",
+            replaced.message
+        );
+        let cause = replaced
+            .source
+            .as_ref()
+            .expect("original error stays as the cause");
+        let shown = serde_json::to_string(cause).unwrap();
+        assert!(
+            shown.contains("Compile check: unsupported runtime"),
+            "{shown}"
+        );
+        assert!(!shown.contains("Cannot add frozen"), "{shown}");
+        assert!(!shown.contains("Frozen resource"), "{shown}");
+
+        let only_frozen = preflight_failure(&["Cannot add frozen resources: 'scratch'"]);
+        let replaced =
+            relabel_frozen_preflight_error(Some(&only_frozen), "chart mismatch.").unwrap();
+        assert!(
+            replaced.message.contains("the update continues"),
+            "{}",
+            replaced.message
+        );
+    }
+
+    /// Every reason of a setup-required refusal comes from the compatibility checks the
+    /// dropped authorization skipped, so none of them is "another failure".
+    #[test]
+    fn chart_mismatch_counts_every_setup_required_reason_as_the_mismatch() {
+        let mut refusal = AlienError::new(ErrorData::DeploymentFailed {
+            message: "Update the existing installation before retrying this deployment: \
+                      Cannot add frozen resources: 'scratch'; \
+                      Management permissions configuration was modified; \
+                      Permission profile 'execution' was modified"
+                .to_string(),
+        })
+        .into_generic();
+        let (found, other) = strip_frozen_lines(&mut refusal);
+        assert!(found && !other);
+        assert!(refusal.message.contains("Management permissions"));
+
+        let mut single = AlienError::new(ErrorData::DeploymentFailed {
+            message: "Cannot add frozen resources: 'scratch'".to_string(),
+        })
+        .into_generic();
+        let (found, other) = strip_frozen_lines(&mut single);
+        assert!(found && !other);
+        assert!(!single.message.is_empty());
+    }
+
+    fn chart(release_id: &str, fingerprint: &str) -> alien_core::sync::InstalledSetup {
+        alien_core::sync::InstalledSetup {
+            release_id: release_id.to_string(),
+            setup_target: "helm".to_string(),
+            setup_fingerprint: fingerprint.to_string(),
+            setup_fingerprint_version: 1,
+            release_name: None,
+            namespace: None,
+        }
+    }
+
+    /// The setup update digest of the stack the preflight prepares for `updating`'s target
+    /// release: the same runner the update uses, set up as a direct setup so the added frozen
+    /// resource is accepted.
+    async fn prepared_target_digest(
+        installed: &DeploymentState,
+        updating: &DeploymentState,
+    ) -> String {
+        let target = updating.target_release.as_ref().unwrap().stack.clone();
+        let client = ClientConfig::Local {
+            state_directory: "/unused".to_string(),
+        };
+        let (prepared, _, _) = alien_preflights::runner::PreflightRunner::new()
+            .run_deployment_time_preflights(
+                target,
+                installed.stack_state.as_ref().unwrap(),
+                &test_deployment_config(),
+                &client,
+                installed
+                    .runtime_metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.prepared_stack.as_ref()),
+                None,
+                Some(alien_core::InitialSetupAuthority::DirectSetup),
+            )
+            .await
+            .expect("the target stack prepares");
+        prepared.setup_update_digest()
+    }
+
+    /// The real chain: a release that adds a frozen resource, applied by an Operator whose
+    /// chart does not match the authorization the manager sent. The preflight refuses with
+    /// `PREFLIGHT_CHECKS_FAILED` over `VALIDATION_FAILED` (the frozen messages live in the
+    /// context, not in any message); the stored error must explain the chart mismatch, on
+    /// that pass, on the retry from `UpdateFailed` (the sync loop re-sends nothing in
+    /// between) and until the chart matches.
+    #[tokio::test]
+    async fn a_chart_mismatch_explains_the_frozen_preflight_refusal_on_every_pass() {
+        let (mut state, _directory) = installed_refresh_fixture().await;
+        let installed = state.db.get_deployment_state().await.unwrap().unwrap();
+        let mut target = installed.current_release.clone().unwrap();
+        target.release_id = Some("rel_2".into());
+        target.stack.resources.insert(
+            "scratch".to_string(),
+            alien_core::ResourceEntry {
+                display_name: None,
+                description: None,
+                config: alien_core::Resource::new(
+                    alien_core::Storage::new("scratch".into()).build(),
+                ),
+                lifecycle: alien_core::ResourceLifecycle::Frozen,
+                dependencies: Vec::new(),
+                remote_access: false,
+                enabled_when: None,
+            },
+        );
+        let mut updating = installed.clone();
+        crate::loops::sync::accept_target_release(&mut updating, target);
+        updating
+            .runtime_metadata
+            .as_mut()
+            .unwrap()
+            .setup_update_authorization = Some(alien_core::SetupUpdateAuthorization {
+            nonce: "n".into(),
+            baseline_frozen_digest: "a".into(),
+            target_frozen_digest: "b".into(),
+            release_id: "rel_2".into(),
+            setup_target: "helm".into(),
+            setup_fingerprint: "fp_new".into(),
+            setup_fingerprint_version: 1,
+        });
+        state.db.set_deployment_state(&updating).await.unwrap();
+        state
+            .db
+            .set_deployment_config(&test_deployment_config())
+            .await
+            .unwrap();
+        state.config.installed_setup = Some(chart("rel_1", "fp_old"));
+
+        let stored_error = |db: Arc<OperatorDb>| async move {
+            let stored = db.get_deployment_state().await.unwrap().unwrap();
+            (stored.status, stored.error.map(|error| format!("{error}")))
+        };
+        for _ in 0..10 {
+            run_deployment_continuously(&state).await.unwrap();
+            if stored_error(Arc::clone(&state.db)).await.0 == DeploymentStatus::UpdateFailed {
+                break;
+            }
+        }
+        let (status, error) = stored_error(Arc::clone(&state.db)).await;
+        assert_eq!(status, DeploymentStatus::UpdateFailed);
+        let error = error.expect("a failed update stores its error");
+        assert!(error.contains("Set the chart to release rel_2"), "{error}");
+        assert!(!error.contains("Frozen resource"), "{error}");
+        assert!(!error.contains("Cannot add frozen"), "{error}");
+        assert!(error.contains("the update continues"), "{error}");
+        assert!(!error.contains("failed for another reason"), "{error}");
+        // The original refusal stays as the cause; its other reason is still listed.
+        assert!(
+            error.contains("Management permissions configuration was modified"),
+            "{error}"
+        );
+
+        // The sync loop replaces the local state without the authorization; a retry from
+        // UpdateFailed still explains the refusal.
+        let mut retry = state.db.get_deployment_state().await.unwrap().unwrap();
+        retry.retry_requested = true;
+        retry
+            .runtime_metadata
+            .as_mut()
+            .unwrap()
+            .setup_update_authorization = None;
+        state.db.set_deployment_state(&retry).await.unwrap();
+        for _ in 0..10 {
+            run_deployment_continuously(&state).await.unwrap();
+            let (status, _) = stored_error(Arc::clone(&state.db)).await;
+            if status == DeploymentStatus::UpdateFailed {
+                break;
+            }
+        }
+        let (status, error) = stored_error(Arc::clone(&state.db)).await;
+        assert_eq!(status, DeploymentStatus::UpdateFailed);
+        assert!(
+            error.unwrap().contains("Set the chart to release rel_2"),
+            "the retry keeps the explanation"
+        );
+
+        // The chart is fixed: the authorization is kept (real digests of the installed and
+        // target stacks), the frozen preflight passes and the update runs to Running.
+        state.config.installed_setup = Some(chart("rel_2", "fp_new"));
+        let mut fixed = state.db.get_deployment_state().await.unwrap().unwrap();
+        fixed.retry_requested = true;
+        fixed.error = None;
+        let authorization =
+            |baseline: String, target: String| alien_core::SetupUpdateAuthorization {
+                nonce: "n".into(),
+                baseline_frozen_digest: baseline,
+                target_frozen_digest: target,
+                release_id: "rel_2".into(),
+                setup_target: "helm".into(),
+                setup_fingerprint: "fp_new".into(),
+                setup_fingerprint_version: 1,
+            };
+        // The digests cover the prepared stacks the preflight builds: the installed one is
+        // recorded in the runtime metadata, the target one is computed by the same runner.
+        let baseline_digest = installed
+            .runtime_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.prepared_stack.as_ref())
+            .expect("installed prepared stack")
+            .setup_update_digest();
+        let target_digest = prepared_target_digest(&installed, &updating).await;
+        let computed = [baseline_digest, target_digest];
+        let mut fixed = state.db.get_deployment_state().await.unwrap().unwrap();
+        fixed.retry_requested = true;
+        fixed.error = None;
+        fixed
+            .runtime_metadata
+            .as_mut()
+            .unwrap()
+            .setup_update_authorization =
+            Some(authorization(computed[0].clone(), computed[1].clone()));
+        state.db.set_deployment_state(&fixed).await.unwrap();
+        for _ in 0..40 {
+            run_deployment_continuously(&state).await.unwrap();
+            let (status, _) = stored_error(Arc::clone(&state.db)).await;
+            if matches!(
+                status,
+                DeploymentStatus::Running | DeploymentStatus::UpdateFailed
+            ) {
+                break;
+            }
+        }
+        let (status, error) = stored_error(Arc::clone(&state.db)).await;
+        assert_eq!(status, DeploymentStatus::Running, "{error:?}");
+        assert!(state.db.get_setup_chart_mismatch().await.unwrap().is_none());
+    }
+
+    /// The explanation belongs to the release it was recorded for: a different release that
+    /// is refused without an authorization keeps its own frozen-resource error.
+    #[tokio::test]
+    async fn a_chart_mismatch_does_not_relabel_another_releases_refusal() {
+        let (state, _directory) = installed_refresh_fixture().await;
+        let installed = state.db.get_deployment_state().await.unwrap().unwrap();
+        let mut target = installed.current_release.clone().unwrap();
+        target.release_id = Some("rel_3".into());
+        target.stack.resources.insert(
+            "scratch".to_string(),
+            alien_core::ResourceEntry {
+                display_name: None,
+                description: None,
+                config: alien_core::Resource::new(
+                    alien_core::Storage::new("scratch".into()).build(),
+                ),
+                lifecycle: alien_core::ResourceLifecycle::Frozen,
+                dependencies: Vec::new(),
+                remote_access: false,
+                enabled_when: None,
+            },
+        );
+        let mut updating = installed.clone();
+        crate::loops::sync::accept_target_release(&mut updating, target);
+        state.db.set_deployment_state(&updating).await.unwrap();
+        state
+            .db
+            .set_deployment_config(&test_deployment_config())
+            .await
+            .unwrap();
+        // An explanation recorded for release rel_2 while rel_3 is refused without any
+        // authorization: rel_3 keeps its own frozen-resource error.
+        state
+            .db
+            .set_setup_chart_mismatch(Some(
+                &serde_json::to_string(&ChartMismatch {
+                    needed_release_id: "rel_2".into(),
+                    message: "chart mismatch".into(),
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            run_deployment_continuously(&state).await.unwrap();
+            let stored = state.db.get_deployment_state().await.unwrap().unwrap();
+            if stored.status == DeploymentStatus::UpdateFailed {
+                break;
+            }
+        }
+        let stored = state.db.get_deployment_state().await.unwrap().unwrap();
+        assert_eq!(stored.status, DeploymentStatus::UpdateFailed);
+        let error = serde_json::to_string(&stored.error.expect("the refusal is stored")).unwrap();
+        assert!(!error.contains("chart mismatch"), "{error}");
+        assert!(error.contains("Cannot add frozen resources"), "{error}");
+    }
+
     /// After a rollback the Operator restarts with the older fingerprint, so an
     /// authorization minted for the newer chart must go unused.
     #[test]
@@ -1609,12 +2185,24 @@ mod tests {
         };
 
         let mut matching = state_with_authorization("fp_new");
-        bind_setup_authorization(&mut matching, Some(&installed("fp_new")));
+        assert_eq!(
+            bind_setup_authorization(&mut matching, Some(&installed("fp_new"))),
+            AuthorizationBinding::Matches
+        );
         assert!(has_authorization(&matching));
 
         let mut rolled_back = state_with_authorization("fp_new");
-        bind_setup_authorization(&mut rolled_back, Some(&installed("fp_old")));
+        let AuthorizationBinding::Dropped { message, .. } =
+            bind_setup_authorization(&mut rolled_back, Some(&installed("fp_old")))
+        else {
+            panic!("a mismatch is explained");
+        };
         assert!(!has_authorization(&rolled_back));
+        assert!(
+            message.contains("rel_1") && message.contains("helm upgrade"),
+            "{message}"
+        );
+        assert!(!message.contains("Cannot add frozen"), "{message}");
 
         let mut no_record = state_with_authorization("fp_new");
         bind_setup_authorization(&mut no_record, None);

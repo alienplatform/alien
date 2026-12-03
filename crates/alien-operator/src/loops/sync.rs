@@ -5964,6 +5964,23 @@ mod tests {
         let mut again = manager_state.clone();
         assert!(!apply_manager_control_state(&mut again, &manager_state));
 
+        // The Operator ignored the grant for a chart mismatch and the sync loop's report
+        // replaced its state without it: the manager's grant is taken again, so the update
+        // continues once the chart matches.
+        let mut dropped = local("rel_1");
+        assert!(apply_manager_control_state(&mut dropped, &manager_state));
+        dropped
+            .runtime_metadata
+            .as_mut()
+            .unwrap()
+            .setup_update_authorization = None;
+        assert!(apply_manager_control_state(&mut dropped, &manager_state));
+        assert!(dropped
+            .runtime_metadata
+            .unwrap()
+            .setup_update_authorization
+            .is_some());
+
         // The authorized release already runs: the grant is spent.
         let mut done = local("rel_2");
         assert!(!apply_manager_control_state(&mut done, &manager_state));
