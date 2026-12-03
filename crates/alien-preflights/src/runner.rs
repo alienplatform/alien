@@ -1002,19 +1002,28 @@ impl PreflightRunner {
                 // independently required Frozen handoff behind a generic error.
                 // Intrinsically invalid releases still fail ordinary validation.
                 if !compatibility_summary.success && compile_checks_succeeded {
-                    let mut message = compatibility_summary
-                        .results
-                        .iter()
-                        .chain(all_results.iter())
-                        .flat_map(|result| result.errors.iter().cloned())
-                        .collect::<Vec<_>>()
-                        .join("; ");
+                    let data_changes =
+                        crate::compatibility::frozen_data_changes(old_stack, &mutated_stack);
+                    // What the update does to data leads the message, on its own lines.
+                    let mut message = crate::compatibility::data_warning_text(&data_changes);
+                    message.push_str(
+                        &compatibility_summary
+                            .results
+                            .iter()
+                            .chain(all_results.iter())
+                            .flat_map(|result| result.errors.iter().cloned())
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    );
                     if let Some(mismatch) = &authorization_mismatch {
                         message.push_str(&format!(
                             "; the recorded setup update authorization does not cover this update ({mismatch})"
                         ));
                     }
-                    return Err(AlienError::new(ErrorData::SetupRequired { message }));
+                    return Err(AlienError::new(ErrorData::SetupRequired {
+                        message,
+                        data_changes,
+                    }));
                 }
                 all_results.extend(compatibility_summary.results);
             } else if compile_checks_succeeded
@@ -1038,6 +1047,7 @@ impl PreflightRunner {
                     message:
                         "this release changes the management permissions, which only setup applies"
                             .to_string(),
+                    data_changes: Vec::new(),
                 }));
             } else {
                 info!("Applying explicit authority for frozen resource changes");
@@ -2310,6 +2320,55 @@ mod setup_update_authorization_tests {
                 "default profile on {platform}"
             );
         }
+    }
+
+    /// Renaming an installed Frozen Postgres removes it: the setup-required error carries what
+    /// that does to the data, so the warning does not depend on parsing the message.
+    #[cfg(feature = "runtime-checks")]
+    #[tokio::test]
+    async fn a_renamed_frozen_postgres_reports_the_data_it_deletes() {
+        let stack = |id: &str| {
+            Stack::new("stack".into())
+                .add(
+                    alien_core::Postgres::new(id.into()).build(),
+                    ResourceLifecycle::Frozen,
+                )
+                .build()
+        };
+        let runner = PreflightRunner::with_registry(PreflightRegistry::new());
+        let config = deployment_config();
+        let state = StackState::new(Platform::Gcp);
+        let client = ClientConfig::Local {
+            state_directory: "/unused".into(),
+        };
+        let old = stack("db");
+        let error = runner
+            .run_deployment_time_preflights(
+                stack("postgres"),
+                &state,
+                &config,
+                &client,
+                Some(&old),
+                None,
+                None,
+            )
+            .await
+            .expect_err("a removed frozen resource needs setup");
+        assert_eq!(error.code, "DEPLOYMENT_SETUP_REQUIRED");
+        let context = error.context.expect("context");
+        assert!(context["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("This update removes data resources:\n- Database 'db' is removed."));
+        assert_eq!(
+            context["data_changes"],
+            serde_json::json!([{
+                "resourceId": "db",
+                "resourceType": "postgres",
+                "outcome": "removed",
+                "likelyReplacement": "postgres"
+            }])
+        );
     }
 
     /// An installed Frozen queue with a dead-letter target and no Worker gains a Live Worker

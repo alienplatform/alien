@@ -2660,6 +2660,21 @@ async fn deploy_task_with_environment(
         }
     }
 
+    // Deployment records intentionally omit the release stack. Resolve it
+    // before entering the step loop; a missing or incompatible target is a
+    // configuration error, not an observe-only deployment.
+    let deployment_token = tracked_deployment.api_key.as_str();
+    let manager_ctx_ref = &manager_ctx;
+    let (target_release, current_release) = load_run_releases(
+        deployment.desired_release_id.as_deref(),
+        deployment.current_release_id.as_deref(),
+        matches!(plan, ExistingDeploymentPlan::SetupUpdate { .. }),
+        move |release_id: String| async move {
+            load_release(manager_ctx_ref, deployment_token, &release_id, platform).await
+        },
+    )
+    .await?;
+
     // Setup runs with setup authority for the deployment group; the
     // deployment token keeps configuring the runtime.
     let (setup_client, setup_token) = match plan {
@@ -2736,8 +2751,8 @@ async fn deploy_task_with_environment(
     let mut current = DeploymentState {
         status,
         platform,
-        current_release: None,
-        target_release: None,
+        current_release,
+        target_release,
         stack_state: installed_stack_state,
         error: None,
         environment_info: deployment
@@ -2763,21 +2778,6 @@ async fn deploy_task_with_environment(
             deployment.deployment_protocol_version,
         )?,
     };
-
-    // Deployment records intentionally omit the release stack. Resolve it
-    // before entering the step loop; a missing or incompatible target is a
-    // configuration error, not an observe-only deployment.
-    let deployment_token = tracked_deployment.api_key.as_str();
-    let manager_ctx_ref = &manager_ctx;
-    (current.target_release, current.current_release) = load_run_releases(
-        deployment.desired_release_id.as_deref(),
-        deployment.current_release_id.as_deref(),
-        matches!(plan, ExistingDeploymentPlan::SetupUpdate { .. }),
-        move |release_id: String| async move {
-            load_release(manager_ctx_ref, deployment_token, &release_id, platform).await
-        },
-    )
-    .await?;
 
     // Running deploy on a failed deployment is an implicit retry request
     if current.status.is_failed() {
@@ -3020,6 +3020,73 @@ async fn deploy_task_with_environment(
         },
         delay_strategy: alien_deployment::runner::DelayStrategy::Inline,
     };
+
+    // A setup update that removes data-holding resources says so, first, and asks before it
+    // runs: the preflight refusal that sent the customer here has long scrolled away. The check
+    // prepares the target with the acquired deployment config, the one setup itself uses (it
+    // carries monitoring, which decides whether a Worker needs the secrets vault), so it can only
+    // run once the lock is held. Declining releases it without checkpointing, like a refusal.
+    if matches!(plan, ExistingDeploymentPlan::SetupUpdate { .. }) {
+        if let (Some(installed), Some(target)) = (
+            current.current_release.as_ref(),
+            current.target_release.as_ref(),
+        ) {
+            if let Some(warning) = setup_update_data_warning(
+                current
+                    .runtime_metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.prepared_stack.as_ref()),
+                &installed.stack,
+                &target.stack,
+                current.stack_state.as_ref(),
+                &config,
+            )
+            .await
+            {
+                steps.println(&warning);
+                let stop = match data_loss_decision(
+                    args.yes,
+                    crate::interaction::InteractionMode::current(false).is_machine(),
+                ) {
+                    DataLossDecision::Proceed => None,
+                    DataLossDecision::Refuse => Some(Err(AlienError::new(
+                        ErrorData::ConfigurationError {
+                            message: format!(
+                                "{warning}\nThis setup update removes data. Pass --yes to run it anyway."
+                            ),
+                        },
+                    ))),
+                    DataLossDecision::Ask => {
+                        match crate::output::prompt_confirm(
+                            "Run the setup update and remove these resources?",
+                            false,
+                        ) {
+                            Ok(true) => None,
+                            Ok(false) => Some(Ok(())),
+                            Err(error) => Some(Err(error)),
+                        }
+                    }
+                };
+                if let Some(outcome) = stop {
+                    let released = release_deployment(
+                        lock_client,
+                        &tracked_deployment.deployment_id,
+                        &session,
+                        acquired_deployment.execution_claim.as_ref(),
+                    )
+                    .await;
+                    combine_operation_and_finalization(outcome, released).context(
+                        ErrorData::GenericError {
+                            message: "setup update stopped".to_string(),
+                        },
+                    )?;
+                    drop(steps);
+                    println!("{}", dim_label("Nothing changed."));
+                    return Ok(());
+                }
+            }
+        }
+    }
 
     // A setup update re-runs setup on an installed deployment: prepare the
     // target release's setup-owned resources, then hand off like initial setup.
@@ -3664,6 +3731,73 @@ impl ExistingDeploymentPlan {
     }
 }
 
+/// What a setup update does to data, in the engine's words, or `None` when it removes none.
+///
+/// Setup applies PREPARED stacks, so the comparison is the engine's: the installed side is the
+/// prepared stack the deployment recorded (generated resources included) and the target side is
+/// the release stack after the same mutations. Comparing raw release stacks would miss generated
+/// frozen resources, such as the secrets vault that goes with the last Worker. Without the
+/// recorded prepared stack or state, or if preparing fails, the raw release stacks are compared.
+async fn setup_update_data_warning(
+    installed_prepared: Option<&alien_core::Stack>,
+    installed_release: &alien_core::Stack,
+    target_release: &alien_core::Stack,
+    stack_state: Option<&alien_core::StackState>,
+    config: &alien_core::DeploymentConfig,
+) -> Option<String> {
+    let installed = installed_prepared.unwrap_or(installed_release);
+    let prepared_target = match (installed_prepared, stack_state) {
+        (Some(_), Some(state)) => {
+            match alien_preflights::runner::PreflightRunner::new()
+                .apply_mutations(target_release.clone(), state, config)
+                .await
+            {
+                Ok(prepared) => Some(prepared),
+                Err(error) => {
+                    tracing::warn!(error = %error, "could not prepare the target to check what the setup update removes; comparing the release stacks");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    let installed = if prepared_target.is_some() {
+        installed
+    } else {
+        installed_release
+    };
+    let target = prepared_target.as_ref().unwrap_or(target_release);
+    let changes = alien_preflights::compatibility::frozen_data_changes(installed, target);
+    if changes.is_empty() {
+        return None;
+    }
+    Some(
+        alien_preflights::compatibility::data_warning_text(&changes)
+            .trim_end()
+            .to_string(),
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DataLossDecision {
+    /// `--yes`: run it; the warning was printed.
+    Proceed,
+    /// No prompt is possible and no `--yes`: refuse.
+    Refuse,
+    /// Ask, default no.
+    Ask,
+}
+
+fn data_loss_decision(yes: bool, machine_mode: bool) -> DataLossDecision {
+    if yes {
+        DataLossDecision::Proceed
+    } else if machine_mode {
+        DataLossDecision::Refuse
+    } else {
+        DataLossDecision::Ask
+    }
+}
+
 /// Decides how to continue an existing deployment. `active_update` comes from
 /// the platform; a standalone manager has no blocked updates, so a running
 /// deployment there has nothing pending.
@@ -3928,7 +4062,11 @@ const SETUP_UPDATE_BUSY_MESSAGE: &str =
 fn setup_update_busy_message(body: &str) -> String {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()
-        .and_then(|value| value.get("message").and_then(|m| m.as_str().map(str::to_owned)))
+        .and_then(|value| {
+            value
+                .get("message")
+                .and_then(|m| m.as_str().map(str::to_owned))
+        })
         .filter(|message| !message.is_empty())
         .unwrap_or_else(|| SETUP_UPDATE_BUSY_MESSAGE.to_string())
 }
@@ -3937,7 +4075,11 @@ fn setup_update_busy_message(body: &str) -> String {
 fn setup_update_busy(body: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()
-        .and_then(|value| value.get("code").and_then(|code| code.as_str().map(str::to_owned)))
+        .and_then(|value| {
+            value
+                .get("code")
+                .and_then(|code| code.as_str().map(str::to_owned))
+        })
         .is_some_and(|code| code == "SETUP_UPDATE_BUSY")
 }
 
@@ -5202,7 +5344,10 @@ mod tests {
     fn a_busy_refusal_shows_the_platforms_explanation() {
         let body = r#"{"code":"SETUP_UPDATE_BUSY","message":"Another update is in the way. The last update failed (X); retry it or fix it first."}"#;
         assert!(setup_update_busy_message(body).contains("retry it or fix it first"));
-        assert_eq!(setup_update_busy_message("not json"), SETUP_UPDATE_BUSY_MESSAGE);
+        assert_eq!(
+            setup_update_busy_message("not json"),
+            SETUP_UPDATE_BUSY_MESSAGE
+        );
     }
 
     /// A running deployment whose setup is behind is offered the setup update, on the platform
@@ -5637,6 +5782,195 @@ mod tests {
                 .display()
                 .to_string()
         ));
+    }
+
+    fn frozen_stack_with<T: alien_core::ResourceDefinition + 'static>(
+        resources: Vec<T>,
+    ) -> alien_core::Stack {
+        use alien_core::{Resource, ResourceEntry, ResourceLifecycle, Stack};
+        let mut stack = Stack::new("app".to_string()).build();
+        for resource in resources {
+            stack.resources.insert(
+                resource.id().to_string(),
+                ResourceEntry {
+                    config: Resource::new(resource),
+                    lifecycle: ResourceLifecycle::Frozen,
+                    dependencies: Vec::new(),
+                    remote_access: false,
+                    enabled_when: None,
+                    description: None,
+                    display_name: None,
+                },
+            );
+        }
+        stack
+    }
+
+    fn data_check_state_and_config() -> (alien_core::StackState, alien_core::DeploymentConfig) {
+        let config = alien_core::DeploymentConfig::builder()
+            .stack_settings(alien_core::StackSettings::default())
+            .environment_variables(alien_core::EnvironmentVariablesSnapshot {
+                variables: vec![],
+                hash: String::new(),
+                created_at: String::new(),
+            })
+            .external_bindings(alien_core::ExternalBindings::default())
+            .allow_frozen_changes(false)
+            .build();
+        (alien_core::StackState::new(Platform::Aws), config)
+    }
+
+    #[tokio::test]
+    async fn a_setup_update_that_removes_data_warns_and_one_that_does_not_is_silent() {
+        use alien_core::Postgres;
+        let stack_with = |ids: &[&str]| {
+            frozen_stack_with(
+                ids.iter()
+                    .map(|id| Postgres::new(id.to_string()).build())
+                    .collect(),
+            )
+        };
+        let (state, config) = data_check_state_and_config();
+        let (db, renamed, grown) = (
+            stack_with(&["db"]),
+            stack_with(&["postgres"]),
+            stack_with(&["db", "more"]),
+        );
+        let warning = setup_update_data_warning(Some(&db), &db, &renamed, Some(&state), &config)
+            .await
+            .unwrap();
+        assert!(warning.starts_with("This update removes data resources:\n- Database 'db'"));
+        assert!(warning.contains("'db' → 'postgres'"));
+        assert_eq!(
+            setup_update_data_warning(Some(&db), &db, &grown, Some(&state), &config).await,
+            None
+        );
+    }
+
+    /// Setup applies prepared stacks: a generated frozen vault that the installed deployment has
+    /// and the target no longer needs (the last Worker went) is removed data the raw release
+    /// stacks do not show.
+    #[tokio::test]
+    async fn a_generated_frozen_vault_that_the_target_drops_is_reported() {
+        use alien_core::Vault;
+        let (state, config) = data_check_state_and_config();
+        let installed_release = frozen_stack_with::<Vault>(Vec::new());
+        let installed_prepared = frozen_stack_with(vec![Vault::new("secrets".to_string()).build()]);
+        let target_release = frozen_stack_with::<Vault>(Vec::new());
+        let warning = setup_update_data_warning(
+            Some(&installed_prepared),
+            &installed_release,
+            &target_release,
+            Some(&state),
+            &config,
+        )
+        .await
+        .expect("the secrets vault is reported");
+        assert!(warning.contains("Vault 'secrets'"), "{warning}");
+        // Without the recorded prepared stack the raw release stacks are all there is.
+        assert_eq!(
+            setup_update_data_warning(
+                None,
+                &installed_release,
+                &target_release,
+                Some(&state),
+                &config
+            )
+            .await,
+            None
+        );
+    }
+
+    /// An installed, monitored Kubernetes Worker keeps its generated secrets vault. With the
+    /// deployment's own config (monitoring set) an unchanged target reports nothing; a config
+    /// without monitoring would drop the vault and report it as removed.
+    #[tokio::test]
+    async fn an_unchanged_target_for_a_monitored_kubernetes_worker_reports_nothing() {
+        use alien_core::{
+            ManagementPermissions, PermissionProfile, PermissionsConfig, RemoteStackManagement,
+            ResourceEntry, ResourceLifecycle, Stack, Worker, WorkerCode,
+        };
+        let worker = Worker::new("app-worker".to_string())
+            .code(WorkerCode::Image {
+                image: "app:latest".to_string(),
+            })
+            .permissions("app-profile".to_string())
+            .build();
+        let entry = |config: alien_core::Resource, lifecycle| ResourceEntry {
+            config,
+            lifecycle,
+            dependencies: Vec::new(),
+            remote_access: false,
+            enabled_when: None,
+            description: None,
+            display_name: None,
+        };
+        let mut release = Stack::new("app".to_string()).build();
+        release.resources.insert(
+            "app-worker".to_string(),
+            entry(alien_core::Resource::new(worker), ResourceLifecycle::Live),
+        );
+        release.resources.insert(
+            "management".to_string(),
+            entry(
+                alien_core::Resource::new(
+                    RemoteStackManagement::new("management".to_string()).build(),
+                ),
+                ResourceLifecycle::Frozen,
+            ),
+        );
+        release.permissions = PermissionsConfig {
+            profiles: [("app-profile".to_string(), PermissionProfile::new())].into(),
+            management: ManagementPermissions::Auto,
+        };
+        let (_, mut config) = data_check_state_and_config();
+        config.monitoring = Some(alien_core::OtlpConfig {
+            logs_endpoint: "https://example.com/v1/logs".to_string(),
+            logs_auth_header: "authorization=Bearer test".to_string(),
+            metrics_endpoint: None,
+            metrics_auth_header: None,
+            resource_attributes: Default::default(),
+        });
+        let state = alien_core::StackState::new(Platform::Kubernetes);
+        let installed_prepared = alien_preflights::runner::PreflightRunner::new()
+            .apply_mutations(release.clone(), &state, &config)
+            .await
+            .expect("prepare the installed stack");
+        assert!(
+            installed_prepared.resources.contains_key("secrets"),
+            "a monitored Kubernetes Worker is installed with the secrets vault"
+        );
+        assert_eq!(
+            setup_update_data_warning(
+                Some(&installed_prepared),
+                &release,
+                &release,
+                Some(&state),
+                &config
+            )
+            .await,
+            None
+        );
+        // The stand-in config the check used to build has no monitoring: it drops the vault.
+        let (_, unmonitored) = data_check_state_and_config();
+        let wrong = setup_update_data_warning(
+            Some(&installed_prepared),
+            &release,
+            &release,
+            Some(&state),
+            &unmonitored,
+        )
+        .await
+        .expect("without monitoring the vault would be reported");
+        assert!(wrong.contains("Vault 'secrets'"), "{wrong}");
+    }
+
+    #[test]
+    fn a_data_removing_setup_update_asks_refuses_or_proceeds() {
+        assert_eq!(data_loss_decision(false, false), DataLossDecision::Ask);
+        assert_eq!(data_loss_decision(false, true), DataLossDecision::Refuse);
+        assert_eq!(data_loss_decision(true, true), DataLossDecision::Proceed);
+        assert_eq!(data_loss_decision(true, false), DataLossDecision::Proceed);
     }
 
     #[test]

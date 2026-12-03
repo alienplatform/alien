@@ -183,13 +183,30 @@ pub fn command(value: &str) -> String {
     }
 }
 
+/// A setup-required message that removes data carries the warning after the error's own prefix;
+/// the warning goes first, as its own lines, then the rest.
+fn lead_with_data_warning(message: &str) -> String {
+    let heading = alien_preflights::compatibility::DATA_WARNING_HEADING;
+    let Some(start) = message.find(heading) else {
+        return message.to_string();
+    };
+    if start == 0 {
+        return message.to_string();
+    }
+    let (prefix, from_heading) = message.split_at(start);
+    let (block, rest) = from_heading
+        .split_once("\n\n")
+        .unwrap_or((from_heading, ""));
+    format!("{block}\n\n{prefix}{rest}")
+}
+
 pub fn render_human_error<T>(error: &AlienError<T>) -> String
 where
     T: AlienErrorData + Clone + std::fmt::Debug + serde::Serialize,
 {
     let report = error.human_report();
     // Messages quote text from manifests, stacks and cloud responses.
-    let message = alien_preflights::escape_for_display(&report.message);
+    let message = alien_preflights::escape_for_display(&lead_with_data_warning(&report.message));
     let mut rendered = if supports_ansi() {
         style(message).red().to_string()
     } else {
@@ -416,6 +433,15 @@ pub(crate) fn root_cause_message(error: &Value) -> Option<String> {
 #[cfg(test)]
 mod event_tests {
     use super::*;
+    #[test]
+    fn the_data_warning_leads_the_error_on_its_own_lines() {
+        let message = "Update the existing installation before retrying this deployment: This update removes data resources:\n- Database 'db' is removed.\n\nFrozen resource 'db' was removed";
+        assert_eq!(
+            lead_with_data_warning(message),
+            "This update removes data resources:\n- Database 'db' is removed.\n\nUpdate the existing installation before retrying this deployment: Frozen resource 'db' was removed"
+        );
+        assert_eq!(lead_with_data_warning("plain"), "plain");
+    }
     use alien_aws_clients::{
         s3::{
             LifecycleConfiguration, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter,

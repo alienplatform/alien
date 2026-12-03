@@ -396,6 +396,64 @@ fn management_change_requires_setup(
     ) && !(allow_narrowing && management_narrowed(old_stack.management(), &new_management))
 }
 
+/// The workloads of `stack` that run as `profile_name`, as "Container 'id'" or "Worker 'id'".
+fn profile_users(stack: &Stack, profile_name: &str) -> Vec<String> {
+    stack
+        .resources()
+        .filter_map(|(id, entry)| {
+            let container = entry.config.downcast_ref::<alien_core::Container>();
+            let worker = entry.config.downcast_ref::<alien_core::Worker>();
+            if container.is_some_and(|c| c.permissions == profile_name) {
+                Some(format!("Container '{id}'"))
+            } else if worker.is_some_and(|w| w.permissions == profile_name) {
+                Some(format!("Worker '{id}'"))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// The sentence that explains a changed profile when it changed because a workload started to
+/// run as it: names the workload and the grants it adds. Empty when no such workload exists
+/// (the profile itself was edited), so the caller's message stays as it was.
+fn new_users_note(
+    old_stack: &Stack,
+    new_stack: &Stack,
+    profile_name: &str,
+    old_profile: &PermissionProfile,
+    new_profile: &PermissionProfile,
+) -> String {
+    let before = profile_users(old_stack, profile_name);
+    let newcomers: Vec<String> = profile_users(new_stack, profile_name)
+        .into_iter()
+        .filter(|user| !before.contains(user))
+        .collect();
+    let mut added = Vec::new();
+    for (scope, grants) in &new_profile.0 {
+        let had: Vec<&str> = old_profile
+            .0
+            .get(scope)
+            .map(|g| g.iter().map(|r| r.id()).collect())
+            .unwrap_or_default();
+        for grant in grants.iter().filter(|g| !had.contains(&g.id())) {
+            added.push(if scope == "*" {
+                grant.id().to_string()
+            } else {
+                format!("{} on '{}'", grant.id(), scope)
+            });
+        }
+    }
+    if newcomers.is_empty() || added.is_empty() {
+        return String::new();
+    }
+    format!(
+        ". {} now runs as '{profile_name}', which adds: {}",
+        newcomers.join(", "),
+        added.join(", ")
+    )
+}
+
 fn check_permission_profiles(
     old_stack: &Stack,
     new_stack: &Stack,
@@ -436,8 +494,15 @@ fn check_permission_profiles(
                     ));
                 } else {
                     errors.push(format!(
-                        "Permission profile '{}' was modified",
-                        profile_name
+                        "Permission profile '{}' was modified{}",
+                        profile_name,
+                        new_users_note(
+                            old_stack,
+                            new_stack,
+                            profile_name,
+                            old_profile,
+                            new_profile
+                        )
                     ));
                 }
             }
@@ -1375,6 +1440,75 @@ mod tests {
             vec!["Permission profile 'application' was modified"]
         );
         assert!(result.warnings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_profile_changed_by_a_container_that_starts_using_it_names_the_container_and_grants()
+    {
+        let profile = |grants: Vec<(&str, &str)>| {
+            let mut profile = PermissionProfile::new();
+            for (scope, id) in grants {
+                profile
+                    .0
+                    .entry(scope.to_string())
+                    .or_default()
+                    .push(PermissionSetReference::from_name(id));
+            }
+            profile
+        };
+        let stack = |profile: PermissionProfile, with_container: bool| {
+            let mut stack = Stack::new("s".into()).build();
+            stack
+                .permissions
+                .profiles
+                .insert("jobs-profile".into(), profile);
+            if with_container {
+                stack.resources.insert(
+                    "crasher".into(),
+                    alien_core::ResourceEntry {
+                        config: alien_core::Resource::new(
+                            alien_core::Container::new("crasher".into())
+                                .code(alien_core::ContainerCode::Image {
+                                    image: "app:v1".into(),
+                                })
+                                .cpu(alien_core::ResourceSpec {
+                                    min: "1".into(),
+                                    desired: "1".into(),
+                                })
+                                .memory(alien_core::ResourceSpec {
+                                    min: "1Gi".into(),
+                                    desired: "1Gi".into(),
+                                })
+                                .permissions("jobs-profile".into())
+                                .build(),
+                        ),
+                        lifecycle: ResourceLifecycle::Live,
+                        dependencies: Vec::new(),
+                        remote_access: false,
+                        enabled_when: None,
+                        description: None,
+                        display_name: None,
+                    },
+                );
+            }
+            stack
+        };
+        let old = stack(profile(vec![("*", "worker/execute")]), false);
+        let new = stack(
+            profile(vec![
+                ("*", "worker/execute"),
+                ("files", "storage/data-read"),
+            ]),
+            true,
+        );
+        let result = PermissionProfilesUnchangedCheck
+            .check(&old, &new)
+            .await
+            .expect("check should run");
+        assert_eq!(
+            result.errors,
+            vec!["Permission profile 'jobs-profile' was modified. Container 'crasher' now runs as 'jobs-profile', which adds: storage/data-read on 'files'"]
+        );
     }
 
     #[tokio::test]
