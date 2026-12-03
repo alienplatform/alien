@@ -38,7 +38,7 @@
         // the next grant, limited to the deployment's own names. The attachment and operation
         // reads cover the whole project.
         "label": "register-sandbox-private-endpoint",
-        "description": "Project-wide: list engines; get, list network attachments; create, get, list, delete sandboxes (no execute); use networks and subnets; get operations; create Service Directory namespaces and services, delete services.",
+        "description": "Project-wide: list engines; get, list network attachments; create, get, list, delete sandboxes (no execute); use networks, subnets; get operations; create Service Directory namespaces and services, delete services.",
         "grant": {
           "permissions": [
             "aiplatform.reasoningEngines.list",
