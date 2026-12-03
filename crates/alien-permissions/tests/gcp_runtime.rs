@@ -108,9 +108,9 @@ fn every_gcp_custom_role_description_fits_google_cloud_for_the_longest_names() {
             continue;
         }
         for target in [BindingTarget::Stack, BindingTarget::Resource] {
-            let Ok(plan) = generator.generate_grant_plan(set, target, &context) else {
-                continue;
-            };
+            let plan = generator
+                .generate_grant_plan(set, target, &context)
+                .unwrap_or_else(|e| panic!("{id} {target:?}: {e}"));
             for role in &plan.custom_roles {
                 roles += 1;
                 assert!(
@@ -127,6 +127,8 @@ fn every_gcp_custom_role_description_fits_google_cloud_for_the_longest_names() {
             }
         }
     }
+    // Guards against the loop above rendering no roles: every set has at least one role
+    // per target.
     assert!(roles > 100, "only {roles} roles rendered");
 }
 
@@ -165,12 +167,13 @@ fn a_gcp_custom_role_description_past_the_limit_drops_the_deployment_name() {
 fn a_gcp_custom_role_description_still_past_the_limit_is_cut_and_keeps_its_ending() {
     let mut set = create_gcp_storage_data_read_permission_set();
     set.description = "é".repeat(200);
-    let context = longest_names_context();
+    let context = longest_names_context().with_stack_prefix("p".repeat(39));
     let roles = GcpRuntimePermissionsGenerator::new()
         .generate_custom_roles(&set, &context)
         .expect("roles");
-    let ending = format!(". Resource prefix: {}.", "p".repeat(40));
-    // 240 bytes are left for the description, which is 120 two-byte characters.
+    let ending = format!(". Resource prefix: {}.", "p".repeat(39));
+    // 241 bytes are left for the description, which ends inside a two-byte character,
+    // so the cut keeps 120 whole characters.
     assert_eq!(roles[0].description, format!("{}{ending}", "é".repeat(120)));
 }
 

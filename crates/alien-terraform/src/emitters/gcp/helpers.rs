@@ -646,34 +646,90 @@ mod tests {
         let generator = GcpRuntimePermissionsGenerator::new();
         let mut fitted = Vec::new();
         for set in &sets {
-            let Ok(roles) = generator.generate_custom_roles(set, &permission_context("sa", "s"))
-            else {
-                continue;
-            };
+            let roles = generator
+                .generate_custom_roles(set, &permission_context("sa", "s"))
+                .unwrap_or_else(|e| panic!("{}: {e}", set.id));
             for (index, role) in roles.iter().enumerate() {
                 let expression = custom_role_description_expression(&role.description)
                     .expect("description renders");
                 if matches!(expression, Expression::Conditional(_)) {
-                    fitted.push((set, index, expression));
+                    let fixed = role.description.len()
+                        - DEPLOYMENT_NAME_REF.len()
+                        - RESOURCE_PREFIX_REF.len();
+                    let most = GCP_CUSTOM_ROLE_DESCRIPTION_MAX_BYTES - fixed;
+                    fitted.push((set, index, expression, most));
                 }
             }
         }
-        assert!(
-            fitted.len() >= 7,
-            "only {} fitted descriptions",
-            fitted.len()
+        // The roles whose description can pass 300 bytes for some accepted name and prefix.
+        let mut fitted_roles: Vec<String> = fitted
+            .iter()
+            .map(|(set, index, _, _)| format!("{}#{index}", set.id))
+            .collect();
+        fitted_roles.sort();
+        assert_eq!(
+            fitted_roles,
+            [
+                "compute-cluster/execute#0",
+                "compute-cluster/execute#1",
+                "compute-cluster/execute#2",
+                "compute-cluster/provision#0",
+                "compute-cluster/provision#1",
+                "compute-cluster/provision#2",
+                "compute-cluster/provision#3",
+                "container/management#0",
+                "container/management#1",
+                "container/provision#0",
+                "container/provision#1",
+                "container/provision#2",
+                "sandbox/private-endpoint#0",
+                "sandbox/templates#0",
+                "test/long-description#0",
+                "worker/provision#0",
+            ]
         );
 
-        let longest_name = "n".repeat(DEPLOYMENT_NAME_MAX_LEN);
-        let longest_prefix = "p".repeat(RESOURCE_PREFIX_MAX_LEN);
-        for (name, prefix) in [
-            ("payment-processor", "acme-prod"),
-            (longest_name.as_str(), longest_prefix.as_str()),
-            (
-                "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
-                "pppppppppppppppppppppppppppp",
-            ),
-        ] {
+        // For each role, a name and prefix whose lengths add up to exactly the most that
+        // keeps the deployment name, and one more, with the default 9-character prefix
+        // where the name allows it; plus a usual pair and the longest the module accepts.
+        let default_prefix = "a1b2c3d4e";
+        let mut lengths = vec![
+            (17, default_prefix.len()),
+            (DEPLOYMENT_NAME_MAX_LEN, RESOURCE_PREFIX_MAX_LEN),
+        ];
+        for (_, _, _, most) in &fitted {
+            for sum in [*most, most + 1] {
+                let name_fits = |prefix: usize| {
+                    sum.checked_sub(prefix)
+                        .filter(|name| (2..=DEPLOYMENT_NAME_MAX_LEN).contains(name))
+                };
+                let prefix = if name_fits(default_prefix.len()).is_some() {
+                    default_prefix.len()
+                } else {
+                    sum.saturating_sub(DEPLOYMENT_NAME_MAX_LEN)
+                        .clamp(3, RESOURCE_PREFIX_MAX_LEN)
+                };
+                let name = name_fits(prefix).expect("every limit is reachable");
+                lengths.push((name, prefix));
+            }
+        }
+        lengths.sort();
+        lengths.dedup();
+        let names_and_prefixes: Vec<(String, String)> = lengths
+            .into_iter()
+            .map(|(name, prefix)| {
+                let prefix = if prefix == default_prefix.len() {
+                    default_prefix.to_string()
+                } else {
+                    "p".repeat(prefix)
+                };
+                ("n".repeat(name), prefix)
+            })
+            .collect();
+        for (name, prefix) in names_and_prefixes
+            .iter()
+            .map(|(n, p)| (n.as_str(), p.as_str()))
+        {
             let context = PermissionContext::new()
                 .with_stack_prefix(prefix.to_string())
                 .with_deployment_name(name.to_string())
@@ -684,7 +740,7 @@ mod tests {
             let expressions = Expression::Array(
                 fitted
                     .iter()
-                    .map(|(_, _, expression)| expression.clone())
+                    .map(|(_, _, expression, _)| expression.clone())
                     .collect(),
             );
             let applied: Vec<String> = serde_json::from_str(&evaluate_with_locals(
@@ -695,7 +751,7 @@ mod tests {
                     .into(),
             ))
             .expect("a list of strings");
-            for ((set, index, _), applied) in fitted.iter().zip(applied) {
+            for ((set, index, _, _), applied) in fitted.iter().zip(applied) {
                 let runtime = &generator
                     .generate_custom_roles(set, &context)
                     .expect("runtime roles")[*index]
