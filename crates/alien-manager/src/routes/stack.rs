@@ -3005,7 +3005,10 @@ fn validate_reserved_setup_management(
     Ok(())
 }
 
-fn validate_import_handoff(req: &StackImportRequest, stack: &Stack) -> crate::error::Result<()> {
+pub fn validate_import_handoff(
+    req: &StackImportRequest,
+    stack: &Stack,
+) -> crate::error::Result<()> {
     let delivered: std::collections::HashSet<&str> = req
         .resources
         .iter()
