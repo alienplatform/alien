@@ -94,7 +94,7 @@ object_store = { version = "0.12", features = ["aws", "azure", "gcp", "http", "t
 once_cell = { version = "1", features = ["critical-section"] }
 opentelemetry = { version = "0.30", features = ["testing"] }
 opentelemetry-proto = { version = "0.30" }
-opentelemetry_sdk = { version = "0.30", features = ["testing"] }
+opentelemetry_sdk = { version = "0.32", features = ["testing"] }
 parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
 percent-encoding = { version = "2" }
 phf_shared = { version = "0.11" }
@@ -257,7 +257,7 @@ object_store = { version = "0.12", features = ["aws", "azure", "gcp", "http", "t
 once_cell = { version = "1", features = ["critical-section"] }
 opentelemetry = { version = "0.30", features = ["testing"] }
 opentelemetry-proto = { version = "0.30" }
-opentelemetry_sdk = { version = "0.30", features = ["testing"] }
+opentelemetry_sdk = { version = "0.32", features = ["testing"] }
 parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
 percent-encoding = { version = "2" }
 phf_shared = { version = "0.11" }
