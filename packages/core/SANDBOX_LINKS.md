@@ -100,8 +100,10 @@ commands do not receive their bindings.
 Planning also refuses links while the deployment installs a gateway image that predates them.
 Stacks without links keep the same gateway configuration and the same bindings on every
 platform. On Google Cloud, the management role of every container carries the load balancer
-permissions a link needs, linked or not, so on an install set up with this version or later,
-adding a link never needs a setup update.
+permissions a link needs, linked or not, so on an install set up with this version or later the
+linked container needs no new permission. On Google Cloud and Azure, setup owns every sandbox and
+a link is part of the sandbox's declaration, so a release that adds or removes a link asks for a
+setup update first.
 
 ### Limits
 
@@ -114,11 +116,14 @@ adding a link never needs a setup update.
   needs, and the deployment keeps its current release.
 - On a compute cluster whose control plane predates links, updating the egress gateway with
   links fails until the cluster is updated, instead of running the gateway without them.
+- On Google Cloud, a linked container waits until the machines it runs on support internal load
+  balancer targets, and its status says so; machines pick that support up when they update.
 
 ### Removing a link
 
 Removing a link from the stack removes it from the gateway's configuration on the next
-heartbeat of the sandbox that publishes that configuration. The gateway re-reads its
+heartbeat of the sandbox that publishes that configuration, once the release that removes it is
+deployed (on Google Cloud and Azure, after its setup update). The gateway re-reads its
 configuration every 60 seconds; from then on it refuses new connections to the service, and its
 periodic check closes tunnels already open to it within about 30 seconds. While that sandbox's
 refresh or update has failed it publishes nothing, so the removal takes effect once that
