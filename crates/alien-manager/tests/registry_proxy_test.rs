@@ -609,10 +609,10 @@ async fn test_proxy_manifest_fetch() {
     assert_eq!(manifest["schemaVersion"], 2);
 }
 
-/// A controller with no deployment token reads its deployment's release image with the bounded
-/// pull credential the manager issues for that deployment.
+/// A registry pull credential signed with the manager's runtime key for a deployment reads that
+/// deployment's release image.
 #[tokio::test]
-async fn the_managers_pull_credential_reads_its_deployments_release_image() {
+async fn a_deployments_registry_pull_credential_reads_its_release_image() {
     use alien_manager::auth::runtime_capability::{
         RuntimeCredentials, RuntimeGrant, RuntimePurpose,
     };
