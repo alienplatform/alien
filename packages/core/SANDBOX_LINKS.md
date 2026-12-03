@@ -121,9 +121,9 @@ Removing a link from the stack removes it from the gateway's configuration on th
 heartbeat of the sandbox that publishes that configuration. The gateway re-reads its
 configuration every 60 seconds; from then on it refuses new connections to the service, and its
 periodic check closes tunnels already open to it within about 30 seconds. While that sandbox's
-refresh has failed it publishes nothing, so the removal takes effect when that sandbox is next
-updated or its refresh is retried. A gateway that cannot read its configuration keeps the last
-one it read for up to 10 minutes, then refuses all connections.
+refresh or update has failed it publishes nothing, so the removal takes effect once that
+sandbox is updated or retried. A gateway that cannot read or apply its configuration keeps the
+last one it applied for up to 10 minutes, then refuses all connections.
 
 ### Azure
 
