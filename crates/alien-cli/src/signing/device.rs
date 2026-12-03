@@ -1646,6 +1646,9 @@ mod tests {
     const FAKE_SWIFT: &str = r#"#!/bin/sh
 set -e
 b64() { base64 | tr -d '\n'; }
+# An older SDK cannot compile a script that names a macOS 26 type, so the
+# scripts this Mac runs must never name one.
+if grep -q MLDSA65 helper.swift; then echo "helper.swift names MLDSA65: an older SDK would not compile it" >&2; exit 10; fi
 secret() {
   openssl pkeyutl -derive -inkey agree.blob -peerkey peer.der -peerform DER | b64
 }
