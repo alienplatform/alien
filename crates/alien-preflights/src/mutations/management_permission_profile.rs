@@ -788,9 +788,11 @@ pub(crate) fn generate_auto_management_profile(
     // adding or removing a link changes no permission.
     if platform == Platform::Gcp
         && alien_core::sandbox_egress::has_internet_sandbox(stack)
-        && stack
-            .resources()
-            .any(|(_, entry)| entry.config.downcast_ref::<Container>().is_some())
+        && stack.resources().any(|(id, entry)| {
+            // The gateway the sandbox mutation adds is a container too; it is never linked.
+            entry.config.downcast_ref::<Container>().is_some()
+                && !alien_core::sandbox_egress::is_managed_gateway(stack, id)
+        })
     {
         permission_set_ids.insert(GCP_CONTAINER_LINK_LOAD_BALANCER.to_string());
     }
@@ -2151,6 +2153,7 @@ mod tests {
                 (SandboxEgress::Internet, true, false, true),
                 (SandboxEgress::Internet, false, false, false),
                 (SandboxEgress::None, true, false, false),
+                (SandboxEgress::None, true, false, true),
             ] {
                 let mut sandbox = Sandbox::new("agents".into())
                     .code(SandboxCode::Image {
@@ -2201,6 +2204,12 @@ mod tests {
                     .allow_frozen_changes(false)
                     .external_bindings(ExternalBindings::default())
                     .build();
+                // In the pipeline the gateway mutation runs first and adds the managed gateway,
+                // itself a container, to every stack with an `internet` sandbox.
+                let stack = crate::mutations::SandboxGatewayMutation
+                    .mutate(stack, &state, &config)
+                    .await
+                    .unwrap();
                 let prepared = ManagementPermissionProfileMutation
                     .mutate(stack, &state, &config)
                     .await
