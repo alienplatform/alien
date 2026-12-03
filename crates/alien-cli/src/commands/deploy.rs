@@ -2660,6 +2660,57 @@ async fn deploy_task_with_environment(
         }
     }
 
+    // Deployment records intentionally omit the release stack. Resolve it
+    // before entering the step loop; a missing or incompatible target is a
+    // configuration error, not an observe-only deployment.
+    let deployment_token = tracked_deployment.api_key.as_str();
+    let manager_ctx_ref = &manager_ctx;
+    let (target_release, current_release) = load_run_releases(
+        deployment.desired_release_id.as_deref(),
+        deployment.current_release_id.as_deref(),
+        matches!(plan, ExistingDeploymentPlan::SetupUpdate { .. }),
+        move |release_id: String| async move {
+            load_release(manager_ctx_ref, deployment_token, &release_id, platform).await
+        },
+    )
+    .await?;
+
+    // A setup update that removes data-holding resources says so, first, and asks before it
+    // runs: the preflight refusal that sent the customer here has long scrolled away.
+    if matches!(plan, ExistingDeploymentPlan::SetupUpdate { .. }) {
+        if let (Some(installed), Some(target)) = (
+            current_release.as_ref(),
+            target_release.as_ref(),
+        ) {
+            if let Some(warning) = setup_update_data_warning(&installed.stack, &target.stack) {
+                steps.println(&warning);
+                match data_loss_decision(
+                    args.yes,
+                    crate::interaction::InteractionMode::current(false).is_machine(),
+                ) {
+                    DataLossDecision::Proceed => {}
+                    DataLossDecision::Refuse => {
+                        return Err(AlienError::new(ErrorData::ConfigurationError {
+                            message: format!(
+                                "{warning}\nThis setup update removes data. Pass --yes to run it anyway."
+                            ),
+                        }));
+                    }
+                    DataLossDecision::Ask => {
+                        if !crate::output::prompt_confirm(
+                            "Run the setup update and remove these resources?",
+                            false,
+                        )? {
+                            drop(steps);
+                            println!("{}", dim_label("Nothing changed."));
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Setup runs with setup authority for the deployment group; the
     // deployment token keeps configuring the runtime.
     let (setup_client, setup_token) = match plan {
@@ -2736,8 +2787,8 @@ async fn deploy_task_with_environment(
     let mut current = DeploymentState {
         status,
         platform,
-        current_release: None,
-        target_release: None,
+        current_release,
+        target_release,
         stack_state: installed_stack_state,
         error: None,
         environment_info: deployment
@@ -2763,57 +2814,6 @@ async fn deploy_task_with_environment(
             deployment.deployment_protocol_version,
         )?,
     };
-
-    // Deployment records intentionally omit the release stack. Resolve it
-    // before entering the step loop; a missing or incompatible target is a
-    // configuration error, not an observe-only deployment.
-    let deployment_token = tracked_deployment.api_key.as_str();
-    let manager_ctx_ref = &manager_ctx;
-    (current.target_release, current.current_release) = load_run_releases(
-        deployment.desired_release_id.as_deref(),
-        deployment.current_release_id.as_deref(),
-        matches!(plan, ExistingDeploymentPlan::SetupUpdate { .. }),
-        move |release_id: String| async move {
-            load_release(manager_ctx_ref, deployment_token, &release_id, platform).await
-        },
-    )
-    .await?;
-
-    // A setup update that removes data-holding resources says so, first, and asks before it
-    // runs: the preflight refusal that sent the customer here has long scrolled away.
-    if matches!(plan, ExistingDeploymentPlan::SetupUpdate { .. }) {
-        if let (Some(installed), Some(target)) = (
-            current.current_release.as_ref(),
-            current.target_release.as_ref(),
-        ) {
-            if let Some(warning) = setup_update_data_warning(&installed.stack, &target.stack) {
-                steps.println(&warning);
-                match data_loss_decision(
-                    args.yes,
-                    crate::interaction::InteractionMode::current(false).is_machine(),
-                ) {
-                    DataLossDecision::Proceed => {}
-                    DataLossDecision::Refuse => {
-                        return Err(AlienError::new(ErrorData::ConfigurationError {
-                            message: format!(
-                                "{warning}\nThis setup update removes data. Pass --yes to run it anyway."
-                            ),
-                        }));
-                    }
-                    DataLossDecision::Ask => {
-                        if !crate::output::prompt_confirm(
-                            "Run the setup update and remove these resources?",
-                            false,
-                        )? {
-                            drop(steps);
-                            println!("{}", dim_label("Nothing changed."));
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     // Running deploy on a failed deployment is an implicit retry request
     if current.status.is_failed() {

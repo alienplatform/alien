@@ -432,6 +432,7 @@ pub(crate) fn root_cause_message(error: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod event_tests {
+    use super::*;
     #[test]
     fn the_data_warning_leads_the_error_on_its_own_lines() {
         let message = "Update the existing installation before retrying this deployment: This update removes data resources:\n- Database 'db' is removed.\n\nFrozen resource 'db' was removed";
@@ -441,8 +442,6 @@ mod event_tests {
         );
         assert_eq!(lead_with_data_warning("plain"), "plain");
     }
-
-    use super::*;
     use alien_aws_clients::{
         s3::{
             LifecycleConfiguration, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter,
