@@ -1071,7 +1071,7 @@ mod secure_enclave {
     /// Secure Enclave.
     pub fn can_hold_mldsa() -> bool {
         cfg!(target_os = "macos")
-            && Command::new("sw_vers")
+            && tool("sw_vers")
                 .arg("-productVersion")
                 .output()
                 .ok()
@@ -1636,6 +1636,8 @@ mod tests {
             write("swift", FAKE_SWIFT);
             write("yubico-piv-tool", FAKE_YUBICO_PIV_TOOL);
             write("pkcs11-tool", FAKE_PKCS11_TOOL);
+            // The fake helper is a Mac before macOS 26, also on a newer Mac.
+            write("sw_vers", "#!/bin/sh\necho 15.6\n");
             std::env::set_var("ALIEN_DEVICE_KEY_TOOLS", &dir);
             dir
         })
