@@ -1135,6 +1135,27 @@ impl GcpAgentPlatformTemplateController {
             .get_gcp_agent_platform_client(gcp_config)?;
         let (engine, template_id) = self.engine_and_template(&config.id)?;
 
+        // The gateway learns links on every heartbeat, as on Azure: a linked Container's load
+        // balancer address can arrive after this sandbox is Running (links are not
+        // dependencies), and a link added or removed in an update must reach both the binding
+        // and the configuration. It runs before the template check, so a link removed from the
+        // stack leaves the configuration even while the template read fails or has drifted. Only
+        // the owner writes the configuration, and an unchanged one writes nothing.
+        if let (true, Some(alien_core::bindings::SandboxEgressBinding::Gateway(gateway))) =
+            (uses_gateway_path(config), self.egress_gateway.as_mut())
+        {
+            gateway.links =
+                alien_core::sandbox_links::cluster_link_bindings(ctx.desired_stack, config);
+            super::gcp_egress::publish_config(
+                ctx,
+                self.egress_gateway.as_ref(),
+                self.egress_public_key.as_ref(),
+                &mut self.egress_config_digest,
+                &mut self.egress_replica_secret_ready,
+            )
+            .await?;
+        }
+
         // On this platform a resource's state is not a health signal for the sessions cut from it —
         // a session can be dead while everything here reads healthy. For the template itself the
         // lifecycle state is the only signal there is, so the heartbeat confirms exactly that and
@@ -1157,26 +1178,6 @@ impl GcpAgentPlatformTemplateController {
         }
         self.allow_egress = Some(served_internet_access(&template));
         self.egress = Some(config.egress.clone());
-
-        // The gateway learns links on every heartbeat, as on Azure: a linked Container's load
-        // balancer address can arrive after this sandbox is Running (links are not
-        // dependencies), and a link added or removed in an update must reach both the binding
-        // and the configuration. Only the owner writes the configuration, and an unchanged one
-        // writes nothing.
-        if let (true, Some(alien_core::bindings::SandboxEgressBinding::Gateway(gateway))) =
-            (uses_gateway_path(config), self.egress_gateway.as_mut())
-        {
-            gateway.links =
-                alien_core::sandbox_links::cluster_link_bindings(ctx.desired_stack, config);
-            super::gcp_egress::publish_config(
-                ctx,
-                self.egress_gateway.as_ref(),
-                self.egress_public_key.as_ref(),
-                &mut self.egress_config_digest,
-                &mut self.egress_replica_secret_ready,
-            )
-            .await?;
-        }
 
         ctx.emit_heartbeat(alien_core::ResourceHeartbeat {
             deployment_id: None,
@@ -1941,9 +1942,16 @@ mod tests {
                 links: Default::default(),
             },
         ));
+        let drifted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut m = MockAgentPlatformApi::new();
-        m.expect_get_template()
-            .returning(|_, id| Ok(active_template(id)));
+        let template_drifted = drifted.clone();
+        m.expect_get_template().returning(move |_, id| {
+            let mut template = active_template(id);
+            if template_drifted.load(std::sync::atomic::Ordering::SeqCst) {
+                template.state = Some("FAILED".into());
+            }
+            Ok(template)
+        });
         let mut executor = SingleControllerExecutor::builder()
             .resource(sandbox)
             .controller(controller)
@@ -2003,7 +2011,8 @@ mod tests {
             }]})
         );
 
-        // Removing the link removes it from the configuration and the binding.
+        // Removing the link removes it from the configuration and the binding, even on a
+        // heartbeat whose template check fails.
         executor
             .desired_resource_config_mut("agent-sbx")
             .unwrap()
@@ -2011,7 +2020,8 @@ mod tests {
             .unwrap()
             .gateway_links
             .clear();
-        executor.step().await.expect("a Ready reconcile succeeds");
+        drifted.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = executor.step().await;
         assert!(stored().await.unwrap().get("links").is_none());
         let params = executor
             .internal_state::<GcpAgentPlatformTemplateController>()
