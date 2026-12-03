@@ -1415,11 +1415,12 @@
         // the compute cluster's machines. Granted for every container, linked or not, so adding
         // or removing a link never changes the management profile. The parts are created once
         // and never changed in place. The address verbs are those `sandbox/private-endpoint` was
-        // measured with for an internal address. Every name starts with the deployment's prefix,
-        // and Compute evaluates these conditions against `projects/<project id>/...` (the project
-        // number form never matches).
+        // measured with for an internal address. Every name starts with the deployment's prefix
+        // and ends in `-link`, which no other part of the deployment does, and Compute evaluates
+        // these conditions against `projects/<project id>/...` (the project number form never
+        // matches).
         "label": "manage-container-link-load-balancer",
-        "description": "Create, read, use and delete the deployment's internal load balancer parts (regional health checks and backend services, internal addresses, forwarding rules) and its firewall rules.",
+        "description": "Create, read, use and delete the deployment's sandbox link load balancer parts (regional health checks and backend services, internal addresses, forwarding rules) and their firewall rules, by name.",
         "grant": {
           "permissions": [
             "compute.regionHealthChecks.create",
@@ -1450,14 +1451,14 @@
             "scope": "projects/${projectName}",
             "condition": {
               "title": "ContainerLinkLoadBalancerOnly",
-              "expression": "resource.name.startsWith(\"projects/${projectName}/regions/${region}/healthChecks/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/regions/${region}/backendServices/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/regions/${region}/addresses/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/regions/${region}/forwardingRules/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/global/firewalls/${stackPrefix}-\")"
+              "expression": "(resource.name.startsWith(\"projects/${projectName}/regions/${region}/healthChecks/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/regions/${region}/backendServices/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/regions/${region}/addresses/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/regions/${region}/forwardingRules/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/global/firewalls/${stackPrefix}-\")) && resource.name.endsWith(\"-link\")"
             }
           },
           "resource": {
             "scope": "projects/${projectName}",
             "condition": {
               "title": "ContainerLinkLoadBalancerOnly",
-              "expression": "resource.name.startsWith(\"projects/${projectName}/regions/${region}/healthChecks/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/regions/${region}/backendServices/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/regions/${region}/addresses/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/regions/${region}/forwardingRules/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/global/firewalls/${stackPrefix}-\")"
+              "expression": "(resource.name.startsWith(\"projects/${projectName}/regions/${region}/healthChecks/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/regions/${region}/backendServices/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/regions/${region}/addresses/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/regions/${region}/forwardingRules/${stackPrefix}-\") || resource.name.startsWith(\"projects/${projectName}/global/firewalls/${stackPrefix}-\")) && resource.name.endsWith(\"-link\")"
             }
           }
         }
