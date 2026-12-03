@@ -275,26 +275,25 @@ fn build_template_body(
 
 /// Whether `image` is one the manager's registry serves from another project, so the caller of the
 /// template create cannot read it and Agent Platform's agent would not be allowed to either.
-/// Returns the manager's URL, the proxy path (everything after the host) and the reference
-/// (`sha256:...` or a tag).
-fn image_to_copy<'a, 'c>(
+/// Returns the proxy path (everything after the host) and the reference (`sha256:...` or a tag).
+fn image_to_copy<'a>(
     image: &'a str,
-    deployment_config: &'c DeploymentConfig,
+    deployment_config: &DeploymentConfig,
     own_project: &str,
-) -> Option<(&'c str, &'a str, &'a str)> {
+) -> Option<(&'a str, &'a str)> {
     let (host, path) = image.split_once('/')?;
-    let manager_url = deployment_config.manager_url.as_deref()?;
+    deployment_config.manager_url.as_ref()?;
     per_project_image_project_id(path)?;
     // Already in the deployment's own Artifact Registry project: Agent Platform reads it as is.
     if host.ends_with("-docker.pkg.dev") && path.split('/').next() == Some(own_project) {
         return None;
     }
     if let Some((name, digest)) = path.split_once('@') {
-        return Some((manager_url, name, digest));
+        return Some((name, digest));
     }
     match path.rsplit_once(':') {
-        Some((name, tag)) if !tag.contains('/') => Some((manager_url, name, tag)),
-        _ => Some((manager_url, path, "latest")),
+        Some((name, tag)) if !tag.contains('/') => Some((name, tag)),
+        _ => Some((path, "latest")),
     }
 }
 
@@ -316,7 +315,7 @@ async fn copy_image_into_own_project(
     };
     let gcp_config = ctx.get_gcp_config()?;
     // `build_template_body` already named the native host; the manager's path is what follows it.
-    let Some((manager_url, path, reference)) = image_to_copy(
+    let Some((path, reference)) = image_to_copy(
         &spec.image_uri,
         ctx.deployment_config,
         &gcp_config.project_id,
@@ -324,6 +323,14 @@ async fn copy_image_into_own_project(
         return Ok(());
     };
     let (path, reference) = (path.to_string(), reference.to_string());
+    let Some(manager_url) = ctx.deployment_config.manager_url.as_deref() else {
+        return Err(AlienError::new(ErrorData::ResourceConfigInvalid {
+            message: "the sandbox image is in the manager's registry, and the deployment names \
+                      no manager to copy it from"
+                .to_string(),
+            resource_id: Some(sandbox_id.to_string()),
+        }));
+    };
     let token = crate::registry_pull::pull_credential(ctx, sandbox_id).await?;
     let repository =
         alien_core::gar_repository::sandbox_image_repository(ctx.resource_prefix, sandbox_id)
@@ -2644,19 +2651,11 @@ mod tests {
         let other = "us-central1-docker.pkg.dev/vendor/artifacts-prj-abc/prj_abc/agent";
         assert_eq!(
             image_to_copy(&format!("{other}@sha256:0123"), &config, "customer"),
-            Some((
-                "https://manager.example.com",
-                "vendor/artifacts-prj-abc/prj_abc/agent",
-                "sha256:0123"
-            ))
+            Some(("vendor/artifacts-prj-abc/prj_abc/agent", "sha256:0123"))
         );
         assert_eq!(
             image_to_copy(&format!("{other}:v1"), &config, "customer"),
-            Some((
-                "https://manager.example.com",
-                "vendor/artifacts-prj-abc/prj_abc/agent",
-                "v1"
-            ))
+            Some(("vendor/artifacts-prj-abc/prj_abc/agent", "v1"))
         );
         // Already in the deployment's own project: nothing to copy.
         assert_eq!(
