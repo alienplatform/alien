@@ -25,8 +25,8 @@ use tracing::{debug, error, info, warn};
 use crate::{
     core::{
         state_utils::StackResourceStateExt, DefaultPlatformServiceProvider, HeartbeatCollector,
-        PlatformServiceProvider, ResourceControllerContext, ResourceControllerStepResult,
-        ResourceRegistry,
+        PlatformServiceProvider, ResourceController, ResourceControllerContext,
+        ResourceControllerStepResult, ResourceRegistry,
     },
     error::{ErrorData, Result},
 };
@@ -681,6 +681,35 @@ impl StackExecutor {
     /// ```
     pub fn builder(stack: &Stack, client_config: ClientConfig) -> StackExecutorConfigBuilder<'_> {
         StackExecutorConfig::builder(stack, client_config)
+    }
+
+    /// The controller a Pending resource starts with.
+    ///
+    /// On Google Cloud the managed egress gateway is two VMs that setup creates, and its Container
+    /// only declares them, so it always gets the declaration controller. A Container controller
+    /// registered for Google Cloud deploys Container workloads, which the declaration is not.
+    fn new_controller(
+        &self,
+        resource: &Resource,
+        platform: Platform,
+    ) -> Result<Box<dyn ResourceController>> {
+        #[cfg(feature = "gcp")]
+        if platform == Platform::Gcp
+            && resource
+                .downcast_ref::<alien_core::Container>()
+                .is_some_and(|container| {
+                    alien_core::sandbox_egress::is_managed_gateway(
+                        &self.desired_stack,
+                        &container.id,
+                    )
+                })
+        {
+            return Ok(Box::new(
+                crate::container::AzureSandboxGatewayDeclarationController::default(),
+            ));
+        }
+        self.resource_registry
+            .get_controller(resource.resource_type(), platform)
     }
 
     /// The resources this executor reconciles, after the lifecycle filter.
@@ -3365,13 +3394,10 @@ impl StackExecutor {
                     }
                 }
 
-                // Get the controller for this resource type
-                let resource_type = current_resource_state.config.resource_type();
                 let controller_platform =
                     controller_platform_for_state(step_state.platform, &current_resource_state);
-                let controller = self
-                    .resource_registry
-                    .get_controller(resource_type, controller_platform)?;
+                let controller =
+                    self.new_controller(&current_resource_state.config, controller_platform)?;
 
                 // Controllers now implement Default, so we get a fresh instance with the default state
                 let initial_status = controller.get_status();
