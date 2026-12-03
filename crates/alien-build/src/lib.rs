@@ -5857,9 +5857,15 @@ mod tests {
             (BinaryTarget::LinuxArm64, "linux-aarch64.oci.tar")
         };
         // Start from a clean store so only the requested platform is pulled.
-        let _ = Command::new("docker")
+        let rm = Command::new("docker")
             .args(["image", "rm", "-f", "alpine:3.20"])
-            .output();
+            .output()
+            .unwrap();
+        assert!(
+            rm.status.success() || String::from_utf8_lossy(&rm.stderr).contains("No such image"),
+            "failed to remove cached image: {}",
+            String::from_utf8_lossy(&rm.stderr)
+        );
         let build_dir = tempdir().unwrap();
         let settings = BuildSettings {
             output_directory: build_dir.path().to_str().unwrap().to_string(),
