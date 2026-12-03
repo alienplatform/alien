@@ -154,7 +154,7 @@ async fn regional_health_checks_preserve_errors_and_do_not_poll_mutations() {
 #[tokio::test]
 async fn internal_forwarding_rule_and_ip_only_neg_reach_the_provider_without_losing_fields() {
     let server = MockServer::start_async().await;
-    let forwarding = json!({"name":"gateway", "IPAddress":"10.0.0.9", "IPProtocol":"TCP", "ports":["8001","8002"], "loadBalancingScheme":"INTERNAL", "network":"projects/test-project/global/networks/app", "subnetwork":"projects/test-project/regions/us-central1/subnetworks/app", "backendService":"projects/test-project/regions/us-central1/backendServices/gateway", "allowGlobalAccess":true});
+    let forwarding = json!({"name":"gateway", "IPAddress":"10.0.0.9", "IPProtocol":"TCP", "ports":["8001","8002"], "loadBalancingScheme":"INTERNAL", "network":"projects/test-project/global/networks/app", "subnetwork":"projects/test-project/regions/us-central1/subnetworks/app", "backendService":"projects/test-project/regions/us-central1/backendServices/gateway"});
     let neg = json!({"name":"gateway", "networkEndpointType":"GCE_VM_IP", "network":"projects/test-project/global/networks/app", "subnetwork":"projects/test-project/regions/us-central1/subnetworks/app"});
     let forwarding_call = server
         .mock_async(|when, then| {

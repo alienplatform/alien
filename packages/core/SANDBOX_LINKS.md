@@ -147,7 +147,8 @@ These limits apply on Google Cloud:
 - A protected (signed) deployment refuses links: only its setup creates firewall rules, and a
   link needs one in front of the linked container.
 - Removing the last link stops the gateway from reaching the container on the next heartbeat.
-  The idle internal load balancer stays until the container is replaced.
+  The idle internal load balancer and its firewall rule stay until the container is replaced
+  or deleted.
 
 ### Local development
 

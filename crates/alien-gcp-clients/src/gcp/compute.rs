@@ -5018,10 +5018,6 @@ pub struct ForwardingRule {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend_service: Option<String>,
 
-    /// Allow clients in other regions of the same VPC to use the internal VIP.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allow_global_access: Option<bool>,
-
     /// Network tier for this forwarding rule.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network_tier: Option<NetworkTier>,
