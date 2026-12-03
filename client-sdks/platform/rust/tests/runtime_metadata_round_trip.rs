@@ -207,6 +207,9 @@ fn fully_populated_metadata() -> RuntimeMetadata {
             name: "my-app".to_string(),
             namespace: "my-app".to_string(),
         }),
+        // The generated platform spec learns `previousSetup` with the platform schema change that
+        // follows this one; until then a populated value would not survive the round trip.
+        previous_setup: None,
         deletion_policy: DeletionPolicy::Erase,
         airgapped_report: Some(AirgappedReportMetadata {
             written_at: Some(at),
