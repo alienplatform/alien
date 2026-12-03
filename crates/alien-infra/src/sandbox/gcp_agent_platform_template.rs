@@ -1140,10 +1140,14 @@ impl GcpAgentPlatformTemplateController {
         // dependencies), and a link added or removed in an update must reach both the binding
         // and the configuration. It runs before the template check, so the heartbeat that finds
         // the template unreadable or drifted still publishes the link change. Only the owner
-        // writes the configuration, and an unchanged one writes nothing.
-        if let (true, Some(alien_core::bindings::SandboxEgressBinding::Gateway(gateway))) =
-            (uses_gateway_path(config), self.egress_gateway.as_mut())
-        {
+        // writes the configuration, and an unchanged one writes nothing. A desired stack without
+        // the gateway is a deployment being torn down: there is nothing to publish to, and its
+        // Network may already be gone from the stack.
+        if let (true, Some(alien_core::bindings::SandboxEgressBinding::Gateway(gateway))) = (
+            uses_gateway_path(config)
+                && alien_core::sandbox_egress::has_sandbox_gateway(ctx.desired_stack),
+            self.egress_gateway.as_mut(),
+        ) {
             gateway.links =
                 alien_core::sandbox_links::cluster_link_bindings(ctx.desired_stack, config);
             super::gcp_egress::publish_config(
@@ -2040,6 +2044,20 @@ mod tests {
                 .is_none_or(|links| links.as_object().is_some_and(|links| links.is_empty())),
             "{params}"
         );
+
+        // Deleting the deployment removes the gateway and the Network from the desired stack
+        // while this Frozen sandbox still heartbeats. The heartbeat must not fail on the missing
+        // Network, or the delete stops at a refresh failure.
+        drifted.store(false, std::sync::atomic::Ordering::SeqCst);
+        let before = stored().await;
+        executor.remove_desired_resource(alien_core::sandbox_egress::SANDBOX_EGRESS_GATEWAY_ID);
+        executor.remove_desired_resource("network");
+        executor.remove_desired_resource("api");
+        executor
+            .step()
+            .await
+            .expect("a Ready reconcile during teardown succeeds");
+        assert_eq!(stored().await, before);
     }
 
     /// Ready must re-report on every reconcile, not once on the way in: emitting only on entry
