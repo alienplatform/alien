@@ -4446,6 +4446,24 @@ fn pulled_image_error(
     named
 }
 
+/// Whether `docker save --platform` can be used. It was added in Docker Engine 28.0 (API
+/// version 1.48). The CLI's own API version (the one it agreed with the daemon, so it honors
+/// `DOCKER_API_VERSION` and a remote `DOCKER_HOST`) must be new enough, not just the daemon.
+async fn docker_save_supports_platform() -> bool {
+    let output = Command::new("docker")
+        .args(["version", "--format", "{{.Client.APIVersion}}"])
+        .output()
+        .await;
+    let Ok(output) = output else { return false };
+    output.status.success()
+        && api_version_supports_save_platform(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn api_version_supports_save_platform(api_version: &str) -> bool {
+    let mut parts = api_version.trim().split('.').map(|p| p.parse::<u32>());
+    matches!((parts.next(), parts.next()), (Some(Ok(major)), Some(Ok(minor))) if (major, minor) >= (1, 48))
+}
+
 /// Resolve a registry image and export an OCI archive for each target architecture.
 #[alien_event(AlienEvent::BuildingResource {
     resource_name: container_name.to_string(),
@@ -4497,6 +4515,7 @@ async fn pull_and_export_image(
         image_reference.repository()
     );
 
+    let save_supports_platform = docker_save_supports_platform().await;
     for target in targets {
         let image_guard = lock_image_export(&image_key, container_name).await?;
         let arch_str = match target.to_dockdash_arch() {
@@ -4589,13 +4608,20 @@ async fn pull_and_export_image(
 
         info!("Exporting to OCI tarball: {}", output_tarball.display());
 
+        // Export only the platform that was pulled. With the containerd image store a plain
+        // `docker save` exports every platform in the image index and fails when the other
+        // platforms' content was never pulled; `--platform` (Docker Engine 28+) limits it. The
+        // classic image store holds one platform per tag, so a plain save is already exact.
+        let mut save_args = vec!["save".to_string()];
+        if save_supports_platform {
+            save_args.push("--platform".into());
+            save_args.push(platform_str.clone());
+        }
+        save_args.push("-o".into());
+        save_args.push(output_tarball.to_string_lossy().into_owned());
+        save_args.push(export_image.clone());
         let save_output = Command::new("docker")
-            .args(&[
-                "save",
-                "-o",
-                &output_tarball.to_string_lossy(),
-                &export_image,
-            ])
+            .args(&save_args)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()
@@ -5804,6 +5830,58 @@ mod tests {
             Ok(_) => panic!("source daemon must be rejected"),
         };
         assert!(error.to_string().contains("Run 'alien build' first"));
+    }
+
+    #[test]
+    fn docker_save_platform_needs_api_1_48() {
+        assert!(!api_version_supports_save_platform("1.47"));
+        assert!(api_version_supports_save_platform("1.48\n"));
+        assert!(api_version_supports_save_platform("1.55"));
+        assert!(api_version_supports_save_platform("2.0"));
+        assert!(!api_version_supports_save_platform(""));
+    }
+
+    /// Exporting a target that differs from the host must save only the pulled platform; with
+    /// the containerd image store a plain `docker save` also wants the host platform's content.
+    /// This only reproduces the failure on the containerd image store (and passes on the
+    /// classic store, where a tag holds one platform).
+    #[tokio::test]
+    async fn pull_and_export_of_a_non_host_platform_saves_only_that_platform() {
+        if !docker_available() {
+            eprintln!("Skipping: docker not available");
+            return;
+        }
+        let (target, tarball) = if cfg!(target_arch = "aarch64") {
+            (BinaryTarget::LinuxX64, "linux-x64.oci.tar")
+        } else {
+            (BinaryTarget::LinuxArm64, "linux-aarch64.oci.tar")
+        };
+        // Start from a clean store so only the requested platform is pulled.
+        let _ = Command::new("docker")
+            .args(["image", "rm", "-f", "alpine:3.20"])
+            .output();
+        let build_dir = tempdir().unwrap();
+        let settings = BuildSettings {
+            output_directory: build_dir.path().to_str().unwrap().to_string(),
+            platform: PlatformBuildSettings::Test {},
+            targets: Some(vec![target]),
+            cache_url: None,
+            override_base_image: None,
+            debug_mode: false,
+            rebuild: false,
+            pull_base_images: false,
+            require_pinned_base_images: false,
+        };
+        let dir = pull_and_export_image(
+            "alpine:3.20",
+            "test-cross-platform",
+            toolchain::WorkloadKind::Container,
+            &settings,
+            build_dir.path(),
+        )
+        .await
+        .expect("exporting a non-host platform must succeed");
+        assert!(PathBuf::from(dir).join(tarball).exists());
     }
 
     #[tokio::test]
