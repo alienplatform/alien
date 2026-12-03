@@ -5621,6 +5621,76 @@ pub(crate) mod tests {
         }
     }
 
+    /// A setup import brought a finished frozen service account into the manager's
+    /// record, and the Operator's report in the same request still carries its own
+    /// unfinished entry for it. The response must carry the import's entry, so the
+    /// Operator adopts it instead of trying to create the role.
+    #[tokio::test]
+    async fn a_sync_answers_with_the_imported_service_account_not_the_operators_stale_one() {
+        use alien_core::{ResourceLifecycle, ResourceStatus, ServiceAccount, StackResourceState};
+
+        fn worker_sa(status: ResourceStatus, internal_state: Value) -> StackResourceState {
+            let mut entry = StackResourceState::builder()
+                .resource_type("service-account".to_string())
+                .status(status)
+                .config(alien_core::Resource::new(
+                    ServiceAccount::new("worker-sa".to_string()).build(),
+                ))
+                .internal_state(internal_state)
+                .build();
+            entry.lifecycle = Some(ResourceLifecycle::Frozen);
+            entry
+        }
+
+        let mut imported = StackState::new(Platform::Aws);
+        imported.resources.insert(
+            "worker-sa".to_string(),
+            worker_sa(
+                ResourceStatus::Running,
+                json!({
+                    "type": "AwsServiceAccountController",
+                    "state": "ready",
+                    "roleArn": "arn:aws:iam::123456789012:role/worker-sa",
+                    "roleName": "worker-sa",
+                    "runtimeCreated": false
+                }),
+            ),
+        );
+        let mut stale = StackState::new(Platform::Aws);
+        stale.resources.insert(
+            "worker-sa".to_string(),
+            worker_sa(
+                ResourceStatus::Provisioning,
+                json!({"type": "AwsServiceAccountController", "state": "creatingRole", "roleArn": null}),
+            ),
+        );
+        let record = deployment_record_with_state("update-pending", Some(imported));
+
+        let (response, reconciled, _) = sync_operator_reporting(
+            record,
+            None,
+            None,
+            Stack::new("app".to_string()).build(),
+            Some(serde_json::to_value(&stale).expect("stale state json")),
+        )
+        .await;
+
+        let answered = &response["currentState"]["stackState"]["resources"]["worker-sa"];
+        assert_eq!(answered["status"], "running", "{response}");
+        assert_eq!(answered["_internal"]["state"], "ready", "{response}");
+        assert_eq!(
+            answered["_internal"]["roleArn"], "arn:aws:iam::123456789012:role/worker-sa",
+            "{response}"
+        );
+        // The report itself is still what the control plane was given.
+        let reported = reconciled
+            .iter()
+            .filter_map(|data| data.state.stack_state.as_ref())
+            .filter_map(|stack| stack.resources.get("worker-sa"))
+            .count();
+        assert!(reported > 0, "the report reached the control plane");
+    }
+
     #[test]
     fn off_platform_inputs_do_not_remove_independent_environment_values() {
         let input = serde_json::from_value(serde_json::json!({
