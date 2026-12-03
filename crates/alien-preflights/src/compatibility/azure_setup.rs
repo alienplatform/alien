@@ -71,11 +71,13 @@ pub(crate) fn require_unchanged_setup(installed: &Stack, desired: &Stack) -> Res
     if changes.is_empty() {
         return Ok(());
     }
+    let data_changes = crate::compatibility::frozen_data_changes(installed, desired);
     Err(AlienError::new(ErrorData::SetupRequired {
         message: format!(
-            "Azure setup must apply these changes before the automatic update: {}. Rerun setup with the desired release and register its results",
+            "{}Azure setup must apply these changes before the automatic update: {}. Rerun setup with the desired release and register its results",
+            crate::compatibility::data_warning_text(&data_changes),
             changes.join("; ")
         ),
-        data_changes: Vec::new(),
+        data_changes,
     }))
 }
