@@ -273,19 +273,16 @@ impl DeploymentLoopTransport for OperatorTransport {
 /// fingerprint and must not apply an authorization that belongs to the newer
 /// chart. Without a recorded setup (not installed from a chart that carries one)
 /// the authorization is left as it is.
+///
+/// Returns the plain-language explanation when it dropped one, so a refusal that
+/// follows can say why the already applied setup update is not accepted.
 fn bind_setup_authorization(
     state: &mut DeploymentState,
     installed: Option<&alien_core::sync::InstalledSetup>,
-) {
-    let Some(installed) = installed else {
-        return;
-    };
-    let Some(metadata) = state.runtime_metadata.as_mut() else {
-        return;
-    };
-    let Some(authorization) = metadata.setup_update_authorization.as_ref() else {
-        return;
-    };
+) -> Option<String> {
+    let installed = installed?;
+    let metadata = state.runtime_metadata.as_mut()?;
+    let authorization = metadata.setup_update_authorization.as_ref()?;
     if authorization.setup_fingerprint != installed.setup_fingerprint {
         // The loop runs every second; say it once per authorization.
         static WARNED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -294,12 +291,24 @@ fn bind_setup_authorization(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if warned.as_deref() != Some(authorization.nonce.as_str()) {
             warn!(
+                installed_setup_fingerprint = %installed.setup_fingerprint,
+                authorized_setup_fingerprint = %authorization.setup_fingerprint,
+                installed_release_id = %installed.release_id,
+                authorized_release_id = %authorization.release_id,
                 "Ignoring a setup update authorization for a different installed setup; upgrade to the chart version the deployment is waiting for"
             );
             *warned = Some(authorization.nonce.clone());
         }
+        let message = format!(
+            "The setup update was applied, but this Operator runs the chart built for release {} \
+             and the update needs the chart built for release {}. Upgrade the chart (helm upgrade, \
+             or set the module's chart version) and the update will continue.",
+            installed.release_id, authorization.release_id
+        );
         metadata.setup_update_authorization = None;
+        return Some(message);
     }
+    None
 }
 
 /// Run the deployment loop
@@ -441,7 +450,8 @@ pub(crate) async fn run_deployment_continuously(
         None => return Ok((0, Duration::ZERO)),
     };
 
-    bind_setup_authorization(&mut current, state.config.installed_setup.as_ref());
+    let chart_mismatch =
+        bind_setup_authorization(&mut current, state.config.installed_setup.as_ref());
 
     // Check if there's a target to deploy
     let target_release = match &current.target_release {
@@ -710,6 +720,17 @@ pub(crate) async fn run_deployment_continuously(
         steps_executed,
         ..
     } = result;
+
+    // The update was refused because the authorization was dropped above: say that
+    // instead of the frozen-resource diff, which only describes the symptom.
+    if let Some(message) = chart_mismatch {
+        if loop_result.outcome == LoopOutcome::Failure && current.error.is_some() {
+            current.error = Some(
+                AlienError::new(ErrorData::DeploymentFailed { message }).into_generic(),
+            );
+            state.db.set_deployment_state(&current).await?;
+        }
+    }
 
     if loop_result.outcome == LoopOutcome::Neutral {
         debug!(
@@ -1609,12 +1630,15 @@ mod tests {
         };
 
         let mut matching = state_with_authorization("fp_new");
-        bind_setup_authorization(&mut matching, Some(&installed("fp_new")));
+        assert!(bind_setup_authorization(&mut matching, Some(&installed("fp_new"))).is_none());
         assert!(has_authorization(&matching));
 
         let mut rolled_back = state_with_authorization("fp_new");
-        bind_setup_authorization(&mut rolled_back, Some(&installed("fp_old")));
+        let message = bind_setup_authorization(&mut rolled_back, Some(&installed("fp_old")))
+            .expect("a mismatch is explained");
         assert!(!has_authorization(&rolled_back));
+        assert!(message.contains("Upgrade the chart"), "{message}");
+        assert!(!message.contains("Cannot add frozen"), "{message}");
 
         let mut no_record = state_with_authorization("fp_new");
         bind_setup_authorization(&mut no_record, None);
