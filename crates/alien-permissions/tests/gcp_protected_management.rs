@@ -243,6 +243,7 @@ fn protected_management_holds_nothing_only_the_verifier_may_do() {
             "compute.firewalls.create",
             "compute.firewalls.update",
             "compute.healthChecks.useReadOnly",
+            "compute.regionHealthChecks.useReadOnly",
             "compute.snapshots.useReadOnly",
             "pubsub.subscriptions.create",
             "pubsub.subscriptions.update",

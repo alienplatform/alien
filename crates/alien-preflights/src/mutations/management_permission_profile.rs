@@ -503,10 +503,6 @@ fn management_profile_contains(
 /// `internet` sandboxes.
 pub(crate) const GCP_SANDBOX_PRIVATE_ENDPOINT: &str = "sandbox/private-endpoint";
 
-/// The set the Google Cloud container controller manages a linked container's internal load
-/// balancer with.
-pub(crate) const GCP_CONTAINER_LINK_LOAD_BALANCER: &str = "container/link-load-balancer";
-
 /// Generates the default management permission profile from resource ownership
 /// and feature settings.
 pub(crate) fn generate_auto_management_profile(
@@ -777,24 +773,6 @@ pub(crate) fn generate_auto_management_profile(
     // sandbox gets it, so no other stack's management role changes.
     if platform == Platform::Gcp && alien_core::sandbox_egress::has_internet_sandbox(stack) {
         permission_set_ids.insert(GCP_SANDBOX_PRIVATE_ENDPOINT.to_string());
-    }
-
-    // The container controller puts an internal load balancer in front of a container a sandbox
-    // links, after setup, so the grant is stack-wide; its names are limited to the deployment's
-    // prefix by a condition (see the set). Like the private endpoint above, it is decided from
-    // the stack alone, so a setup package and the manager derive the same profile: every stack
-    // with an `internet` sandbox and a container gets it, linked or not. The load balancer stays
-    // when the last link is removed, until the container is deleted, and both still manage it;
-    // adding or removing a link changes no permission.
-    if platform == Platform::Gcp
-        && alien_core::sandbox_egress::has_internet_sandbox(stack)
-        && stack.resources().any(|(id, entry)| {
-            // The gateway the sandbox mutation adds is a container too; it is never linked.
-            entry.config.downcast_ref::<Container>().is_some()
-                && !alien_core::sandbox_egress::is_managed_gateway(stack, id)
-        })
-    {
-        permission_set_ids.insert(GCP_CONTAINER_LINK_LOAD_BALANCER.to_string());
     }
 
     if automatic_aws {
@@ -2112,123 +2090,6 @@ mod tests {
                         "{platform:?} {lifecycle:?} {egress:?}"
                     );
                 }
-            }
-        }
-    }
-
-    /// The link load balancer grant goes to a Google Cloud stack with an `internet` sandbox and a
-    /// container, whether a link exists and whatever the stack state holds, so a setup package
-    /// (prepared with an empty state) and the manager agree. Any other stack,
-    /// or another cloud, keeps the management profile it had.
-    #[tokio::test]
-    async fn link_load_balancer_permission_is_for_gcp_stacks_with_an_internet_sandbox_and_a_container(
-    ) {
-        use alien_core::{
-            Container, ContainerCode, ResourceRef, ResourceSpec, Sandbox, SandboxCode,
-            SandboxEgress,
-        };
-        let api = || {
-            Container::new("api".into())
-                .code(ContainerCode::Image {
-                    image: "example.com/api:1".into(),
-                })
-                .permissions("execution".into())
-                .cpu(ResourceSpec {
-                    min: "1".into(),
-                    desired: "1".into(),
-                })
-                .memory(ResourceSpec {
-                    min: "1Gi".into(),
-                    desired: "1Gi".into(),
-                })
-                .port(8080)
-                .build()
-        };
-        for platform in [Platform::Gcp, Platform::Aws, Platform::Azure] {
-            // `deployed_address`: the container's load balancer still exists from an earlier
-            // release, as its published link address shows; the grant must not depend on it.
-            for (egress, with_container, linked, deployed_address) in [
-                (SandboxEgress::Internet, true, false, false),
-                (SandboxEgress::Internet, true, true, false),
-                (SandboxEgress::Internet, true, false, true),
-                (SandboxEgress::Internet, false, false, false),
-                (SandboxEgress::None, true, false, false),
-                (SandboxEgress::None, true, false, true),
-            ] {
-                let mut sandbox = Sandbox::new("agents".into())
-                    .code(SandboxCode::Image {
-                        image: "us-central1-docker.pkg.dev/p/r/agents:1".into(),
-                        bundled_from: None,
-                    })
-                    .egress(egress.clone())
-                    .lifecycle(Default::default())
-                    .build();
-                if linked {
-                    sandbox.gateway_links = vec![ResourceRef::new(Container::RESOURCE_TYPE, "api")];
-                }
-                let mut stack = Stack::new("test".into()).add(sandbox, ResourceLifecycle::Live);
-                if with_container {
-                    stack = stack.add(api(), ResourceLifecycle::Live);
-                }
-                let stack = stack.build();
-                let mut state = StackState::new(platform);
-                if deployed_address {
-                    state.resources.insert(
-                        "api".into(),
-                        alien_core::StackResourceState::builder()
-                            .resource_type(Container::RESOURCE_TYPE.to_string())
-                            .status(alien_core::ResourceStatus::Running)
-                            .config(alien_core::Resource::new(api()))
-                            .lifecycle(ResourceLifecycle::Live)
-                            .outputs(alien_core::ResourceOutputs::new(
-                                alien_core::ContainerOutputs {
-                                    name: "api".into(),
-                                    status: alien_core::ContainerStatus::Running,
-                                    current_replicas: 1,
-                                    desired_replicas: 1,
-                                    internal_dns: String::new(),
-                                    public_endpoints: Default::default(),
-                                    internal_urls: Default::default(),
-                                    link_address: Some("10.0.1.7".parse().unwrap()),
-                                    replicas: Vec::new(),
-                                    volumes: Vec::new(),
-                                    volume_backups: None,
-                                },
-                            ))
-                            .build(),
-                    );
-                }
-                let config = DeploymentConfig::builder()
-                    .stack_settings(StackSettings::default())
-                    .environment_variables(empty_env_snapshot())
-                    .allow_frozen_changes(false)
-                    .external_bindings(ExternalBindings::default())
-                    .build();
-                // In the pipeline the gateway mutation runs first and adds the managed gateway,
-                // itself a container, to every stack with an `internet` sandbox.
-                let stack = crate::mutations::SandboxGatewayMutation
-                    .mutate(stack, &state, &config)
-                    .await
-                    .unwrap();
-                let prepared = ManagementPermissionProfileMutation
-                    .mutate(stack, &state, &config)
-                    .await
-                    .unwrap();
-                let granted = prepared.management().profile().is_some_and(|profile| {
-                    profile
-                        .0
-                        .values()
-                        .flatten()
-                        .any(|g| g.id() == GCP_CONTAINER_LINK_LOAD_BALANCER)
-                });
-                assert_eq!(
-                    granted,
-                    platform == Platform::Gcp
-                        && egress == SandboxEgress::Internet
-                        && with_container,
-                    "{platform:?} {egress:?} container={with_container} linked={linked} \
-                     deployed_address={deployed_address}"
-                );
             }
         }
     }
