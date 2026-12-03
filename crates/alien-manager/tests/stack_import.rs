@@ -6557,3 +6557,33 @@ async fn an_unused_secret_value_is_not_refused_when_the_controller_is_answered_o
     let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &body).await;
     assert_eq!(status, StatusCode::CREATED, "body = {json:#}");
 }
+
+/// A setup update's apply failed and left the deployment on the installed setup and release, with
+/// the update's release only wanted. The stack's rollback registers the installed setup again,
+/// resolved against the installed release: it is accepted and changes nothing.
+#[tokio::test]
+async fn the_installed_setup_registered_again_after_a_failed_update_is_accepted() {
+    let fixture = make_fixture_with_group_inputs(
+        Platform::Aws,
+        Some(stack_with_storage("assets")),
+        HashMap::new(),
+    )
+    .await;
+    let installed = aws_s3_import_request("acme-prod", "us-east-1", "assets", "acme-imports");
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::CREATED, "body = {json:#}");
+    let deployment_id = serde_json::from_value::<StackImportResponse>(json)
+        .unwrap()
+        .deployment_id;
+    mark_imported_deployment_running(&fixture, &deployment_id, stack_with_storage("assets")).await;
+    let before = stored(&fixture, &deployment_id).await;
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let after = stored(&fixture, &deployment_id).await;
+    assert_eq!(after.current_release_id, before.current_release_id);
+    assert_eq!(after.setup_fingerprint, before.setup_fingerprint);
+    assert_eq!(
+        serde_json::to_value(&after.stack_state).unwrap(),
+        serde_json::to_value(&before.stack_state).unwrap()
+    );
+}
