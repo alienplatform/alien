@@ -1294,9 +1294,21 @@ fn merge_reimported_stack_state(
     // it omits application infrastructure, including Frozen resources and
     // resources that a later release is still deleting. Keep those controller
     // states even when the resource is absent from the current prepared stack.
+    // A Frozen resource that the new stack no longer declares is the exception:
+    // this setup update removed it, so it leaves the deployment's state, unless
+    // a delete of it is already under way.
     if automatic_setup {
         for (resource_id, resource) in &existing.resources {
-            if !imported.resources.contains_key(resource_id)
+            let removed_frozen = resource.lifecycle == Some(alien_core::ResourceLifecycle::Frozen)
+                && !matches!(
+                    resource.status,
+                    alien_core::ResourceStatus::Deleting
+                        | alien_core::ResourceStatus::DeleteFailed
+                        | alien_core::ResourceStatus::TeardownRequired
+                )
+                && !stack.resources.contains_key(resource_id);
+            if !removed_frozen
+                && !imported.resources.contains_key(resource_id)
                 && !alien_core::is_automatic_setup_package_resource_type(
                     &resource.resource_type,
                     req.base_platform.unwrap_or(req.platform),
@@ -2509,6 +2521,55 @@ mod setup_update_authorization_tests {
             accepts_short_lived_deployment_token: false,
             resources: vec![],
         }
+    }
+
+    fn existing_resource_state(
+        id: &str,
+        lifecycle: ResourceLifecycle,
+    ) -> alien_core::StackResourceState {
+        alien_core::StackResourceState::builder()
+            .resource_type("storage".to_string())
+            .status(alien_core::ResourceStatus::Running)
+            .config(alien_core::Resource::new(
+                Storage::new(id.to_string()).build(),
+            ))
+            .lifecycle(lifecycle)
+            .dependencies(Vec::new())
+            .build()
+    }
+
+    /// An automatic setup update that drops a Frozen resource removes it from the deployment's
+    /// state, while a Live resource the prepared stack no longer declares stays until a release
+    /// deletes it, and a Frozen resource the stack still declares is kept.
+    #[test]
+    fn automatic_reimport_drops_removed_frozen_resources_only() {
+        let target = stack("live-new", "kept");
+        let mut existing = StackState::new(Platform::Aws);
+        for (id, lifecycle) in [
+            ("removed", ResourceLifecycle::Frozen),
+            ("kept", ResourceLifecycle::Frozen),
+            ("live-old", ResourceLifecycle::Live),
+            ("deleting", ResourceLifecycle::Frozen),
+        ] {
+            existing
+                .resources
+                .insert(id.to_string(), existing_resource_state(id, lifecycle));
+        }
+        existing.resources.get_mut("deleting").unwrap().status =
+            alien_core::ResourceStatus::Deleting;
+        let merged = merge_reimported_stack_state(
+            &alien_infra::ImporterRegistry::empty(),
+            &request(),
+            &target,
+            &existing,
+            StackState::new(Platform::Aws),
+            true,
+        )
+        .expect("merge");
+        assert!(!merged.resources.contains_key("removed"));
+        assert!(merged.resources.contains_key("kept"));
+        assert!(merged.resources.contains_key("live-old"));
+        assert!(merged.resources.contains_key("deleting"));
     }
 
     #[test]
