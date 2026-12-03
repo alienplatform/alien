@@ -118,8 +118,10 @@ adding a link never needs a setup update.
 ### Removing a link
 
 Removing a link from the stack removes it from the gateway's configuration on the next
-heartbeat. New connections to the service are refused from then on, and tunnels already open
-to it are closed by the gateway's periodic check, within about 30 seconds.
+heartbeat while the gateway is healthy. New connections to the service are refused from then
+on, and tunnels already open to it are closed by the gateway's periodic check, within about 30
+seconds. After the sandbox that publishes the gateway configuration fails a refresh, the
+removal takes effect when that sandbox is next updated or its refresh is retried.
 
 ### Azure
 
@@ -129,7 +131,8 @@ These limits apply on Azure:
   through one host port. Planning refuses other containers with the reason.
 - Adding a link to a running container rolls its replicas onto one shared host port, then
   creates the load balancer.
-- Removing the last link stops the gateway from reaching the container on the next heartbeat.
+- Removing the last link stops the gateway from reaching the container on the next heartbeat
+  while the gateway is healthy (see Removing a link).
   The idle internal load balancer stays until the container is replaced.
 - Inside the deployment's own virtual network, the linked container's host port is reachable
   like that of any load-balanced container. Deployments with internet sandboxes refuse
@@ -146,7 +149,8 @@ These limits apply on Google Cloud:
   replica of a linked container.
 - A protected (signed) deployment refuses links: only its setup creates firewall rules, and a
   link needs one in front of the linked container.
-- Removing the last link stops the gateway from reaching the container on the next heartbeat.
+- Removing the last link stops the gateway from reaching the container on the next heartbeat
+  while the gateway is healthy (see Removing a link).
   The idle internal load balancer and its firewall rule stay until the container is replaced
   or deleted.
 
