@@ -5688,6 +5688,160 @@ async fn existing_cluster_import_then_the_operators_first_update_is_accepted() {
     assert!(format!("{refused:?}").contains("'kubernetes' was modified"));
 }
 
+/// A Terraform setup update that adds a Frozen permission profile identity registers it; the
+/// update to that release then passes the compatibility checks on the authorization the
+/// registration recorded, and later releases compare against what the registration installed.
+#[tokio::test]
+async fn terraform_setup_update_adding_a_frozen_profile_is_accepted_by_the_update() {
+    let fixture =
+        make_fixture_for_platform(Platform::Kubernetes, Some(stack_with_worker("worker"))).await;
+    let mut body = eks_cluster_import_request("acme-k8s", "us-east-1");
+    body.stack_settings.kubernetes = Some(alien_core::KubernetesSettings {
+        cluster: Some(alien_core::KubernetesClusterSettings {
+            ownership: KubernetesClusterOwnership::Existing,
+            namespace: None,
+            cloud: None,
+        }),
+        exposure: None,
+    });
+    body.resources
+        .retain(|resource| resource.id != "default-network");
+    for resource in &mut body.resources {
+        if resource.id == "kubernetes" {
+            resource.import_data = serde_json::to_value(KubernetesClusterImportData {
+                provider: KubernetesClusterProvider::Eks,
+                ownership: KubernetesClusterOwnership::Existing,
+                namespace: "alien-e2e".to_string(),
+                cluster_name: Some("alien-e2e".to_string()),
+                cluster_id: None,
+                cloud_metadata_ready: Some(true),
+                azure_application_gateway_for_containers: None,
+            })
+            .unwrap();
+        }
+    }
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &body).await;
+    assert_eq!(status, StatusCode::CREATED, "body = {:#}", json);
+    let deployment_id = serde_json::from_value::<StackImportResponse>(json)
+        .unwrap()
+        .deployment_id;
+    mark_imported_deployment_running(&fixture, &deployment_id, stack_with_worker("worker")).await;
+
+    // The next release adds a worker with a profile of its own.
+    let second = Stack::new("imported".to_string())
+        .permission(
+            "execution",
+            PermissionProfile::new().global(["worker/execute"]),
+        )
+        .permission(
+            "second",
+            PermissionProfile::new().global(["worker/execute"]),
+        )
+        .add(
+            ServiceAccount::new("execution-sa".to_string()).build(),
+            ResourceLifecycle::Frozen,
+        )
+        .add(
+            Worker::new("worker".to_string())
+                .code(WorkerCode::Image {
+                    image: "public.ecr.aws/lambda/provided:al2023".to_string(),
+                })
+                .permissions("execution".to_string())
+                .build(),
+            ResourceLifecycle::Live,
+        )
+        .add(
+            ServiceAccount::new("second-sa".to_string()).build(),
+            ResourceLifecycle::Frozen,
+        )
+        .add(
+            Worker::new("second".to_string())
+                .code(WorkerCode::Image {
+                    image: "public.ecr.aws/lambda/provided:al2023".to_string(),
+                })
+                .permissions("second".to_string())
+                .build(),
+            ResourceLifecycle::Live,
+        )
+        .build();
+    let release = fixture
+        .state
+        .release_store
+        .create_release(
+            &alien_manager::auth::Subject::system(),
+            CreateReleaseParams {
+                project_id: "default".to_string(),
+                stacks: HashMap::from([(Platform::Kubernetes, second.clone())]),
+                git_commit_sha: None,
+                git_commit_ref: None,
+                git_commit_message: None,
+                signed_stacks: Default::default(),
+                setup_templates: Default::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    body.release_id = Some(release);
+    body.setup_fingerprint = "second".to_string();
+    body.resources.push(ImportedResource {
+        id: "second-sa".to_string(),
+        resource_type: ServiceAccount::RESOURCE_TYPE.into(),
+        import_data: serde_json::to_value(AwsServiceAccountImportData {
+            role_name: "acme-k8s-second".to_string(),
+            role_arn: "arn:aws:iam::123456789012:role/acme-k8s-second".to_string(),
+            stack_permissions_applied: true,
+        })
+        .unwrap(),
+    });
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &body).await;
+    assert_eq!(status, StatusCode::OK, "body = {:#}", json);
+    let persisted = fixture
+        .deployment_store
+        .get_deployment(&alien_manager::auth::Subject::system(), &deployment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let metadata = persisted.runtime_metadata.clone().unwrap();
+    assert!(
+        persisted
+            .stack_state
+            .as_ref()
+            .unwrap()
+            .resources
+            .contains_key("second-sa"),
+        "registration records the new identity"
+    );
+    let installed = metadata.prepared_stack.clone().unwrap();
+    let config = alien_core::DeploymentConfig::builder()
+        .stack_settings(operator_stack_settings(
+            &persisted.stack_settings.clone().unwrap(),
+            "alien-e2e",
+        ))
+        .base_platform(Platform::Aws)
+        .maybe_management_config(body.management_config.clone())
+        .external_bindings(Default::default())
+        .environment_variables(alien_core::EnvironmentVariablesSnapshot {
+            variables: vec![],
+            hash: String::new(),
+            created_at: String::new(),
+        })
+        .allow_frozen_changes(false)
+        .build();
+    alien_preflights::runner::PreflightRunner::new()
+        .run_deployment_time_preflights(
+            second,
+            persisted.stack_state.as_ref().unwrap(),
+            &config,
+            &alien_core::ClientConfig::Test,
+            Some(&installed),
+            metadata.setup_update_authorization.as_ref(),
+            None,
+        )
+        .await
+        .expect("the update to the release the registration installed passes");
+}
+
 #[tokio::test]
 async fn existing_cluster_import_with_unreadable_cluster_data_is_refused() {
     let fixture =
