@@ -18,7 +18,11 @@
         //    (`goog-psc-default/services/{rule}`): the forwarding rule create fails without the
         //    create, and the rule delete finishes with SERVICE_DIRECTORY_PERMISSION_DENIED and
         //    the rule stays without the delete, even in a project where the Service Directory API
-        //    is not enabled (both measured).
+        //    is not enabled (both measured);
+        //  - create the `goog-psc-default` namespace that entry lives in: Google creates it with
+        //    the forwarding rule when the region has none yet, and the rule create fails with
+        //    SERVICE_DIRECTORY_PERMISSION_DENIED on `servicedirectory.namespaces.create` without
+        //    it (measured).
         // The sandbox verbs are exactly create, get, list and delete. Never `execute`, snapshot or
         // update: nothing here runs code in a session or reads its contents (a test holds this).
         //
@@ -34,7 +38,7 @@
         // the next grant, limited to the deployment's own names. The attachment and operation
         // reads cover the whole project.
         "label": "register-sandbox-private-endpoint",
-        "description": "Project-wide: list engines; get, list network attachments; create, get, list, delete sandboxes (no execute); use networks and subnets; get operations; create, delete Service Directory services.",
+        "description": "Project-wide: list engines; get, list network attachments; create, get, list, delete sandboxes (no execute); use networks and subnets; get operations; create Service Directory namespaces and services, delete services.",
         "grant": {
           "permissions": [
             "aiplatform.reasoningEngines.list",
@@ -47,6 +51,7 @@
             "compute.subnetworks.use",
             "compute.networks.use",
             "compute.regionOperations.get",
+            "servicedirectory.namespaces.create",
             "servicedirectory.services.create",
             "servicedirectory.services.delete"
           ]
