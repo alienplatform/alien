@@ -3,11 +3,13 @@
 
 #[cfg(feature = "runtime-checks")]
 pub(crate) mod azure_setup;
+pub mod data_changes;
 pub mod frozen_resources_unchanged;
 pub mod narrowing;
 pub mod permission_profiles_unchanged;
 pub mod sandbox_setup_inputs_unchanged;
 
+pub use data_changes::{frozen_data_changes, DataChange, DataChangeOutcome};
 pub use frozen_resources_unchanged::{
     resolve_empty_frozen_input_references, unused_frozen_additions, FrozenResourcesUnchangedCheck,
 };

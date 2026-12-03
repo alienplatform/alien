@@ -27,6 +27,9 @@ pub enum ErrorData {
     SetupRequired {
         /// The missing choices or incompatible infrastructure reported by preflight.
         message: String,
+        /// The data-holding resources this update removes, for a warning before setup runs.
+        #[serde(default)]
+        data_changes: Vec<crate::compatibility::DataChange>,
     },
 
     /// A compile-time check failed

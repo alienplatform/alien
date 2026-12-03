@@ -88,6 +88,7 @@ impl ComputeClusterMutation {
                                 kept.machine().unwrap_or_default(),
                                 pool.errors.join("; "),
                             ),
+                            data_changes: Vec::new(),
                         }));
                     }
                     return Err(AlienError::new(
@@ -1226,6 +1227,7 @@ fn materialize_group<'c>(
                     "Select compute for {} capacity group '{}' in the installation setup.",
                     platform, group.group_id
                 ),
+                data_changes: Vec::new(),
             })
         })?;
     materialize_selection_within(group, platform, selection, scale)?;

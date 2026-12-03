@@ -76,5 +76,6 @@ pub(crate) fn require_unchanged_setup(installed: &Stack, desired: &Stack) -> Res
             "Azure setup must apply these changes before the automatic update: {}. Rerun setup with the desired release and register its results",
             changes.join("; ")
         ),
+        data_changes: Vec::new(),
     }))
 }
