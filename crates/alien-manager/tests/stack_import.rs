@@ -2156,7 +2156,7 @@ async fn a_rollback_of_a_permissions_only_update_leaves_nothing_pending() {
         .unwrap()
         .id;
 
-let mut update = installed.clone();
+    let mut update = installed.clone();
     update.release_id = Some(next_release_id.clone());
     update.setup_fingerprint = "updated".to_string();
     let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &update).await;
