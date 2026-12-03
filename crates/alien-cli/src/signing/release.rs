@@ -24,9 +24,9 @@ use alien_core::release_statement::{
 use alien_core::{Platform, SetupPins, Stack, StackSigning};
 use alien_error::{AlienError, Context, IntoAlienError};
 use alien_signing::{
-    display_fingerprint, fingerprint, Algorithm, Envelope, Kind, PublicKey, RecoveryCode, ReleaseBody,
-    Role,
-    SetupTemplate, SignedStatement, Signer, SignerChain, SignerKind, SignerListBody,
+    display_fingerprint, fingerprint, Algorithm, Envelope, Kind, PublicKey, RecoveryCode,
+    ReleaseBody, Role, SetupTemplate, SignedStatement, Signer, SignerChain, SignerKind,
+    SignerListBody,
 };
 use base64::Engine as _;
 
@@ -432,9 +432,8 @@ pub fn added_signers<'a>(current: &SignerListBody, next: &'a SignerListBody) -> 
 /// key with that key's type, and one P-256 key would reopen the list to a
 /// forged P-256 signature. The admin who wants P-256 back starts a new list.
 pub fn refuse_p256_on_hybrid_list(current: &SignerListBody, next: &SignerListBody) -> Result<()> {
-    let is_p256 = |key: &str| {
-        PublicKey::parse(key).is_ok_and(|key| key.algorithm() == Algorithm::EcdsaP256)
-    };
+    let is_p256 =
+        |key: &str| PublicKey::parse(key).is_ok_and(|key| key.algorithm() == Algorithm::EcdsaP256);
     if current.signers.iter().any(|signer| is_p256(&signer.key)) {
         return Ok(());
     }

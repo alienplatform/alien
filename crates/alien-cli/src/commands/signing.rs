@@ -520,6 +520,12 @@ fn key_place(backend: Option<KeyBackend>, algorithm: Option<Algorithm>) -> Strin
         (KeyBackend::Tpm, Some(Algorithm::EcdsaP256MlDsa65)) => {
             "tpm · ML-DSA-65 seed from a TPM key".to_string()
         }
+        (KeyBackend::SecureEnclave, Some(Algorithm::EcdsaP256MlDsa65)) => {
+            "secure-enclave · ML-DSA-65 in the Secure Enclave, or sealed by it".to_string()
+        }
+        (KeyBackend::Yubikey, Some(Algorithm::EcdsaP256MlDsa65)) => {
+            "yubikey · ML-DSA-65 seed sealed by the YubiKey".to_string()
+        }
         (KeyBackend::Software, Some(Algorithm::EcdsaP256MlDsa65)) => {
             "software · both halves in the file".to_string()
         }
@@ -823,7 +829,7 @@ async fn list(ctx: &ExecutionMode, json: bool) -> Result<()> {
             "This device  {} · {} · {}{}",
             record.signer_id,
             record.backend.hardware(),
-            key.public_key.algorithm().display_name(),
+            key.halves(),
             if on_list { "" } else { " · not trusted yet" }
         );
     }
@@ -2598,7 +2604,9 @@ mod tests {
     fn a_p256_only_key_is_not_added_to_a_list_without_one() {
         let hybrid_only = body(vec![hybrid_signer("alice")]);
         let mut with_p256 = hybrid_only.clone();
-        with_p256.signers.push(signer("bob", 2, vec![Role::Release]));
+        with_p256
+            .signers
+            .push(signer("bob", 2, vec![Role::Release]));
         let error = release::refuse_p256_on_hybrid_list(&hybrid_only, &with_p256)
             .expect_err("a P-256 key on a hybrid-only list");
         assert!(error.message.contains("bob"), "{}", error.message);
