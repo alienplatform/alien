@@ -873,8 +873,6 @@ pub(crate) fn generate_auto_management_profile(
     Ok(Some(PermissionProfile(management_permissions)))
 }
 
-/// Future resources can only be covered by grants whose binding exists before the resource.
-/// Resource-only permissions keep their explicit resource scope below.
 /// Whether a deployed container still has a link load balancer, as its published link address
 /// shows.
 fn has_container_link_address(stack_state: &StackState) -> bool {
@@ -887,6 +885,8 @@ fn has_container_link_address(stack_state: &StackState) -> bool {
     })
 }
 
+/// Future resources can only be covered by grants whose binding exists before the resource.
+/// Resource-only permissions keep their explicit resource scope below.
 fn supports_stack_grant(id: &str, platform: Platform) -> bool {
     let Some(permission_set) = get_permission_set(id) else {
         return false;
