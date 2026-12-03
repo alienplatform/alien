@@ -1917,15 +1917,16 @@ fn apply_manager_setup_authorization(
 }
 
 /// A setup update brings finished setup-owned resources (a service account the setup created
-/// with its role) that the Operator has no finished entry for: it has none, or its own is still
-/// provisioning or failed, for example from an earlier attempt. The Operator cannot create
+/// with its role) that the Operator has no finished entry for: it has none, or its own never
+/// finished (Pending, Provisioning or ProvisionFailed), for example from an earlier attempt. The Operator cannot create
 /// setup-owned identities, so it takes the setup's finished entry instead of creating the role.
 ///
 /// This applies only while the Operator holds a setup update authorization and the manager's
 /// state carries that same authorization (a newer release reusing it counts), so the manager's resource
 /// entries are the import's. Only Frozen entries that are Running with a controller state are
-/// taken. A local entry that is Running, or Live, is never replaced; the manager's copy never
-/// overwrites progress the Operator made. Returns whether the local state changed; once adopted
+/// taken, and only setup-only types (no management permissions). Only an entry that never
+/// finished (absent, Pending, Provisioning, ProvisionFailed) is replaced; any other local
+/// entry stays, so the manager's copy never overwrites progress the Operator made. Returns whether the local state changed; once adopted
 /// the local entry is Running, so later syncs change nothing.
 fn adopt_setup_import_resources(
     local_state: &mut alien_core::DeploymentState,
@@ -6323,6 +6324,7 @@ mod tests {
                 ResourceStatus::Updating,
                 ResourceStatus::UpdateFailed,
                 ResourceStatus::Deleting,
+                ResourceStatus::DeleteFailed,
                 ResourceStatus::TeardownRequired,
                 ResourceStatus::Deleted,
             ] {

@@ -7930,9 +7930,10 @@ fn preserve_setup_update_authorization(incoming: &mut DeploymentState, stored: &
 /// While a setup update's authorization is outstanding, the record's finished Frozen
 /// resources are the setup's own (a service account with its role). The Operator's report
 /// replaces the saved stack state, so a report that still holds its own unfinished entry for
-/// one (none, provisioning or failed) must not erase the setup's. Same rule the Operator
-/// applies when it adopts them (`StackState::adopt_finished_frozen`): a Running or Live
-/// reported entry is never replaced, and a resource the report lacks is not added back.
+/// one that never finished (absent, Pending, Provisioning or ProvisionFailed) must not erase the setup's. Same rule the Operator
+/// applies when it adopts them (`StackState::adopt_finished_frozen`): only setup-only types
+/// (no management permissions) and only never-finished entries are replaced; any other
+/// reported entry stays, and a resource the report lacks is not added back.
 pub(crate) fn keep_imported_setup_resources(
     incoming: &mut DeploymentState,
     stored: &DeploymentRecord,

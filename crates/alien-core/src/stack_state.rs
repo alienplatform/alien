@@ -94,8 +94,8 @@ impl StackState {
     pub fn adopt_finished_frozen(&mut self, imported: &StackState, add_missing: bool) -> bool {
         let mut changed = false;
         for (id, entry) in &imported.resources {
-            // Setup-only types: Frozen with no management permissions, the same test the
-            // executor uses (`setup_owns_writes`). Runtime-managed Frozen types are not taken.
+            // Setup-only types: the resource type has no management permissions (as
+            // `setup_owns_writes` checks), and the imported entry itself is Frozen. Runtime-managed Frozen types are not taken.
             let finished = entry.lifecycle == Some(ResourceLifecycle::Frozen)
                 && entry.status == ResourceStatus::Running
                 && entry.internal_state.is_some()
