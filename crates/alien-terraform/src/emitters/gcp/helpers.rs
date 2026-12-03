@@ -420,16 +420,7 @@ fn custom_role_description_expression(description: &str) -> Result<Expression> {
         <= GCP_CUSTOM_ROLE_DESCRIPTION_MAX_BYTES
     {
         expr::template(format!("{body}{ending}"))
-    } else {
-        // `substr` counts characters, so the cut matches the generator's byte cut only for
-        // ASCII text.
-        if !body.is_ascii() {
-            return Err(AlienError::new(ErrorData::GenericError {
-                message: format!(
-                    "GCP custom role description '{body}' is too long to fit and is not ASCII, so Terraform cannot cut it by bytes"
-                ),
-            }));
-        }
+    } else if body.is_ascii() {
         FuncCall::builder(Identifier::sanitized("join"))
             .arg(Expression::String(String::new()))
             .arg(Expression::Array(vec![
@@ -441,6 +432,32 @@ fn custom_role_description_expression(description: &str) -> Result<Expression> {
                         BinaryOperator::Minus,
                         length_of("resource_prefix"),
                     )))
+                    .build()
+                    .into(),
+                expr::template(ending),
+            ]))
+            .build()
+            .into()
+    } else {
+        // `substr` counts characters, not bytes, so text with wider characters is cut here for
+        // each prefix length the module accepts, at the byte the generator cuts it.
+        let cuts = (0..=RESOURCE_PREFIX_MAX_LEN)
+            .map(|prefix_len| {
+                let mut end = body.len().min(
+                    GCP_CUSTOM_ROLE_DESCRIPTION_MAX_BYTES.saturating_sub(ending_fixed + prefix_len),
+                );
+                while !body.is_char_boundary(end) {
+                    end -= 1;
+                }
+                Expression::String(body[..end].to_string())
+            })
+            .collect();
+        FuncCall::builder(Identifier::sanitized("join"))
+            .arg(Expression::String(String::new()))
+            .arg(Expression::Array(vec![
+                FuncCall::builder(Identifier::sanitized("element"))
+                    .arg(Expression::Array(cuts))
+                    .arg(length_of("resource_prefix"))
                     .build()
                     .into(),
                 expr::template(ending),
@@ -641,7 +658,18 @@ mod tests {
             .clone();
         long.id = "test/long-description".to_string();
         long.platforms.gcp.as_mut().expect("gcp")[0].description = Some("d".repeat(260));
-        sets.push(long);
+        sets.push(long.clone());
+        // Two-byte characters, which fit whole with a short name and prefix and are cut with a
+        // long prefix.
+        for (id, count) in [
+            ("test/non-ascii-fits-short", 121),
+            ("test/non-ascii-cut", 125),
+        ] {
+            let mut wide = long.clone();
+            wide.id = id.to_string();
+            wide.platforms.gcp.as_mut().expect("gcp")[0].description = Some("é".repeat(count));
+            sets.push(wide);
+        }
 
         let generator = GcpRuntimePermissionsGenerator::new();
         let mut fitted = Vec::new();
@@ -685,15 +713,21 @@ mod tests {
                 "sandbox/private-endpoint#0",
                 "sandbox/templates#0",
                 "test/long-description#0",
+                "test/non-ascii-cut#0",
+                "test/non-ascii-fits-short#0",
                 "worker/provision#0",
             ]
         );
 
         // For each role, a name and prefix whose lengths add up to exactly the most that
         // keeps the deployment name, and one more, with the default 9-character prefix
-        // where the name allows it; plus a usual pair and the longest the module accepts.
+        // where the name allows it; plus a short pair, a usual pair and the longest the module
+        // accepts.
         let default_prefix = "a1b2c3d4e";
         let mut lengths = vec![
+            (2, default_prefix.len()),
+            // An odd prefix length, so the cut lands inside a two-byte character.
+            (2, RESOURCE_PREFIX_MAX_LEN - 1),
             (17, default_prefix.len()),
             (DEPLOYMENT_NAME_MAX_LEN, RESOURCE_PREFIX_MAX_LEN),
         ];
