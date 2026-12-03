@@ -299,16 +299,37 @@ fn bind_setup_authorization(
             );
             *warned = Some(authorization.nonce.clone());
         }
+        // Release ids carry no order, so the text does not claim whether the chart is
+        // older or newer: it names both and says which one the update needs.
         let message = format!(
-            "The setup update was applied, but this Operator runs the chart built for release {} \
-             and the update needs the chart built for release {}. Upgrade the chart (helm upgrade, \
-             or set the module's chart version) and the update will continue.",
-            installed.release_id, authorization.release_id
+            "This Operator runs the chart for release {}; this update needs the chart for release {}. \
+             Set the chart to release {} (helm upgrade, or the Terraform module's chart version) \
+             and the update continues.",
+            installed.release_id, authorization.release_id, authorization.release_id
         );
         metadata.setup_update_authorization = None;
         return Some(message);
     }
     None
+}
+
+/// The error to store when the failed pass was the frozen-resource preflight that the
+/// dropped authorization caused; `None` for any other failure, which keeps its own error.
+fn relabel_frozen_preflight_error(
+    error: Option<&AlienError>,
+    chart_message: &str,
+) -> Option<AlienError> {
+    let error = error?;
+    let text = format!("{error}");
+    if !(text.contains("Cannot add frozen resources") || text.contains("Frozen resource '")) {
+        return None;
+    }
+    Some(
+        AlienError::new(ErrorData::DeploymentFailed {
+            message: chart_message.to_string(),
+        })
+        .into_generic(),
+    )
 }
 
 /// Run the deployment loop
@@ -724,11 +745,12 @@ pub(crate) async fn run_deployment_continuously(
     // The update was refused because the authorization was dropped above: say that
     // instead of the frozen-resource diff, which only describes the symptom.
     if let Some(message) = chart_mismatch {
-        if loop_result.outcome == LoopOutcome::Failure && current.error.is_some() {
-            current.error = Some(
-                AlienError::new(ErrorData::DeploymentFailed { message }).into_generic(),
-            );
-            state.db.set_deployment_state(&current).await?;
+        if loop_result.outcome == LoopOutcome::Failure {
+            if let Some(updated) = relabel_frozen_preflight_error(current.error.as_ref(), &message)
+            {
+                current.error = Some(updated);
+                state.db.set_deployment_state(&current).await?;
+            }
         }
     }
 
@@ -1616,6 +1638,26 @@ mod tests {
         }
     }
 
+    /// Only the frozen-resource preflight refusal is replaced; any other failure keeps
+    /// its own error.
+    #[test]
+    fn chart_mismatch_replaces_only_the_frozen_preflight_error() {
+        let failure = |message: &str| {
+            AlienError::new(ErrorData::DeploymentFailed {
+                message: message.to_string(),
+            })
+            .into_generic()
+        };
+        let frozen = failure("Cannot add frozen resources during update: 'scratch'");
+        let replaced = relabel_frozen_preflight_error(Some(&frozen), "chart mismatch")
+            .expect("frozen preflight error is replaced");
+        assert!(format!("{replaced}").contains("chart mismatch"));
+
+        let other = failure("AccessDenied calling sts:AssumeRole");
+        assert!(relabel_frozen_preflight_error(Some(&other), "chart mismatch").is_none());
+        assert!(relabel_frozen_preflight_error(None, "chart mismatch").is_none());
+    }
+
     /// After a rollback the Operator restarts with the older fingerprint, so an
     /// authorization minted for the newer chart must go unused.
     #[test]
@@ -1637,7 +1679,10 @@ mod tests {
         let message = bind_setup_authorization(&mut rolled_back, Some(&installed("fp_old")))
             .expect("a mismatch is explained");
         assert!(!has_authorization(&rolled_back));
-        assert!(message.contains("Upgrade the chart"), "{message}");
+        assert!(
+            message.contains("rel_1") && message.contains("helm upgrade"),
+            "{message}"
+        );
         assert!(!message.contains("Cannot add frozen"), "{message}");
 
         let mut no_record = state_with_authorization("fp_new");
