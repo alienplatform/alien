@@ -11,6 +11,7 @@ use crate::{
     block::{attr, block, nested, resource_block},
     emitter::TfFragment,
     expr,
+    generator::{DEPLOYMENT_NAME_MAX_LEN, RESOURCE_PREFIX_MAX_LEN},
 };
 use alien_core::{
     import::EmitContext, ErrorData, PermissionSet, ResourceDefinition, ResourceRef, ResourceType,
@@ -19,19 +20,28 @@ use alien_core::{
 use alien_error::{AlienError, Context};
 use alien_permissions::{
     generators::{
+        gcp_runtime::{
+            custom_role_description_ending, custom_role_description_lead,
+            GCP_CUSTOM_ROLE_DESCRIPTION_MAX_BYTES,
+        },
         GcpBindingTargetScope, GcpCustomRole, GcpIamBinding, GcpRuntimePermissionsGenerator,
     },
     BindingTarget, PermissionContext,
 };
 use hcl::{
-    expr::Expression,
+    expr::{BinaryOp, BinaryOperator, Conditional, Expression, FuncCall, Operation},
     structure::{Block, Structure},
+    Identifier,
 };
 
 /// Namespace the generator puts in role IDs, replaced in the rendered module
 /// by `local.gcp_custom_role_prefix`. It is 18 characters, the longest real
 /// namespace, so generated suffixes leave room for every real one.
 const CUSTOM_ROLE_NAMESPACE_PLACEHOLDER: &str = "local_resource_pre";
+
+/// The deployment name and resource prefix as the generated module reads them.
+const DEPLOYMENT_NAME_REF: &str = "${local.deployment_name}";
+const RESOURCE_PREFIX_REF: &str = "${local.resource_prefix}";
 
 /// Downcast `ctx.resource.config` to the typed resource definition or
 /// return a typed `UnexpectedResourceType` error.
@@ -222,9 +232,9 @@ pub fn service_account_member_for_var(variable: &str) -> Expression {
 /// time, exactly the same way the controller does.
 pub fn permission_context(label: &str, _stack_name: &str) -> PermissionContext {
     PermissionContext::new()
-        .with_stack_prefix("${local.resource_prefix}".to_string())
+        .with_stack_prefix(RESOURCE_PREFIX_REF.to_string())
         .with_gcp_custom_role_namespace(CUSTOM_ROLE_NAMESPACE_PLACEHOLDER)
-        .with_deployment_name("${local.deployment_name}".to_string())
+        .with_deployment_name(DEPLOYMENT_NAME_REF.to_string())
         .with_project_name("${var.gcp_project}".to_string())
         .with_project_number("${data.google_project.current.number}".to_string())
         .with_region("${var.gcp_region}".to_string())
@@ -316,11 +326,14 @@ pub fn emit_custom_roles_for_bindings(
     bindings: &[GcpIamBinding],
 ) -> Result<Vec<GcpCustomRole>> {
     let custom_roles = grant_plan.custom_roles_for_bindings(bindings);
-    emit_selected_custom_roles(fragment, &custom_roles);
+    emit_selected_custom_roles(fragment, &custom_roles)?;
     Ok(custom_roles)
 }
 
-fn emit_selected_custom_roles(fragment: &mut TfFragment, custom_roles: &[GcpCustomRole]) {
+fn emit_selected_custom_roles(
+    fragment: &mut TfFragment,
+    custom_roles: &[GcpCustomRole],
+) -> Result<()> {
     for custom_role in custom_roles {
         let role_label = custom_role_label(custom_role);
         let role_id = custom_role_id_template(custom_role);
@@ -339,7 +352,7 @@ fn emit_selected_custom_roles(fragment: &mut TfFragment, custom_roles: &[GcpCust
                 attr("title", expr::template(custom_role.title.clone())),
                 attr(
                     "description",
-                    expr::template(custom_role.description.clone()),
+                    custom_role_description_expression(&custom_role.description)?,
                 ),
                 attr("stage", Expression::String(custom_role.stage.clone())),
                 attr(
@@ -355,6 +368,87 @@ fn emit_selected_custom_roles(fragment: &mut TfFragment, custom_roles: &[GcpCust
             ],
         ));
     }
+    Ok(())
+}
+
+/// A custom role's `description`, which the generator renders with the deployment name and
+/// resource prefix as references. Where those values could take it past Google Cloud's limit,
+/// Terraform picks the form at apply time, as `GcpRuntimePermissionsGenerator` does with the
+/// values it knows: the full text while it fits, then without the deployment name, then with
+/// the description cut. Elsewhere it stays the plain text.
+fn custom_role_description_expression(description: &str) -> Result<Expression> {
+    let longest = description
+        .replace(DEPLOYMENT_NAME_REF, &"n".repeat(DEPLOYMENT_NAME_MAX_LEN))
+        .replace(RESOURCE_PREFIX_REF, &"p".repeat(RESOURCE_PREFIX_MAX_LEN))
+        .len();
+    if longest <= GCP_CUSTOM_ROLE_DESCRIPTION_MAX_BYTES {
+        return Ok(expr::template(description));
+    }
+    let ending = custom_role_description_ending(RESOURCE_PREFIX_REF);
+    let body = description
+        .strip_prefix(&custom_role_description_lead(DEPLOYMENT_NAME_REF))
+        .and_then(|rest| rest.strip_suffix(&ending))
+        .filter(|body| !body.contains("${"))
+        .ok_or_else(|| {
+            AlienError::new(ErrorData::GenericError {
+                message: format!(
+                    "GCP custom role description '{description}' does not have the form the length check expects"
+                ),
+            })
+        })?;
+    let length_of = |name: &str| -> Expression {
+        FuncCall::builder(Identifier::sanitized("length"))
+            .arg(expr::traversal(["local", name]))
+            .build()
+            .into()
+    };
+    let number = |value: usize| Expression::Number((value as u64).into());
+    // Byte counts of the text around the two values, which Terraform adds to their lengths.
+    // The module accepts only ASCII names and prefixes, so their characters are bytes.
+    let full_fixed = description.len() - DEPLOYMENT_NAME_REF.len() - RESOURCE_PREFIX_REF.len();
+    let ending_fixed = ending.len() - RESOURCE_PREFIX_REF.len();
+    let fits = Operation::from(BinaryOp::new(
+        Operation::from(BinaryOp::new(
+            length_of("deployment_name"),
+            BinaryOperator::Plus,
+            length_of("resource_prefix"),
+        )),
+        BinaryOperator::LessEq,
+        number(GCP_CUSTOM_ROLE_DESCRIPTION_MAX_BYTES.saturating_sub(full_fixed)),
+    ));
+    let without_name = if body.len() + ending_fixed + RESOURCE_PREFIX_MAX_LEN
+        <= GCP_CUSTOM_ROLE_DESCRIPTION_MAX_BYTES
+    {
+        expr::template(format!("{body}{ending}"))
+    } else {
+        // `substr` counts characters, so the cut matches the generator's byte cut only for
+        // ASCII text.
+        if !body.is_ascii() {
+            return Err(AlienError::new(ErrorData::GenericError {
+                message: format!(
+                    "GCP custom role description '{body}' is too long to fit and is not ASCII, so Terraform cannot cut it by bytes"
+                ),
+            }));
+        }
+        FuncCall::builder(Identifier::sanitized("join"))
+            .arg(Expression::String(String::new()))
+            .arg(Expression::Array(vec![
+                FuncCall::builder(Identifier::sanitized("substr"))
+                    .arg(Expression::String(body.to_string()))
+                    .arg(number(0))
+                    .arg(Operation::from(BinaryOp::new(
+                        number(GCP_CUSTOM_ROLE_DESCRIPTION_MAX_BYTES.saturating_sub(ending_fixed)),
+                        BinaryOperator::Minus,
+                        length_of("resource_prefix"),
+                    )))
+                    .build()
+                    .into(),
+                expr::template(ending),
+            ]))
+            .build()
+            .into()
+    };
+    Ok(Conditional::new(fits, expr::template(description), without_name).into())
 }
 
 pub(crate) fn custom_role_label(custom_role: &GcpCustomRole) -> String {
@@ -507,8 +601,9 @@ fn escape_template_string_body(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::evaluate_with_prefix as evaluate;
+    use crate::test_utils::{evaluate_with_locals, evaluate_with_prefix as evaluate};
     use alien_core::gcp_naming::gcp_service_account_id;
+    use alien_permissions::{get_permission_set, list_permission_set_ids};
 
     /// The verifier derives a function's account from `gcp_service_account_id`, so it must
     /// name the account setup creates, short prefix or long.
@@ -526,6 +621,88 @@ mod tests {
                 gcp_service_account_id(resource_prefix, label),
                 "{resource_prefix} {label}"
             );
+        }
+    }
+
+    /// A custom role's description is checked by the runtime generator when management
+    /// converges the role, so Terraform must apply the same text for the same deployment name
+    /// and resource prefix, or every converge would rewrite it.
+    #[test]
+    fn setup_fits_a_custom_role_description_as_the_runtime_generator_does() {
+        let mut sets: Vec<PermissionSet> = list_permission_set_ids()
+            .into_iter()
+            .filter_map(get_permission_set)
+            .filter(|set| set.platforms.gcp.is_some())
+            .cloned()
+            .collect();
+        // Still past the limit without the deployment name, so it is cut.
+        let mut long = get_permission_set("sandbox/private-endpoint")
+            .expect("set exists")
+            .clone();
+        long.id = "test/long-description".to_string();
+        long.platforms.gcp.as_mut().expect("gcp")[0].description = Some("d".repeat(260));
+        sets.push(long);
+
+        let generator = GcpRuntimePermissionsGenerator::new();
+        let mut fitted = Vec::new();
+        for set in &sets {
+            let Ok(roles) = generator.generate_custom_roles(set, &permission_context("sa", "s"))
+            else {
+                continue;
+            };
+            for (index, role) in roles.iter().enumerate() {
+                let expression = custom_role_description_expression(&role.description)
+                    .expect("description renders");
+                if matches!(expression, Expression::Conditional(_)) {
+                    fitted.push((set, index, expression));
+                }
+            }
+        }
+        assert!(
+            fitted.len() >= 7,
+            "only {} fitted descriptions",
+            fitted.len()
+        );
+
+        let longest_name = "n".repeat(DEPLOYMENT_NAME_MAX_LEN);
+        let longest_prefix = "p".repeat(RESOURCE_PREFIX_MAX_LEN);
+        for (name, prefix) in [
+            ("payment-processor", "acme-prod"),
+            (longest_name.as_str(), longest_prefix.as_str()),
+            (
+                "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+                "pppppppppppppppppppppppppppp",
+            ),
+        ] {
+            let context = PermissionContext::new()
+                .with_stack_prefix(prefix.to_string())
+                .with_deployment_name(name.to_string())
+                .with_project_name("project".to_string())
+                .with_project_number("123".to_string())
+                .with_region("us-central1".to_string())
+                .with_service_account_name("sa".to_string());
+            let expressions = Expression::Array(
+                fitted
+                    .iter()
+                    .map(|(_, _, expression)| expression.clone())
+                    .collect(),
+            );
+            let applied: Vec<String> = serde_json::from_str(&evaluate_with_locals(
+                &[("deployment_name", name), ("resource_prefix", prefix)],
+                &FuncCall::builder(Identifier::sanitized("jsonencode"))
+                    .arg(expressions)
+                    .build()
+                    .into(),
+            ))
+            .expect("a list of strings");
+            for ((set, index, _), applied) in fitted.iter().zip(applied) {
+                let runtime = &generator
+                    .generate_custom_roles(set, &context)
+                    .expect("runtime roles")[*index]
+                    .description;
+                assert_eq!(&applied, runtime, "{} {name} {prefix}", set.id);
+                assert!(applied.len() <= GCP_CUSTOM_ROLE_DESCRIPTION_MAX_BYTES);
+            }
         }
     }
 }
