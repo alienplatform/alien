@@ -189,6 +189,7 @@ fn fully_populated_previous_setup(at: chrono::DateTime<chrono::Utc>) -> alien_co
         recorded_at: at,
         restored: true,
         restored_request_digest: Some("digest".to_string()),
+        frozen_state_unchanged: false,
     }
 }
 

@@ -356,13 +356,42 @@ async fn stack_import_as(
         };
     // A deployer secret lives only in the customer's own secret store; the import never carries
     // its value. Refused before the rollback branch, as on the normal path below. An input whose
-    // condition the request itself turns off is skipped: the normal path drops its value. A
-    // condition answered elsewhere (the group) is not known here; the normal path decides it.
+    // condition is off is skipped: the normal path drops its value. Conditions are resolved as the
+    // normal path resolves them: the group's answers, then this request's, with defaults.
+    let secret_condition_unanswered = source_stack.inputs.iter().any(|input| {
+        alien_core::is_deployer_secret_input(input)
+            && input
+                .when
+                .as_ref()
+                .is_some_and(|condition| !req.input_values.contains_key(&condition.input))
+    });
+    let rollback_candidate = existing_deployment.as_ref().is_some_and(|existing| {
+        existing.import_source.is_some()
+            && previous_setup_to_restore(existing, &req)
+                .is_some_and(|previous| update_setup_was_imported(existing, previous))
+    });
+    let early_group_values = if !matches!(subject.scope, Scope::Deployment { .. })
+        && (secret_condition_unanswered || rollback_candidate)
+    {
+        match state
+            .deployment_store
+            .get_deployment_group(&subject, &deployment_group_id)
+            .await
+        {
+            Ok(Some(dg)) => dg.setup.input_values,
+            Ok(None) => return ErrorData::not_found_group(&deployment_group_id).into_response(),
+            Err(error) => return error.into_response(),
+        }
+    } else {
+        HashMap::new()
+    };
+    let early_values = {
+        let mut values = early_group_values.clone();
+        values.extend(req.input_values.clone());
+        values
+    };
     let inactive_by_request = |input: &alien_core::StackInputDefinition| {
-        input.when.as_ref().is_some_and(|condition| {
-            req.input_values.contains_key(&condition.input)
-                && !input.applies(&stack_inputs, &req.input_values, req.platform)
-        })
+        input.when.is_some() && !input.applies(&stack_inputs, &early_values, req.platform)
     };
     if let Some(input) = source_stack.inputs.iter().find(|input| {
         alien_core::is_deployer_secret_input(input)
@@ -411,10 +440,11 @@ async fn stack_import_as(
         let Some(previous) = previous_setup_to_restore(existing, &req) else {
             return ErrorData::internal("previous setup disappeared").into_response();
         };
-        let input_values = match restored_input_values(existing, previous, &req) {
-            Ok(values) => values,
-            Err(error) => return error.into_response(),
-        };
+        let input_values =
+            match restored_input_values(existing, previous, &req, &early_group_values) {
+                Ok(values) => values,
+                Err(error) => return error.into_response(),
+            };
         let (runtime_metadata, stack_state) = match restore_previous_setup(
             existing,
             previous,
@@ -1050,6 +1080,7 @@ async fn stack_import_as(
             match reimport_runtime_metadata(
                 &existing,
                 &prepared_stack,
+                &stack_state,
                 &release.id,
                 &req,
                 imported_gate_answers,
@@ -1761,16 +1792,21 @@ fn update_setup_was_imported(
         .runtime_metadata
         .as_ref()
         .is_some_and(|metadata| metadata.setup_update_authorization.is_some());
-    if !pending {
+    if !pending || previous.frozen_state_unchanged {
+        // An update that changed no setup resource's configuration (only permissions or a live
+        // resource's setup) leaves nothing in the stack state to tell, so it was recorded.
         return true;
     }
     let Some(stack_state) = existing.stack_state.as_ref() else {
         return false;
     };
-    // Only what the import writes: the resource ids and their configuration. Status, outputs and
-    // internal state change with every refresh and heartbeat.
-    let config_of = |value: &serde_json::Value| value.get("config").cloned();
-    let held: BTreeMap<_, _> = stack_state
+    frozen_configs(stack_state) != previous_frozen_configs(&previous.frozen_resources)
+}
+
+/// Only what the import writes: the setup-owned resource ids and their configuration. Status,
+/// outputs and internal state change with every refresh and heartbeat.
+fn frozen_configs(stack_state: &StackState) -> BTreeMap<String, Option<serde_json::Value>> {
+    stack_state
         .resources
         .iter()
         .filter(|(_, resource)| resource.lifecycle == Some(ResourceLifecycle::Frozen))
@@ -1779,16 +1815,19 @@ fn update_setup_was_imported(
                 id.clone(),
                 serde_json::to_value(resource)
                     .ok()
-                    .and_then(|value| config_of(&value)),
+                    .and_then(|value| value.get("config").cloned()),
             )
         })
-        .collect();
-    let previous: BTreeMap<_, _> = previous
-        .frozen_resources
+        .collect()
+}
+
+fn previous_frozen_configs(
+    frozen_resources: &BTreeMap<String, serde_json::Value>,
+) -> BTreeMap<String, Option<serde_json::Value>> {
+    frozen_resources
         .iter()
-        .map(|(id, value)| (id.clone(), config_of(value)))
-        .collect();
-    held != previous
+        .map(|(id, value)| (id.clone(), value.get("config").cloned()))
+        .collect()
 }
 
 /// The runtime metadata and stack state of a deployment returned to its previous setup. Live
@@ -1833,6 +1872,7 @@ fn restore_previous_setup(
 fn previous_setup_before_update(
     existing: &DeploymentRecord,
     baseline: &Stack,
+    imported_state: &StackState,
     release_id: &str,
     req: &StackImportRequest,
     persisted_gate_answers: alien_core::GateAnswers,
@@ -1845,6 +1885,8 @@ fn previous_setup_before_update(
         .filter(|(_, resource)| resource.lifecycle == Some(ResourceLifecycle::Frozen))
         .map(|(id, resource)| Some((id.clone(), serde_json::to_value(resource).ok()?)))
         .collect::<Option<_>>()?;
+    let frozen_state_unchanged =
+        frozen_configs(imported_state) == previous_frozen_configs(&frozen_resources);
     Some(alien_core::PreviousSetup {
         setup_target: existing.setup_target.clone()?,
         setup_fingerprint: existing.setup_fingerprint.clone()?,
@@ -1858,6 +1900,7 @@ fn previous_setup_before_update(
         recorded_at: chrono::Utc::now(),
         restored: false,
         restored_request_digest: None,
+        frozen_state_unchanged,
     })
 }
 
@@ -1870,23 +1913,35 @@ fn restored_input_values(
     existing: &DeploymentRecord,
     previous: &alien_core::PreviousSetup,
     req: &StackImportRequest,
+    group_values: &std::collections::HashMap<String, serde_json::Value>,
 ) -> Result<
     std::collections::HashMap<String, serde_json::Value>,
     alien_error::AlienError<alien_core::ErrorData>,
 > {
     // The same checks the normal import runs, against the previous setup's stack: inputs whose
     // condition is unmet are dropped; type, enum and required are enforced.
+    // Answers the group holds count as on the normal import.
     let inputs = &previous.prepared_stack.inputs;
+    let mut resolved = group_values.clone();
+    resolved.extend(req.input_values.clone());
     let mut delivered = req.input_values.clone();
     delivered.retain(|id, _| {
         inputs
             .iter()
             .find(|input| input.id == *id)
             .is_none_or(|input| {
-                input.when.is_none() || input.applies(inputs, &req.input_values, req.platform)
+                input.when.is_none() || input.applies(inputs, &resolved, req.platform)
             })
     });
-    alien_core::validate_stack_import_input_values(inputs, &delivered, req.platform)?;
+    alien_core::validate_stack_import_input_values(inputs, &resolved, req.platform)?;
+    // The controller answers the group supplied are kept, as the normal import keeps them.
+    for condition in inputs.iter().filter_map(|input| input.when.as_ref()) {
+        if let Some(value) = resolved.get(&condition.input) {
+            delivered
+                .entry(condition.input.clone())
+                .or_insert_with(|| value.clone());
+        }
+    }
     let req_values = delivered;
     let mut values: std::collections::HashMap<_, _> = existing
         .input_values
@@ -2304,6 +2359,7 @@ fn import_runtime_metadata(
 fn reimport_runtime_metadata(
     existing: &DeploymentRecord,
     prepared_stack: &Stack,
+    imported_state: &StackState,
     release_id: &str,
     req: &StackImportRequest,
     imported_gate_answers: alien_core::GateAnswers,
@@ -2384,10 +2440,19 @@ fn reimport_runtime_metadata(
             .map(|mut previous| {
                 previous.update_release_id = release_id.to_string();
                 previous.update_setup_fingerprint = req.setup_fingerprint.clone();
+                previous.frozen_state_unchanged = frozen_configs(imported_state)
+                    == previous_frozen_configs(&previous.frozen_resources);
                 previous
             })
     } else {
-        previous_setup_before_update(existing, baseline_stack, release_id, req, answers_before)
+        previous_setup_before_update(
+            existing,
+            baseline_stack,
+            imported_state,
+            release_id,
+            req,
+            answers_before,
+        )
     };
     Ok(metadata)
 }
@@ -3717,6 +3782,7 @@ mod setup_update_authorization_tests {
                 recorded_at: chrono::Utc::now(),
                 restored: false,
                 restored_request_digest: None,
+                frozen_state_unchanged: false,
             });
         let mut rollback = request();
         rollback.setup_fingerprint = "old-artifact".into();
@@ -3771,6 +3837,50 @@ mod setup_update_authorization_tests {
             .resources
             .insert("update-only".into(), extra);
         assert!(update_setup_was_imported(&existing, &previous));
+    }
+
+    /// An update that changes only permissions or a live resource's setup leaves the setup-owned
+    /// configuration as it was, so the stack state cannot show it was imported: the record says so.
+    #[test]
+    fn an_update_that_left_setup_resources_unchanged_counts_as_imported() {
+        let (mut existing, _) = previous_setup_record();
+        let mut previous = existing
+            .runtime_metadata
+            .as_ref()
+            .unwrap()
+            .previous_setup
+            .clone()
+            .unwrap();
+        previous.frozen_resources = Default::default();
+        existing
+            .runtime_metadata
+            .as_mut()
+            .unwrap()
+            .setup_update_authorization = Some(SetupUpdateAuthorization {
+            nonce: "n".into(),
+            baseline_frozen_digest: "a".into(),
+            target_frozen_digest: "b".into(),
+            release_id: "update-release".into(),
+            setup_target: "target".into(),
+            setup_fingerprint: "new-artifact".into(),
+            setup_fingerprint_version: 1,
+        });
+        assert!(!update_setup_was_imported(&existing, &previous));
+        previous.frozen_state_unchanged = true;
+        assert!(update_setup_was_imported(&existing, &previous));
+
+        // Recorded when the update registers: the imported state equals the held one.
+        let state = existing.stack_state.clone().unwrap();
+        let recorded = previous_setup_before_update(
+            &existing,
+            &Stack::new("s".into()).build(),
+            &state,
+            "update-release",
+            &request(),
+            Default::default(),
+        )
+        .unwrap();
+        assert!(recorded.frozen_state_unchanged);
     }
 
     /// The previous setup is accepted after its update was applied and while it is applying, from a
@@ -4107,6 +4217,7 @@ mod setup_update_authorization_tests {
             let metadata = reimport_runtime_metadata(
                 &record(baseline.clone()),
                 &target,
+                &StackState::new(Platform::Aws),
                 "release",
                 &request(),
                 Default::default(),
@@ -4133,6 +4244,7 @@ mod setup_update_authorization_tests {
         let metadata = reimport_runtime_metadata(
             &record(baseline.clone()),
             &target,
+            &StackState::new(Platform::Aws),
             "release",
             &request(),
             Default::default(),
@@ -4175,6 +4287,7 @@ mod setup_update_authorization_tests {
         let unchanged = reimport_runtime_metadata(
             &existing,
             &baseline,
+            &StackState::new(Platform::Aws),
             "release",
             &request(),
             Default::default(),
@@ -4185,6 +4298,7 @@ mod setup_update_authorization_tests {
         let metadata = reimport_runtime_metadata(
             &existing,
             &widened,
+            &StackState::new(Platform::Aws),
             "release",
             &request(),
             Default::default(),
@@ -4218,6 +4332,7 @@ mod setup_update_authorization_tests {
         let metadata = reimport_runtime_metadata(
             &record(baseline.clone()),
             &target,
+            &StackState::new(Platform::Aws),
             "release",
             &request(),
             Default::default(),
@@ -4302,6 +4417,7 @@ mod setup_update_authorization_tests {
             reimport_runtime_metadata(
                 &record(baseline.clone()),
                 &target,
+                &StackState::new(Platform::Aws),
                 "release",
                 &request(),
                 Default::default(),

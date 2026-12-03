@@ -85,6 +85,10 @@ pub struct PreviousSetup {
     /// stack settings). Only an identical request is treated as a resend; no values are stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_request_digest: Option<String>,
+    /// The update changed no setup-owned resource's configuration (only permissions or a live
+    /// resource's setup), so the stack state cannot show that it was imported.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub frozen_state_unchanged: bool,
 }
 
 /// A setup report the manager declined, for display next to the waiting update.

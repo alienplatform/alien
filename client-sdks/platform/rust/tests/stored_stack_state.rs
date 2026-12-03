@@ -8,13 +8,8 @@ fn stored_state(lifecycle: Value, controller_platform: Value) -> Value {
         "resourcePrefix": "demo",
         "resources": {
             "archive": {
-                "type": "demo-resource",
-                "config": {
-                    "id": "archive",
-                    "type": "demo-resource",
-                    "settings": { "nested": [null, true, 42, "value"] },
-                    "futureOption": true
-                },
+                "type": "storage",
+                "config": { "id": "archive", "type": "storage" },
                 "status": "running",
                 "lifecycle": lifecycle,
                 "controllerPlatform": controller_platform
@@ -25,6 +20,9 @@ fn stored_state(lifecycle: Value, controller_platform: Value) -> Value {
 
 #[test]
 fn stored_resource_scalar_enums_reject_malformed_values() {
+    // The fixture itself is valid, so each failure below comes from the malformed field alone.
+    serde_json::from_value::<DeploymentStackState>(stored_state(json!("frozen"), json!("aws")))
+        .expect("the unmodified fixture reads");
     for field in ["lifecycle", "controllerPlatform"] {
         for invalid in [
             json!("unknown"),

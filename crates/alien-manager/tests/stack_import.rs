@@ -2186,14 +2186,39 @@ async fn report_deployment_state(
 /// release. Returns the fixture, the deployment id, C's request and D's request.
 async fn install_then_register_update() -> (Fixture, String, StackImportRequest, StackImportRequest)
 {
-    let fixture = make_fixture(Some(stack_with_storage("assets"))).await;
+    install_then_register_update_with_inputs(None, HashMap::new()).await
+}
+
+/// As `install_then_register_update`, for a stack that declares `inputs` and a group that holds
+/// `group_values`.
+async fn install_then_register_update_with_inputs(
+    inputs: Option<serde_json::Value>,
+    group_values: HashMap<String, serde_json::Value>,
+) -> (Fixture, String, StackImportRequest, StackImportRequest) {
+    let with_inputs = |mut stack: Stack| {
+        if let Some(inputs) = &inputs {
+            stack.inputs = serde_json::from_value(inputs.clone()).unwrap();
+        }
+        stack
+    };
+    let fixture = make_fixture_with_group_inputs(
+        Platform::Aws,
+        Some(with_inputs(stack_with_storage("assets"))),
+        group_values,
+    )
+    .await;
     let installed = aws_s3_import_request("acme-prod", "us-east-1", "assets", "acme-imports");
     let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
     assert_eq!(status, StatusCode::CREATED, "body = {json:#}");
     let deployment_id = serde_json::from_value::<StackImportResponse>(json)
         .unwrap()
         .deployment_id;
-    mark_imported_deployment_running(&fixture, &deployment_id, stack_with_storage("assets")).await;
+    mark_imported_deployment_running(
+        &fixture,
+        &deployment_id,
+        with_inputs(stack_with_storage("assets")),
+    )
+    .await;
     let next_release_id = fixture
         .state
         .release_store
@@ -2203,7 +2228,7 @@ async fn install_then_register_update() -> (Fixture, String, StackImportRequest,
                 project_id: "default".to_string(),
                 stacks: HashMap::from([(
                     Platform::Aws,
-                    stack_with_storage("assets").add_extra_storage("extras"),
+                    with_inputs(stack_with_storage("assets").add_extra_storage("extras")),
                 )]),
                 git_commit_sha: None,
                 git_commit_ref: None,
@@ -6371,4 +6396,57 @@ async fn a_rollback_of_a_never_imported_pending_update_changes_nothing() {
         serde_json::to_value(&after.stack_state).unwrap(),
         serde_json::to_value(&before.stack_state).unwrap()
     );
+}
+
+/// A rollback registration whose controlling answer is held only by the group is accepted, as the
+/// normal import accepts it: the group's answers count when the previous setup's inputs are checked.
+#[tokio::test]
+async fn a_rollback_resolves_answers_the_group_holds() {
+    let inputs = serde_json::json!([
+        {"id":"endpoint", "kind":"string", "providedBy":["deployer"], "required":false,
+         "label":"Endpoint", "description":"Service endpoint",
+         "when":{"input":"enabled","equals":true}},
+        {"id":"enabled", "kind":"boolean", "providedBy":["developer","deployer"], "required":true,
+         "label":"Enabled", "description":"Enable service"}
+    ]);
+    let (fixture, deployment_id, installed, _update) = install_then_register_update_with_inputs(
+        Some(inputs),
+        HashMap::from([("enabled".into(), serde_json::json!(true))]),
+    )
+    .await;
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let after = stored(&fixture, &deployment_id).await;
+    assert_eq!(
+        after.current_release_id.as_deref(),
+        fixture.release_id.as_deref(),
+        "the deployment returned to the previous setup's release"
+    );
+    assert!(after
+        .runtime_metadata
+        .as_ref()
+        .unwrap()
+        .setup_update_authorization
+        .is_none());
+}
+
+/// A deployer secret value sent for an input whose controlling answer is off by its default is
+/// dropped by the normal import, so the early secret check must not refuse it.
+#[tokio::test]
+async fn an_unused_secret_value_is_not_refused_when_its_controller_defaults_to_off() {
+    let mut stack = stack_with_storage("assets");
+    stack.inputs = serde_json::from_value(serde_json::json!([
+        {"id":"token", "kind":"secret", "providedBy":["deployer"], "required":false,
+         "label":"Token", "description":"Optional token",
+         "when":{"input":"useToken","equals":true}},
+        {"id":"useToken", "kind":"boolean", "providedBy":["deployer"], "required":false,
+         "default":{"type":"boolean","value":false}, "label":"Use token", "description":"Use a token"}
+    ]))
+    .unwrap();
+    let fixture = make_fixture(Some(stack)).await;
+    let mut body = aws_s3_import_request("acme-prod", "us-east-1", "assets", "acme-imports");
+    body.input_values
+        .insert("token".into(), serde_json::json!("unused"));
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &body).await;
+    assert_eq!(status, StatusCode::CREATED, "body = {json:#}");
 }
