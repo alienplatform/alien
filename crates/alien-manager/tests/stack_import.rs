@@ -2111,6 +2111,82 @@ async fn a_rollback_while_the_imported_update_is_pending_returns_to_the_previous
     assert!(!after.stack_state.unwrap().resources.contains_key("extras"));
 }
 
+/// An update that changes only permissions imports no new setup resource, so the stack state
+/// cannot show it was imported. Rolling it back still returns to the previous setup and leaves
+/// nothing pending.
+#[tokio::test]
+async fn a_rollback_of_a_permissions_only_update_leaves_nothing_pending() {
+    // Management permissions are not part of any setup resource's configuration, so the update
+    // leaves the stack state as it was.
+    let with_management = || {
+        Stack::new("imported".to_string())
+            .management(alien_core::ManagementPermissions::Extend(
+                PermissionProfile::new().global(["storage/data-read"]),
+            ))
+            .add(
+                Storage::new("assets".to_string()).build(),
+                ResourceLifecycle::Frozen,
+            )
+            .build()
+    };
+    let fixture = make_fixture(Some(stack_with_storage("assets"))).await;
+    let installed = aws_s3_import_request("acme-prod", "us-east-1", "assets", "acme-imports");
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::CREATED, "body = {json:#}");
+    let deployment_id = serde_json::from_value::<StackImportResponse>(json)
+        .unwrap()
+        .deployment_id;
+    mark_imported_deployment_running(&fixture, &deployment_id, stack_with_storage("assets")).await;
+    let next_release_id = fixture
+        .state
+        .release_store
+        .create_release(
+            &alien_manager::auth::Subject::system(),
+            CreateReleaseParams {
+                project_id: "default".to_string(),
+                stacks: HashMap::from([(Platform::Aws, with_management())]),
+                git_commit_sha: None,
+                git_commit_ref: None,
+                git_commit_message: None,
+                signed_stacks: Default::default(),
+                setup_templates: Default::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+
+let mut update = installed.clone();
+    update.release_id = Some(next_release_id.clone());
+    update.setup_fingerprint = "updated".to_string();
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &update).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let pending = stored(&fixture, &deployment_id).await;
+    let metadata = pending.runtime_metadata.as_ref().unwrap();
+    assert!(metadata.setup_update_authorization.is_some());
+    assert!(
+        metadata
+            .previous_setup
+            .as_ref()
+            .is_some_and(|previous| previous.frozen_state_unchanged),
+        "the update changed no setup resource's configuration"
+    );
+
+    let mut rollback = installed.clone();
+    rollback.release_id = Some(next_release_id);
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &rollback).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let after = stored(&fixture, &deployment_id).await;
+    let metadata = after.runtime_metadata.as_ref().unwrap();
+    assert!(metadata.setup_update_authorization.is_none());
+    assert!(metadata.pending_prepared_stack.is_none());
+    assert!(metadata.previous_setup.as_ref().is_some_and(|p| p.restored));
+    assert_eq!(
+        after.setup_fingerprint,
+        Some(installed.setup_fingerprint.clone())
+    );
+}
+
 /// Reports the deployment as the deployment loop would at `status`, running `release_id`, after
 /// `edit` changed its runtime metadata.
 async fn report_deployment(

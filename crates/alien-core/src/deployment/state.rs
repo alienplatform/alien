@@ -916,4 +916,70 @@ mod tests {
         );
         assert_eq!(serde_json::to_value(&record).unwrap(), persisted);
     }
+
+    fn previous_setup_json() -> serde_json::Value {
+        serde_json::json!({
+            "setupTarget": "aws",
+            "setupFingerprint": "old",
+            "setupFingerprintVersion": 1,
+            "updateReleaseId": "rel_update",
+            "updateSetupFingerprint": "update",
+            "preparedStack": serde_json::to_value(empty_stack()).unwrap(),
+            "recordedAt": "2026-11-10T00:00:00Z",
+        })
+    }
+
+    /// State written before `frozen_state_unchanged` existed still parses, as "not unchanged",
+    /// and the default is not written back.
+    #[test]
+    fn previous_setup_written_before_frozen_state_unchanged_still_parses() {
+        let old = previous_setup_json();
+        let parsed: PreviousSetup = serde_json::from_value(old.clone()).unwrap();
+        assert!(!parsed.frozen_state_unchanged);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), old);
+    }
+
+    /// The previous release's `PreviousSetup`: the same fields without `frozen_state_unchanged`
+    /// and, like the real type, without `deny_unknown_fields`.
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    #[allow(dead_code)]
+    struct PreviousReleasePreviousSetup {
+        setup_target: String,
+        setup_fingerprint: String,
+        setup_fingerprint_version: u32,
+        #[serde(default)]
+        release_id: Option<String>,
+        update_release_id: String,
+        update_setup_fingerprint: String,
+        prepared_stack: Stack,
+        #[serde(default)]
+        frozen_resources: BTreeMap<String, serde_json::Value>,
+        #[serde(default)]
+        persisted_gate_answers: GateAnswers,
+        recorded_at: chrono::DateTime<chrono::Utc>,
+        #[serde(default)]
+        restored: bool,
+        #[serde(default)]
+        restored_request_digest: Option<String>,
+    }
+
+    /// An older manager reading state a newer one wrote ignores the new field instead of
+    /// failing to parse the whole runtime metadata.
+    #[test]
+    fn previous_setup_with_frozen_state_unchanged_parses_in_the_previous_release() {
+        let mut json = previous_setup_json();
+        json["frozenStateUnchanged"] = serde_json::json!(true);
+        let new: PreviousSetup = serde_json::from_value(json.clone()).unwrap();
+        assert!(new.frozen_state_unchanged);
+        assert_eq!(serde_json::to_value(&new).unwrap(), json);
+
+        let metadata = serde_json::json!({ "previousSetup": json });
+        let old: PreviousReleasePreviousSetup =
+            serde_json::from_value(metadata["previousSetup"].clone()).unwrap();
+        assert_eq!(old.setup_fingerprint, "old");
+        // And inside the whole metadata, which has no `deny_unknown_fields` either.
+        let whole: RuntimeMetadata = serde_json::from_value(metadata).unwrap();
+        assert!(whole.previous_setup.unwrap().frozen_state_unchanged);
+    }
 }
