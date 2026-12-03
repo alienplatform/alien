@@ -98,8 +98,9 @@ commands do not receive their bindings.
 | Azure | supported | The linked container gets an internal load balancer with a static private address in the deployment's private subnet, and the gateway reaches the service at that one address. |
 
 Planning also refuses links while the deployment installs a gateway image that predates them.
-Stacks without links are unchanged on every platform: the same templates, the same gateway
-configuration and the same bindings.
+Stacks without links keep the same gateway configuration and the same bindings on every
+platform. On Google Cloud, the management role of every container carries the load balancer
+permissions a link needs, linked or not, so adding a link never needs a setup update.
 
 ### Limits
 
@@ -142,6 +143,8 @@ These limits apply on Google Cloud:
   other containers with the reason.
 - The load balancer forwards the declared ports unchanged, so one machine runs at most one
   replica of a linked container.
+- A protected (signed) deployment refuses links: its management role does not create the
+  load balancer and firewall rule a link needs.
 - Removing the last link stops the gateway from reaching the container on the next heartbeat.
   The idle internal load balancer stays until the container is replaced.
 
