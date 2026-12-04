@@ -1027,6 +1027,20 @@ async fn stack_import_as(
         if !activates_setup_reservation
             && !can_accept_reimport(&existing, &stack_state, &release.id, &req)
         {
+            // The installed setup and release registered again while an update applies, with the
+            // update's release wanted: a rollback registration. It is answered as retryable, so a
+            // caller that retries gets through once the update settles. A caller's retries are
+            // bounded (a CloudFormation custom resource retries for a few minutes and then fails
+            // at its service timeout), so an apply longer than that still ends in a failed rollback.
+            if is_installed_setup_registered_while_reconciling(&existing, &release.id, &req) {
+                return AlienError::new(ErrorData::ImportedDeploymentBusy {
+                    reason: format!(
+                        "Imported deployment '{}' is reconciling; the registration retries until it settles",
+                        existing.id
+                    ),
+                })
+                .into_response();
+            }
             return AlienError::new(ErrorData::ImportedDeploymentConflict {
                     reason: format!(
                         "Imported deployment '{}' is not in a re-importable state and the payload is not idempotent",
@@ -1039,16 +1053,7 @@ async fn stack_import_as(
             // The same setup and release as the installed ones, such as a rollback registration
             // CloudFormation sends again after one that already returned the deployment: it
             // settles into an unchanged import, so it waits (a 5xx is retried) instead of failing.
-            if existing.setup_target.as_deref() == Some(req.setup_target.as_str())
-                && existing.setup_fingerprint.as_deref() == Some(req.setup_fingerprint.as_str())
-                && existing.setup_fingerprint_version == Some(req.setup_fingerprint_version)
-                && existing.current_release_id.as_deref() == Some(release.id.as_str())
-                && existing
-                    .runtime_metadata
-                    .as_ref()
-                    .is_some_and(|metadata| metadata.setup_update_authorization.is_none())
-                && is_update_or_provisioning_status(&existing.status)
-            {
+            if is_installed_setup_registered_while_reconciling(&existing, &release.id, &req) {
                 return AlienError::new(ErrorData::ImportedDeploymentBusy {
                     reason: format!(
                         "Imported deployment '{}' is reconciling; the registration retries until it settles",
@@ -1696,7 +1701,7 @@ fn is_rollback_to_installed_setup(existing: &DeploymentRecord, req: &StackImport
 /// those two setups, so any other setup change since the update (which replaces or clears the
 /// record) refuses it. The request must also deliver exactly the previous prepared stack's
 /// setup-owned resources.
-fn previous_setup_to_restore<'a>(
+pub fn previous_setup_to_restore<'a>(
     existing: &'a DeploymentRecord,
     req: &StackImportRequest,
 ) -> Option<&'a alien_core::PreviousSetup> {
@@ -1728,6 +1733,8 @@ fn previous_setup_to_restore<'a>(
     .then_some(previous)
 }
 
+/// How long a recorded previous setup stays usable for a rollback.
+///
 /// Longest a CloudFormation rollback can still be registering after the update's setup was
 /// imported: the control plane's registration window (`serviceTimeoutSeconds`, 3300s by default)
 /// with room to spare.
@@ -2195,6 +2202,24 @@ fn merge_setup_metadata(
         (_, Some(incoming)) => Some(incoming),
         (existing, None) => existing.clone(),
     }
+}
+
+/// The registration is the installed setup and release while the deployment is applying an
+/// update or provisioning, with no setup update authorized.
+fn is_installed_setup_registered_while_reconciling(
+    existing: &DeploymentRecord,
+    release_id: &str,
+    req: &StackImportRequest,
+) -> bool {
+    existing.setup_target.as_deref() == Some(req.setup_target.as_str())
+        && existing.setup_fingerprint.as_deref() == Some(req.setup_fingerprint.as_str())
+        && existing.setup_fingerprint_version == Some(req.setup_fingerprint_version)
+        && existing.current_release_id.as_deref() == Some(release_id)
+        && existing
+            .runtime_metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.setup_update_authorization.is_none())
+        && is_update_or_provisioning_status(&existing.status)
 }
 
 fn can_accept_reimport(
@@ -3005,7 +3030,10 @@ fn validate_reserved_setup_management(
     Ok(())
 }
 
-fn validate_import_handoff(req: &StackImportRequest, stack: &Stack) -> crate::error::Result<()> {
+fn validate_import_handoff(
+    req: &StackImportRequest,
+    stack: &Stack,
+) -> crate::error::Result<()> {
     let delivered: std::collections::HashSet<&str> = req
         .resources
         .iter()
