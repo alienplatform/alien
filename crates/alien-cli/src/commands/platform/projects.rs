@@ -733,6 +733,8 @@ mod tests {
     use axum::{extract::Query, http::StatusCode, routing::delete, Json, Router};
     use std::collections::HashMap;
 
+    /// `--yes` deletes without asking; an interactive run asks and honours the answer; a
+    /// `--json` or terminal-less run without `--yes` is refused without prompting.
     #[test]
     fn project_deletion_requires_confirmation() {
         let never_prompt = |_: &str, _: bool| -> Result<bool> { panic!("must not prompt") };
