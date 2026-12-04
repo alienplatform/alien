@@ -1135,16 +1135,21 @@ impl GcpAgentPlatformTemplateController {
 
         // The owner republishes the gateway configuration on every heartbeat, as on Azure: an
         // internet sandbox added later, for example in a setup rerun that keeps this one serving,
-        // must reach the gateway's audiences although no update reaches the owner. Only the owner
-        // writes the configuration, and an unchanged one writes nothing. A desired stack without
-        // the gateway is a deployment being torn down: there is nothing to publish to.
-        if uses_gateway_path(config)
-            && alien_core::sandbox_egress::has_sandbox_gateway(ctx.desired_stack)
-            && matches!(
-                self.egress_gateway,
-                Some(alien_core::bindings::SandboxEgressBinding::Gateway(_))
-            )
-        {
+        // must reach the gateway's audiences although no update reaches the owner, and a linked
+        // Container's load balancer address can arrive after this sandbox is Running (links are
+        // not dependencies), and a link added or removed in an update must reach both the binding
+        // and the configuration. It runs before the template check, so the heartbeat that finds
+        // the template unreadable or drifted still publishes the change. Only the owner writes the
+        // configuration, and an unchanged one writes nothing. A desired stack without the gateway
+        // is a deployment being torn down: there is nothing to publish to, and its Network may
+        // already be gone from the stack.
+        if let (true, Some(alien_core::bindings::SandboxEgressBinding::Gateway(gateway))) = (
+            uses_gateway_path(config)
+                && alien_core::sandbox_egress::has_sandbox_gateway(ctx.desired_stack),
+            self.egress_gateway.as_mut(),
+        ) {
+            gateway.links =
+                alien_core::sandbox_links::cluster_link_bindings(ctx.desired_stack, config);
             super::gcp_egress::publish_config(
                 ctx,
                 self.egress_gateway.as_ref(),
@@ -1835,6 +1840,224 @@ mod tests {
             .await
             .expect("create runs to a steady state");
         assert_eq!(executor.status(), ResourceStatus::Running);
+    }
+
+    /// An `internet` sandbox's gateway learns a linked container on the heartbeat: no address
+    /// yet publishes nothing, an address outside the workload subnet is never published, an
+    /// address inside it is, and removing the link removes it again. The sandbox's commands get
+    /// the link's binding throughout.
+    #[cfg(feature = "local")]
+    #[tokio::test]
+    async fn a_linked_container_reaches_the_gateway_once_it_has_a_load_balancer_address() {
+        use crate::core::ResourceController as _;
+        use crate::network::GcpNetworkController;
+        use crate::vault::LocalVaultController;
+        use alien_bindings::{providers::vault::LocalVault, Vault as _};
+        use alien_core::{Container, ContainerCode, Network, NetworkSettings, Vault};
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = LocalVault::new("secrets".into(), dir.path().into());
+        let key = crate::sandbox::egress::create_signing_key(&vault)
+            .await
+            .unwrap();
+        let stored = || async {
+            vault
+                .get_secret(crate::sandbox::egress::GATEWAY_CONFIG)
+                .await
+                .ok()
+                .map(|value| serde_json::from_str::<serde_json::Value>(&value).unwrap())
+        };
+        let api = Container::new("api".into())
+            .code(ContainerCode::Image {
+                image: "api".into(),
+            })
+            .cpu(alien_core::ResourceSpec {
+                min: "1".into(),
+                desired: "1".into(),
+            })
+            .memory(alien_core::ResourceSpec {
+                min: "1Gi".into(),
+                desired: "1Gi".into(),
+            })
+            .permissions("execution".into())
+            .port(8080)
+            .build();
+        let sandbox = Sandbox::new("agent-sbx".into())
+            .link(&api)
+            .code(SandboxCode::Image {
+                image: "ubuntu:24.04".into(),
+                bundled_from: None,
+            })
+            .egress(SandboxEgress::Internet)
+            .lifecycle(SandboxLifecyclePolicy::default())
+            .build();
+        let api_state = |address: Option<&str>| {
+            alien_core::StackResourceState::builder()
+                .resource_type(Container::RESOURCE_TYPE.to_string())
+                .status(ResourceStatus::Running)
+                .config(alien_core::Resource::new(api.clone()))
+                .lifecycle(alien_core::ResourceLifecycle::Live)
+                .outputs(alien_core::ResourceOutputs::new(
+                    alien_core::ContainerOutputs {
+                        name: "api".into(),
+                        status: alien_core::ContainerStatus::Running,
+                        current_replicas: 1,
+                        desired_replicas: 1,
+                        internal_dns: String::new(),
+                        public_endpoints: Default::default(),
+                        internal_urls: Default::default(),
+                        link_address: address.map(|a| a.parse().unwrap()),
+                        replicas: Vec::new(),
+                        volumes: Vec::new(),
+                        volume_backups: None,
+                    },
+                ))
+                .build()
+        };
+
+        let mut network = GcpNetworkController::mock_ready("network");
+        network.sandbox_network = Some(alien_core::import::data::GcpSandboxNetwork {
+            network_attachment: "projects/p/regions/us-central1/networkAttachments/a".into(),
+            attachment_cidr: "192.168.250.0/28".into(),
+            gateway_cidr: "192.168.251.0/27".into(),
+            gateway_ips: vec!["192.168.251.10".into(), "192.168.251.11".into()],
+            proxy_port: 3128,
+            vpc_cidrs: vec![
+                "100.64.0.0/16".into(),
+                "192.168.250.0/28".into(),
+                "192.168.251.0/27".into(),
+            ],
+        });
+        let mut controller = GcpAgentPlatformTemplateController::mock_ready("eng", "tpl1");
+        controller.egress_public_key = Some(key.clone());
+        controller.egress_replica_secret_ready = true;
+        controller.egress_ready = true;
+        controller.egress_gateway = Some(alien_core::bindings::SandboxEgressBinding::Gateway(
+            alien_core::bindings::SandboxEgressGateway {
+                container: alien_core::sandbox_egress::SANDBOX_EGRESS_GATEWAY_ID.into(),
+                audience: "test/agent-sbx".into(),
+                signing_key: alien_core::bindings::SandboxEgressSigningKey {
+                    vault: alien_core::SECRETS_VAULT_ID.into(),
+                    key: crate::sandbox::egress::SIGNING_KEY.into(),
+                },
+                kid: key.kid.clone(),
+                admin_ca_pem: None,
+                replicas: None,
+                links: Default::default(),
+            },
+        ));
+        let drifted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut m = MockAgentPlatformApi::new();
+        let template_drifted = drifted.clone();
+        m.expect_get_template().returning(move |_, id| {
+            let mut template = active_template(id);
+            if template_drifted.load(std::sync::atomic::Ordering::SeqCst) {
+                template.state = Some("FAILED".into());
+            }
+            Ok(template)
+        });
+        let mut executor = SingleControllerExecutor::builder()
+            .resource(sandbox)
+            .controller(controller)
+            .platform(Platform::Gcp)
+            .service_provider(provider_with(Arc::new(m)))
+            .with_test_dependencies()
+            .with_dependency(
+                Network::new("network".into())
+                    .settings(NetworkSettings::Create {
+                        cidr: Some("100.64.0.0/16".into()),
+                        availability_zones: 1,
+                    })
+                    .build(),
+                network,
+            )
+            .with_dependency(
+                Vault::new(alien_core::SECRETS_VAULT_ID.into()).build(),
+                LocalVaultController {
+                    vault_path: Some(dir.path().to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+            .with_stack_resource(api.clone(), alien_core::ResourceLifecycle::Live)
+            .build()
+            .await
+            .expect("executor builds");
+
+        // The load balancer does not exist yet: the configuration has no links.
+        executor.insert_saved_resource("api", api_state(None));
+        executor.step().await.expect("a Ready reconcile succeeds");
+        assert!(stored().await.unwrap().get("links").is_none());
+        let params = executor
+            .internal_state::<GcpAgentPlatformTemplateController>()
+            .unwrap()
+            .get_binding_params()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            params["egress"]["links"]["api"]["internalUrl"],
+            serde_json::json!("http://api.svc:8080"),
+            "{params}"
+        );
+
+        // An address outside the workload subnet is never published.
+        executor.insert_saved_resource("api", api_state(Some("192.168.251.20")));
+        executor.step().await.expect("a Ready reconcile succeeds");
+        assert!(stored().await.unwrap().get("links").is_none());
+
+        // The address arrives after the sandbox is Running: the next heartbeat publishes it.
+        executor.insert_saved_resource("api", api_state(Some("100.64.0.9")));
+        executor.step().await.expect("a Ready reconcile succeeds");
+        assert_eq!(
+            stored().await.unwrap()["links"],
+            serde_json::json!({"test/agent-sbx": [{
+                "id": "api", "host": "api.svc", "ports": [8080],
+                "ranges": ["100.64.0.0/16"], "addresses": ["100.64.0.9"]
+            }]})
+        );
+
+        // Removing the link removes it from the configuration and the binding, even on a
+        // heartbeat whose template check fails.
+        executor
+            .desired_resource_config_mut("agent-sbx")
+            .unwrap()
+            .downcast_mut::<Sandbox>()
+            .unwrap()
+            .gateway_links
+            .clear();
+        drifted.store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = executor
+            .step()
+            .await
+            .expect_err("a drifted template fails the heartbeat");
+        assert_eq!(error.code, "RESOURCE_DRIFT", "{error}");
+        assert!(stored().await.unwrap().get("links").is_none());
+        let params = executor
+            .internal_state::<GcpAgentPlatformTemplateController>()
+            .unwrap()
+            .get_binding_params()
+            .unwrap()
+            .unwrap();
+        let egress = params["egress"].as_object().expect("an egress binding");
+        assert!(
+            egress
+                .get("links")
+                .is_none_or(|links| links.as_object().is_some_and(|links| links.is_empty())),
+            "{params}"
+        );
+
+        // Deleting the deployment removes the gateway and the Network from the desired stack
+        // while this Frozen sandbox still heartbeats. The heartbeat must not fail on the missing
+        // Network, or the delete stops at a refresh failure.
+        drifted.store(false, std::sync::atomic::Ordering::SeqCst);
+        let before = stored().await;
+        executor.remove_desired_resource(alien_core::sandbox_egress::SANDBOX_EGRESS_GATEWAY_ID);
+        executor.remove_desired_resource("network");
+        executor.remove_desired_resource("api");
+        executor
+            .step()
+            .await
+            .expect("a Ready reconcile during teardown succeeds");
+        assert_eq!(stored().await, before);
     }
 
     /// Ready must re-report on every reconcile, not once on the way in: emitting only on entry

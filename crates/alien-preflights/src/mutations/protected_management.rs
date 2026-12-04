@@ -22,7 +22,7 @@ use crate::{
 };
 use alien_core::{
     DeploymentConfig, ManagementPermissions, PermissionSet, PermissionSetReference, Platform,
-    Queue, ResourceLifecycle, SetupManagement, Stack, StackState,
+    Queue, ResourceLifecycle, Sandbox, SetupManagement, Stack, StackState,
 };
 use alien_error::AlienError;
 use alien_permissions::generators::{aws_family, aws_passed_to_services, azure_family, gcp_family};
@@ -128,6 +128,23 @@ impl StackMutation for ProtectedManagementRefusalMutation {
                         "the queue '{id}' ends in '-rq'. On a protected GCP install management \
                          may publish to every topic that ends in '-rq' (the commands topics of \
                          workers), so a queue cannot use that ending. Rename it"
+                    ),
+                    id,
+                ));
+            }
+            // A link puts a firewall rule in front of the linked container after setup, and on a
+            // protected install only setup creates firewall rules.
+            if let Some((id, _)) = stack.resources().find(|(_, entry)| {
+                entry
+                    .config
+                    .downcast_ref::<Sandbox>()
+                    .is_some_and(|sandbox| !sandbox.gateway_links.is_empty())
+            }) {
+                return Err(refusal(
+                    format!(
+                        "the sandbox '{id}' links a service. On a protected GCP install only setup \
+                         creates firewall rules, and a link needs one in front of the linked \
+                         container. Remove the link"
                     ),
                     id,
                 ));
@@ -319,6 +336,64 @@ mod tests {
         prepared(stack, Platform::Aws, config(false, SetupManagement::Manual))
             .await
             .expect("an unprotected install keeps override");
+    }
+
+    #[tokio::test]
+    async fn a_link_is_refused_on_a_protected_gcp_install() {
+        use alien_core::{
+            Container, ContainerCode, ResourceRef, ResourceSpec, SandboxCode, SandboxEgress,
+        };
+        let stack = || {
+            let api = Container::new("api".into())
+                .code(ContainerCode::Image {
+                    image: "example.com/api:1".into(),
+                })
+                .permissions("execution".into())
+                .cpu(ResourceSpec {
+                    min: "1".into(),
+                    desired: "1".into(),
+                })
+                .memory(ResourceSpec {
+                    min: "1Gi".into(),
+                    desired: "1Gi".into(),
+                })
+                .port(8080)
+                .build();
+            let mut tools = Sandbox::new("tools".into())
+                .code(SandboxCode::Image {
+                    image: "example.com/tools:1".into(),
+                    bundled_from: None,
+                })
+                .egress(SandboxEgress::Internet)
+                .lifecycle(Default::default())
+                .build();
+            tools.gateway_links = vec![ResourceRef::new(Container::RESOURCE_TYPE, "api")];
+            Stack::new("shop".to_string())
+                .add(api, ResourceLifecycle::Live)
+                .add(tools, ResourceLifecycle::Live)
+                .build()
+        };
+        let mutation = ProtectedManagementRefusalMutation;
+        let error = mutation
+            .mutate(
+                stack(),
+                &StackState::new(Platform::Gcp),
+                &config(true, SetupManagement::Manual),
+            )
+            .await
+            .expect_err("a protected GCP install refuses a link")
+            .to_string();
+        assert!(error.contains("'tools' links a service"), "{error}");
+        for platform in [Platform::Aws, Platform::Azure] {
+            mutation
+                .mutate(
+                    stack(),
+                    &StackState::new(platform),
+                    &config(true, SetupManagement::Manual),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{platform:?} keeps links: {error}"));
+        }
     }
 
     fn inline(id: &str) -> PermissionSetReference {

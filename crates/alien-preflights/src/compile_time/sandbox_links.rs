@@ -147,16 +147,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn platforms_without_a_route_refuse_with_the_reason() {
-        let stack = stack(
+    async fn gcp_links_plan_once_the_gateway_image_serves_them() {
+        let linked = stack(
             sandbox(SandboxEgress::Internet, &[&api]),
             Some(LINKS_GATEWAY),
         );
-        let gcp = errors(&stack, Platform::Gcp).await;
-        assert!(
-            gcp[0].contains("not available on Google Cloud yet"),
-            "{gcp:?}"
+        assert!(errors(&linked, Platform::Gcp).await.is_empty());
+        let older = stack(
+            sandbox(SandboxEgress::Internet, &[&api]),
+            Some(PRE_LINKS_GATEWAY),
         );
+        let refused = errors(&older, Platform::Gcp).await;
+        assert!(refused[0].contains("cannot enforce links"), "{refused:?}");
     }
 
     #[tokio::test]
@@ -190,7 +192,12 @@ mod tests {
     async fn the_released_gateway_image_plans_links() {
         // No gateway Container yet: planning reads the pinned image, which reads links.
         let stack = stack(sandbox(SandboxEgress::Internet, &[&api]), None);
-        for platform in [Platform::Aws, Platform::Kubernetes, Platform::Azure] {
+        for platform in [
+            Platform::Aws,
+            Platform::Kubernetes,
+            Platform::Azure,
+            Platform::Gcp,
+        ] {
             let errors = errors(&stack, platform).await;
             assert!(errors.is_empty(), "{platform}: {errors:?}");
         }

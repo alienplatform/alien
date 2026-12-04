@@ -94,12 +94,16 @@ commands do not receive their bindings.
 | Kubernetes | supported | The Service's cluster name, within the cluster's Service range. The gateway's NetworkPolicy opens only the linked pods and ports. |
 | AWS | supported | The container's overlay name `<id>.svc`, within the compute cluster's overlay range. Only the gateway gets a path to the linked container's ports. |
 | Local (`alien dev`) | supported | `<id>.svc` on the local deployment network (see below). |
-| Google Cloud | not available yet | Planning refuses links with this reason. |
+| Google Cloud | supported | The linked container gets an internal passthrough load balancer with a static address in the deployment's workload subnet, and the gateway reaches the service at that one address. A firewall rule admits the gateway's subnet and Google's health checks to the linked ports. |
 | Azure | supported | The linked container gets an internal load balancer with a static private address in the deployment's private subnet, and the gateway reaches the service at that one address. |
 
 Planning also refuses links while the deployment installs a gateway image that predates them.
-Stacks without links are unchanged on every platform: the same templates, the same gateway
-configuration and the same bindings.
+Stacks without links keep the same gateway configuration and the same bindings on every
+platform. On Google Cloud, the management role of every container carries the load balancer
+permissions a link needs, linked or not, so on an install set up with this version or later the
+linked container needs no new permission. On Google Cloud and Azure, setup owns every sandbox and
+a link is part of the sandbox's declaration, so a release that adds or removes a link asks for a
+setup update first.
 
 ### Limits
 
@@ -112,12 +116,22 @@ configuration and the same bindings.
   needs, and the deployment keeps its current release.
 - On a compute cluster whose control plane predates links, updating the egress gateway with
   links fails until the cluster is updated, instead of running the gateway without them.
+- On Google Cloud, a linked container waits until the machines it runs on support internal load
+  balancer targets, and its status says so; machines pick that support up when they update.
+- On Google Cloud, a linked container's ports are the machine's own ports, so it cannot declare
+  ports the machine serves itself (22, 15556 and 17080); the compute cluster refuses the container
+  with the reason.
 
 ### Removing a link
 
 Removing a link from the stack removes it from the gateway's configuration on the next
-heartbeat. New connections to the service are refused from then on, and tunnels already open
-to it are closed by the gateway's periodic check, within about 30 seconds.
+heartbeat of the sandbox that publishes that configuration, once the release that removes it is
+deployed (on Google Cloud and Azure, after its setup update). The gateway re-reads its
+configuration every 60 seconds; from then on it refuses new connections to the service, and its
+periodic check closes tunnels already open to it within about 30 seconds. While that sandbox's
+refresh or update has failed it publishes nothing, so the removal takes effect once that
+sandbox is updated or retried. A gateway that cannot read or apply its configuration keeps the
+last one it applied for up to 10 minutes, then refuses all connections.
 
 ### Azure
 
@@ -127,11 +141,28 @@ These limits apply on Azure:
   through one host port. Planning refuses other containers with the reason.
 - Adding a link to a running container rolls its replicas onto one shared host port, then
   creates the load balancer.
-- Removing the last link stops the gateway from reaching the container on the next heartbeat.
+- Removing the last link stops the gateway from reaching the container as described in
+  Removing a link.
   The idle internal load balancer stays until the container is replaced.
 - Inside the deployment's own virtual network, the linked container's host port is reachable
   like that of any load-balanced container. Deployments with internet sandboxes refuse
   virtual network peering, and sandboxes reach the container only through the gateway.
+
+### Google Cloud
+
+These limits apply on Google Cloud:
+
+- A linked container has no public endpoint and at most 5 ports: its replicas join one load
+  balancer, and the internal load balancer forwards each declared port itself. Planning refuses
+  other containers with the reason.
+- The load balancer forwards the declared ports unchanged, so one machine runs at most one
+  replica of a linked container.
+- A protected (signed) deployment refuses links: only its setup creates firewall rules, and a
+  link needs one in front of the linked container.
+- Removing the last link stops the gateway from reaching the container as described in
+  Removing a link.
+  The idle internal load balancer and its firewall rule stay until the container is replaced
+  or deleted.
 
 ### Local development
 
