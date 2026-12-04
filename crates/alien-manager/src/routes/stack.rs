@@ -1735,7 +1735,8 @@ fn previous_setup_to_restore<'a>(
 /// Accepted limit: a stack whose later resources take longer than this between the registration
 /// and the rollback falls back to the old refusal. Its recovery is `continue-update-rollback`
 /// with the registration skipped (see the CloudFormation setup update runbook).
-const PREVIOUS_SETUP_WINDOW: chrono::Duration = chrono::Duration::hours(2);
+/// How long a recorded previous setup stays usable for a rollback.
+pub const PREVIOUS_SETUP_WINDOW: chrono::Duration = chrono::Duration::hours(2);
 
 fn previous_setup_is_fresh(previous: &alien_core::PreviousSetup) -> bool {
     chrono::Utc::now() - previous.recorded_at <= PREVIOUS_SETUP_WINDOW
