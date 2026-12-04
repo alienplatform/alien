@@ -118,6 +118,9 @@ setup update first.
   links fails until the cluster is updated, instead of running the gateway without them.
 - On Google Cloud, a linked container waits until the machines it runs on support internal load
   balancer targets, and its status says so; machines pick that support up when they update.
+- On Google Cloud, a linked container's ports are the machine's own ports, so it cannot declare
+  ports the machine serves itself (22, 15556 and 17080); the compute cluster refuses the container
+  with the reason.
 
 ### Removing a link
 
