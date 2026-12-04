@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 const GCP_CUSTOM_ROLE_ID_MAX_LEN: usize = 64;
 const CUSTOM_ROLE_NAMESPACE_MAX_LEN: usize = 18;
 const ROLE_ID_HASH_LEN: usize = 8;
+/// Google Cloud rejects a custom role whose description is longer.
+pub const GCP_CUSTOM_ROLE_DESCRIPTION_MAX_BYTES: usize = 300;
 
 /// GCP IAM binding condition.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -929,6 +931,20 @@ fn custom_role_title(
     role_title(deployment_name, &title)
 }
 
+/// The opening of a custom role description that names the deployment.
+pub fn custom_role_description_lead(deployment_name: &str) -> String {
+    format!("Used by {deployment_name}. ")
+}
+
+/// The ending of every custom role description, which
+/// [`custom_role_description_names_prefix`] reads back.
+pub fn custom_role_description_ending(resource_prefix: &str) -> String {
+    format!(". Resource prefix: {resource_prefix}.")
+}
+
+/// `Used by <deployment>. <description>. Resource prefix: <prefix>.`, fitted to
+/// [`GCP_CUSTOM_ROLE_DESCRIPTION_MAX_BYTES`]: past it the deployment name goes, and past it
+/// without the name the description is cut. The ending always stays.
 fn custom_role_description(
     permission_set: &PermissionSet,
     context: &PermissionContext,
@@ -937,12 +953,29 @@ fn custom_role_description(
     let stack_prefix = context.stack_prefix.as_deref().unwrap_or("unknown");
     let description = entry_description(entry_description_override, &permission_set.description);
     let description = description.trim_end_matches('.');
-    match context.deployment_name.as_deref() {
+    let lead = match context.deployment_name.as_deref() {
         Some(deployment_name) if !deployment_name.trim().is_empty() => {
-            format!("Used by {deployment_name}. {description}. Resource prefix: {stack_prefix}.")
+            custom_role_description_lead(deployment_name)
         }
-        _ => format!("{description}. Resource prefix: {stack_prefix}."),
+        _ => String::new(),
+    };
+    let ending = custom_role_description_ending(stack_prefix);
+    let full = format!("{lead}{description}{ending}");
+    // A `${...}` reference is only known when Terraform applies the module, so the module
+    // fits its description then.
+    if full.len() <= GCP_CUSTOM_ROLE_DESCRIPTION_MAX_BYTES
+        || lead.contains("${")
+        || ending.contains("${")
+    {
+        return full;
     }
+    let mut end = description
+        .len()
+        .min(GCP_CUSTOM_ROLE_DESCRIPTION_MAX_BYTES.saturating_sub(ending.len()));
+    while !description.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{ending}", &description[..end])
 }
 
 fn role_title(deployment_name: Option<&str>, title: &str) -> String {

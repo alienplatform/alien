@@ -666,7 +666,7 @@ resource "google_project_iam_custom_role" "gcp_role_sandbox_templates" {
   project     = var.gcp_project
   role_id     = format("role_%s_sandbox_templates", local.gcp_custom_role_prefix)
   title       = "${local.deployment_name}: Sandbox templates"
-  description = "Used by ${local.deployment_name}. Allows creating, reading and deleting environment templates, which set a sandbox's image and internet access, under the selected reasoning engine. Resource prefix: ${local.resource_prefix}."
+  description = length(local.deployment_name) + length(local.resource_prefix) <= 125 ? "Used by ${local.deployment_name}. Allows creating, reading and deleting environment templates, which set a sandbox's image and internet access, under the selected reasoning engine. Resource prefix: ${local.resource_prefix}." : "Allows creating, reading and deleting environment templates, which set a sandbox's image and internet access, under the selected reasoning engine. Resource prefix: ${local.resource_prefix}."
   stage       = "GA"
   permissions = [
     "aiplatform.sandboxEnvironmentTemplates.create",
@@ -1373,7 +1373,7 @@ resource "google_project_iam_custom_role" "gcp_role_container_provision_inspect_
   project     = var.gcp_project
   role_id     = format("role_%s_container_provision_inspect_clo_810962d4", local.gcp_custom_role_prefix)
   title       = "${local.deployment_name}: Container provision - Inspect Cloud Networking 73c"
-  description = "Used by ${local.deployment_name}. Allows creating container infrastructure (load balancers, volumes, certificates). Derived from AwsContainerController, GcpContainerController, AzureContainerController API calls. Resource prefix: ${local.resource_prefix}."
+  description = length(local.deployment_name) + length(local.resource_prefix) <= 93 ? "Used by ${local.deployment_name}. Allows creating container infrastructure (load balancers, volumes, certificates). Derived from AwsContainerController, GcpContainerController, AzureContainerController API calls. Resource prefix: ${local.resource_prefix}." : "Allows creating container infrastructure (load balancers, volumes, certificates). Derived from AwsContainerController, GcpContainerController, AzureContainerController API calls. Resource prefix: ${local.resource_prefix}."
   stage       = "GA"
   permissions = [
     "compute.backendServices.create",
@@ -1420,7 +1420,7 @@ resource "google_project_iam_custom_role" "gcp_role_container_provision_inspect_
   project     = var.gcp_project
   role_id     = format("role_%s_container_provision_inspect_clo_57427f21", local.gcp_custom_role_prefix)
   title       = "${local.deployment_name}: Container provision - Inspect Cloud Networking 13f"
-  description = "Used by ${local.deployment_name}. Allows creating container infrastructure (load balancers, volumes, certificates). Derived from AwsContainerController, GcpContainerController, AzureContainerController API calls. Resource prefix: ${local.resource_prefix}."
+  description = length(local.deployment_name) + length(local.resource_prefix) <= 93 ? "Used by ${local.deployment_name}. Allows creating container infrastructure (load balancers, volumes, certificates). Derived from AwsContainerController, GcpContainerController, AzureContainerController API calls. Resource prefix: ${local.resource_prefix}." : "Allows creating container infrastructure (load balancers, volumes, certificates). Derived from AwsContainerController, GcpContainerController, AzureContainerController API calls. Resource prefix: ${local.resource_prefix}."
   stage       = "GA"
   permissions = [
     "compute.disks.create",
@@ -1436,7 +1436,7 @@ resource "google_project_iam_custom_role" "gcp_role_container_provision_inspect_
   project     = var.gcp_project
   role_id     = format("role_%s_container_provision_inspect_clo_931128e1", local.gcp_custom_role_prefix)
   title       = "${local.deployment_name}: Container provision - Inspect Cloud Networking Ff6"
-  description = "Used by ${local.deployment_name}. Allows creating container infrastructure (load balancers, volumes, certificates). Derived from AwsContainerController, GcpContainerController, AzureContainerController API calls. Resource prefix: ${local.resource_prefix}."
+  description = length(local.deployment_name) + length(local.resource_prefix) <= 93 ? "Used by ${local.deployment_name}. Allows creating container infrastructure (load balancers, volumes, certificates). Derived from AwsContainerController, GcpContainerController, AzureContainerController API calls. Resource prefix: ${local.resource_prefix}." : "Allows creating container infrastructure (load balancers, volumes, certificates). Derived from AwsContainerController, GcpContainerController, AzureContainerController API calls. Resource prefix: ${local.resource_prefix}."
   stage       = "GA"
   permissions = [
     "compute.disks.addResourcePolicies",
@@ -1543,7 +1543,7 @@ resource "google_project_iam_custom_role" "gcp_role_register_sandbox_private_end
   project     = var.gcp_project
   role_id     = format("role_%s_register_sandbox_private_endpoint", local.gcp_custom_role_prefix)
   title       = "${local.deployment_name}: Register Sandbox Private Endpoint"
-  description = "Used by ${local.deployment_name}. Project-wide: list engines; get, list network attachments; create, get, list, delete sandboxes (no execute); use networks and subnets; get operations; create, delete Service Directory services. Resource prefix: ${local.resource_prefix}."
+  description = length(local.deployment_name) + length(local.resource_prefix) <= 57 ? "Used by ${local.deployment_name}. Project-wide: list engines; get, list network attachments; create, get, list, delete sandboxes (no execute); use networks, subnets; get operations; create Service Directory namespaces and services, delete services. Resource prefix: ${local.resource_prefix}." : "Project-wide: list engines; get, list network attachments; create, get, list, delete sandboxes (no execute); use networks, subnets; get operations; create Service Directory namespaces and services, delete services. Resource prefix: ${local.resource_prefix}."
   stage       = "GA"
   permissions = [
     "aiplatform.reasoningEngines.list",
@@ -1556,6 +1556,7 @@ resource "google_project_iam_custom_role" "gcp_role_register_sandbox_private_end
     "compute.networks.use",
     "compute.regionOperations.get",
     "compute.subnetworks.use",
+    "servicedirectory.namespaces.create",
     "servicedirectory.services.create",
     "servicedirectory.services.delete"
   ]

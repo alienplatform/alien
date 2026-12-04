@@ -3684,7 +3684,8 @@ fn variables_body(
 }
 
 const DEPLOYMENT_NAME_MIN_LEN: usize = 2;
-const DEPLOYMENT_NAME_MAX_LEN: usize = 100;
+pub(crate) const DEPLOYMENT_NAME_MAX_LEN: usize = 100;
+pub(crate) const RESOURCE_PREFIX_MAX_LEN: usize = 40;
 /// Names with this prefix are reserved and rejected at registration.
 const DEPLOYMENT_NAME_RESERVED_PREFIX: &str = "ag-";
 /// Used when neither the display name nor the stack id yields a valid name.
@@ -3838,16 +3839,16 @@ fn resource_prefix_variable_block() -> Block {
             [
                 attr(
                     "condition",
-                    expr::raw(
-                        "var.resource_prefix == \"\" || (can(regex(\"^[a-z][a-z0-9-]{1,38}[a-z0-9]$\", var.resource_prefix)) && length(regexall(\"--\", var.resource_prefix)) == 0)",
-                    ),
+                    expr::raw(format!(
+                        "var.resource_prefix == \"\" || (can(regex(\"^[a-z][a-z0-9-]{{1,{}}}[a-z0-9]$\", var.resource_prefix)) && length(regexall(\"--\", var.resource_prefix)) == 0)",
+                        RESOURCE_PREFIX_MAX_LEN - 2
+                    )),
                 ),
                 attr(
                     "error_message",
-                    Expression::String(
-                        "resource_prefix must be 3-40 characters: lowercase letters, numbers, and hyphens; start with a letter; end with a letter or number; and not contain consecutive hyphens."
-                            .to_string(),
-                    ),
+                    Expression::String(format!(
+                        "resource_prefix must be 3-{RESOURCE_PREFIX_MAX_LEN} characters: lowercase letters, numbers, and hyphens; start with a letter; end with a letter or number; and not contain consecutive hyphens."
+                    )),
                 ),
             ],
         )),

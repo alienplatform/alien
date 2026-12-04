@@ -317,13 +317,21 @@ where
 /// `local.resource_prefix` set to `resource_prefix`. Ties a name setup
 /// computes in HCL to the Rust function that derives the same name.
 pub fn evaluate_with_prefix(resource_prefix: &str, expression: &hcl::Expression) -> String {
+    evaluate_with_locals(&[("resource_prefix", resource_prefix)], expression)
+}
+
+/// What `terraform console` evaluates `expression` to, with each `(name, value)`
+/// in `locals` set as `local.<name>`.
+pub fn evaluate_with_locals(locals: &[(&str, &str)], expression: &hcl::Expression) -> String {
     let dir = tempfile::tempdir().unwrap();
     let expression = hcl::format::to_string(expression).unwrap();
+    let locals: String = locals
+        .iter()
+        .map(|(name, value)| format!("  {name} = \"{value}\"\n"))
+        .collect();
     fs::write(
         dir.path().join("main.tf"),
-        format!(
-            "locals {{\n  resource_prefix = \"{resource_prefix}\"\n  value = {expression}\n}}\n"
-        ),
+        format!("locals {{\n{locals}  value = {expression}\n}}\n"),
     )
     .unwrap();
     let mut console = Command::new("terraform")
