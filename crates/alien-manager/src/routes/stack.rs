@@ -1028,7 +1028,10 @@ async fn stack_import_as(
             && !can_accept_reimport(&existing, &stack_state, &release.id, &req)
         {
             // The installed setup and release registered again while an update applies, with the
-            // update's release wanted: a rollback registration. It waits (a 5xx is retried).
+            // update's release wanted: a rollback registration. It is answered as retryable, so a
+            // caller that retries gets through once the update settles. A caller's retries are
+            // bounded (a CloudFormation custom resource retries for a few minutes and then fails
+            // at its service timeout), so an apply longer than that still ends in a failed rollback.
             if is_installed_setup_registered_while_reconciling(&existing, &release.id, &req) {
                 return AlienError::new(ErrorData::ImportedDeploymentBusy {
                     reason: format!(
@@ -1698,7 +1701,7 @@ fn is_rollback_to_installed_setup(existing: &DeploymentRecord, req: &StackImport
 /// those two setups, so any other setup change since the update (which replaces or clears the
 /// record) refuses it. The request must also deliver exactly the previous prepared stack's
 /// setup-owned resources.
-fn previous_setup_to_restore<'a>(
+pub fn previous_setup_to_restore<'a>(
     existing: &'a DeploymentRecord,
     req: &StackImportRequest,
 ) -> Option<&'a alien_core::PreviousSetup> {
@@ -1730,6 +1733,8 @@ fn previous_setup_to_restore<'a>(
     .then_some(previous)
 }
 
+/// How long a recorded previous setup stays usable for a rollback.
+///
 /// Longest a CloudFormation rollback can still be registering after the update's setup was
 /// imported: the control plane's registration window (`serviceTimeoutSeconds`, 3300s by default)
 /// with room to spare.
@@ -1737,8 +1742,7 @@ fn previous_setup_to_restore<'a>(
 /// Accepted limit: a stack whose later resources take longer than this between the registration
 /// and the rollback falls back to the old refusal. Its recovery is `continue-update-rollback`
 /// with the registration skipped (see the CloudFormation setup update runbook).
-/// How long a recorded previous setup stays usable for a rollback.
-pub const PREVIOUS_SETUP_WINDOW: chrono::Duration = chrono::Duration::hours(2);
+const PREVIOUS_SETUP_WINDOW: chrono::Duration = chrono::Duration::hours(2);
 
 fn previous_setup_is_fresh(previous: &alien_core::PreviousSetup) -> bool {
     chrono::Utc::now() - previous.recorded_at <= PREVIOUS_SETUP_WINDOW
@@ -3026,7 +3030,7 @@ fn validate_reserved_setup_management(
     Ok(())
 }
 
-pub fn validate_import_handoff(
+fn validate_import_handoff(
     req: &StackImportRequest,
     stack: &Stack,
 ) -> crate::error::Result<()> {
