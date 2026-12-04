@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use alien_client_core::{runtime_credentials::RuntimeCapability, ErrorData as ClientError};
-use alien_core::{commands_types::CommandTargetType, ENV_ALIEN_DEPLOYMENT_ID};
+use alien_core::commands_types::CommandTargetType;
 use alien_error::{AlienError, Context, ContextError, IntoAlienError};
 use k8s_openapi::{
     api::core::v1::{PodSpec, Secret, SecretVolumeSource, Volume, VolumeMount},
@@ -15,6 +15,7 @@ use serde_json::json;
 use crate::{
     core::{kubernetes_cleanup_resource_labels, ResourceControllerContext},
     error::{ErrorData, Result},
+    registry_pull::deployment_id,
 };
 
 pub(crate) const DIRECTORY: &str = "/var/run/alien-runtime";
@@ -25,35 +26,6 @@ fn invalid(resource_id: &str, message: &str) -> AlienError<ErrorData> {
         resource_id: Some(resource_id.to_owned()),
         message: message.to_owned(),
     })
-}
-
-pub(crate) fn deployment_id<'a>(
-    ctx: &'a ResourceControllerContext<'_>,
-    resource_id: &str,
-) -> Result<&'a str> {
-    let mut ids = ctx
-        .deployment_config
-        .environment_variables
-        .variables
-        .iter()
-        .filter(|variable| variable.name == ENV_ALIEN_DEPLOYMENT_ID);
-    let id = ids.next().ok_or_else(|| {
-        invalid(
-            resource_id,
-            "Runtime authority requires a deployment identity",
-        )
-    })?;
-    if ids.next().is_some()
-        || id.target_resources.is_some()
-        || id.value.is_empty()
-        || id.var_type != alien_core::EnvironmentVariableType::Plain
-    {
-        return Err(invalid(
-            resource_id,
-            "Runtime deployment identity must be unique, plain and untargeted",
-        ));
-    }
-    Ok(&id.value)
 }
 
 /// Acquire new leaves, write them, then publish the exact written command leaf
@@ -523,7 +495,9 @@ mod tests {
 
     use std::sync::{Arc, Mutex};
 
-    use alien_core::{EnvironmentVariable, EnvironmentVariableType, Resource, Vault};
+    use alien_core::{
+        EnvironmentVariable, EnvironmentVariableType, Resource, Vault, ENV_ALIEN_DEPLOYMENT_ID,
+    };
     use alien_k8s_clients::secrets::{MockSecretsApi, SecretsApi};
     use chrono::{Duration, Utc};
 

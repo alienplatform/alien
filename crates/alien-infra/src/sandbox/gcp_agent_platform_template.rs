@@ -323,17 +323,15 @@ async fn copy_image_into_own_project(
         return Ok(());
     };
     let (path, reference) = (path.to_string(), reference.to_string());
-    let (Some(manager_url), Some(token)) = (
-        ctx.deployment_config.manager_url.as_deref(),
-        ctx.deployment_config.deployment_token.as_deref(),
-    ) else {
+    let Some(manager_url) = ctx.deployment_config.manager_url.as_deref() else {
         return Err(AlienError::new(ErrorData::ResourceConfigInvalid {
-            message: "the sandbox image is in the manager's registry, and the deployment has no \
-                      manager token to copy it with"
+            message: "the sandbox image is in the manager's registry, and the deployment names \
+                      no manager to copy it from"
                 .to_string(),
             resource_id: Some(sandbox_id.to_string()),
         }));
     };
+    let token = crate::registry_pull::pull_credential(ctx, sandbox_id).await?;
     let repository =
         alien_core::gar_repository::sandbox_image_repository(ctx.resource_prefix, sandbox_id)
             .ok_or_else(|| {
@@ -369,7 +367,7 @@ async fn copy_image_into_own_project(
     let source = CopySource {
         base_url: manager_url,
         repository: &path,
-        token,
+        token: &token,
     };
     // The service override lets tests point the registry host at a local server.
     let destination_base = gcp_config.get_service_endpoint(
@@ -2798,10 +2796,15 @@ mod tests {
 
         /// The manager serves the image by name; Artifact Registry accepts every write.
         fn serve_source(source: &MockServer, body: &str) {
+            serve_source_to(source, body, "test-deployment-token");
+        }
+
+        /// The manager serves the image by name to a caller presenting `bearer`.
+        fn serve_source_to(source: &MockServer, body: &str, bearer: &str) {
             source.mock(|w, t| {
                 w.method(GET)
                     .path("/v2/vendor/artifacts-prj-abc/prj_abc/agent/manifests/v1")
-                    .header("authorization", "Bearer test-deployment-token");
+                    .header("authorization", format!("Bearer {bearer}"));
                 t.status(200)
                     .header("content-type", "application/vnd.oci.image.manifest.v1+json")
                     .body(body);
@@ -2809,9 +2812,11 @@ mod tests {
             // The copy then reads the manifest again by the digest it resolved.
             let by_digest = digest_of(body.as_bytes());
             source.mock(|w, t| {
-                w.method(GET).path(format!(
-                    "/v2/vendor/artifacts-prj-abc/prj_abc/agent/manifests/{by_digest}"
-                ));
+                w.method(GET)
+                    .path(format!(
+                        "/v2/vendor/artifacts-prj-abc/prj_abc/agent/manifests/{by_digest}"
+                    ))
+                    .header("authorization", format!("Bearer {bearer}"));
                 t.status(200)
                     .header("content-type", "application/vnd.oci.image.manifest.v1+json")
                     .body(body);
@@ -2819,9 +2824,11 @@ mod tests {
             for blob in [CONFIG, LAYER] {
                 let d = digest_of(blob);
                 source.mock(|w, t| {
-                    w.method(GET).path(format!(
-                        "/v2/vendor/artifacts-prj-abc/prj_abc/agent/blobs/{d}"
-                    ));
+                    w.method(GET)
+                        .path(format!(
+                            "/v2/vendor/artifacts-prj-abc/prj_abc/agent/blobs/{d}"
+                        ))
+                        .header("authorization", format!("Bearer {bearer}"));
                     t.status(200).body(blob);
                 });
             }
@@ -2857,6 +2864,13 @@ mod tests {
             client: Arc<MockAgentPlatformApi>,
             failure: Option<bool>,
         ) -> Arc<MockPlatformServiceProvider> {
+            Arc::new(mock_provider_reading(client, failure))
+        }
+
+        fn mock_provider_reading(
+            client: Arc<MockAgentPlatformApi>,
+            failure: Option<bool>,
+        ) -> MockPlatformServiceProvider {
             let mut registry = MockArtifactRegistryApi::new();
             registry
                 .expect_get_repository()
@@ -2885,7 +2899,7 @@ mod tests {
             provider
                 .expect_get_gcp_artifact_registry_client()
                 .returning(move |_| Ok(registry.clone()));
-            Arc::new(provider)
+            provider
         }
 
         async fn executor(
@@ -2913,6 +2927,20 @@ mod tests {
             dest: &MockServer,
             provider: Arc<MockPlatformServiceProvider>,
         ) -> SingleControllerExecutor {
+            executor_builder(authority, setup_run, image, source, dest, provider)
+                .build()
+                .await
+                .expect("executor builds")
+        }
+
+        fn executor_builder(
+            authority: alien_core::InitialSetupAuthority,
+            setup_run: bool,
+            image: &str,
+            source: &MockServer,
+            dest: &MockServer,
+            provider: Arc<MockPlatformServiceProvider>,
+        ) -> crate::core::controller_test::SingleControllerExecutorBuilder {
             let config = GcpClientConfig::mock().with_service_overrides(ServiceOverrides {
                 endpoints: std::collections::HashMap::from([(
                     "artifactregistry-docker".to_string(),
@@ -2937,9 +2965,6 @@ mod tests {
                     .build(),
                     GcpAgentPlatformEngineController::mock_ready("eng"),
                 )
-                .build()
-                .await
-                .expect("executor builds")
         }
 
         #[tokio::test]
@@ -2970,6 +2995,87 @@ mod tests {
             m.expect_list_templates()
                 .returning(|_| Ok(vec![active_template("tpl1")]));
             let mut executor = executor(SOURCE_IMAGE, &source, &dest, provider(Arc::new(m))).await;
+            executor.run_until_terminal().await.expect("create runs");
+            assert_eq!(executor.status(), ResourceStatus::Running);
+        }
+
+        /// A verified-setup install stores no deployment token. The copy reads the manager's
+        /// registry with the bounded pull credential the manager issues for this deployment.
+        #[tokio::test]
+        async fn a_deployment_without_a_token_copies_with_the_managers_pull_credential() {
+            copies_with_the_managers_pull_credential(false).await;
+        }
+
+        /// Where the manager issues runtime credentials, the copy reads with its bounded pull
+        /// credential even when the deployment also holds a deployment token.
+        #[tokio::test]
+        async fn a_deployment_with_a_token_copies_with_the_managers_pull_credential() {
+            copies_with_the_managers_pull_credential(true).await;
+        }
+
+        async fn copies_with_the_managers_pull_credential(holds_deployment_token: bool) {
+            let (body, digest) = manifest();
+            let (source, dest) = (MockServer::start(), MockServer::start());
+            serve_source_to(&source, &body, "bounded-pull-credential");
+            serve_destination(&dest);
+            let expected_image = format!(
+                "{}/test-project-123/test-agent-sbx-img/agent-sbx@{digest}",
+                dest.base_url().trim_start_matches("http://")
+            );
+            let mut m = MockAgentPlatformApi::new();
+            m.expect_create_template()
+                .withf(move |_, template| {
+                    template
+                        .custom_container_environment
+                        .as_ref()
+                        .and_then(|e| e.custom_container_spec.as_ref())
+                        .is_some_and(|s| s.image_uri == expected_image)
+                })
+                .times(1)
+                .returning(|_, _| Ok(pending_op()));
+            m.expect_get_operation().returning(|_| Ok(done_op("tpl1")));
+            m.expect_get_template()
+                .returning(|_, id| Ok(active_template(id)));
+            m.expect_list_templates()
+                .returning(|_| Ok(vec![active_template("tpl1")]));
+            let mut provider = mock_provider_reading(Arc::new(m), None);
+            provider
+                .expect_runtime_registry_pull_credential()
+                .withf(|deployment| deployment == "dep-verified")
+                .returning(|_| {
+                    Ok(Some(
+                        alien_client_core::runtime_credentials::RuntimeCapability {
+                            token: "bounded-pull-credential".into(),
+                            expires_at: chrono::Utc::now() + chrono::Duration::minutes(59),
+                        },
+                    ))
+                });
+            let mut builder = executor_builder(
+                alien_core::InitialSetupAuthority::ImportedHandoff,
+                false,
+                SOURCE_IMAGE,
+                &source,
+                &dest,
+                Arc::new(provider),
+            );
+            if !holds_deployment_token {
+                builder = builder.without_deployment_token();
+            }
+            let mut executor = builder
+                .runtime_identity_audience(source.base_url())
+                .environment_variables(alien_core::EnvironmentVariablesSnapshot {
+                    variables: vec![alien_core::EnvironmentVariable {
+                        name: alien_core::ENV_ALIEN_DEPLOYMENT_ID.into(),
+                        value: "dep-verified".into(),
+                        var_type: alien_core::EnvironmentVariableType::Plain,
+                        target_resources: None,
+                    }],
+                    hash: String::new(),
+                    created_at: String::new(),
+                })
+                .build()
+                .await
+                .expect("executor builds");
             executor.run_until_terminal().await.expect("create runs");
             assert_eq!(executor.status(), ResourceStatus::Running);
         }

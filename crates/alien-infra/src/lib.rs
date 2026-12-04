@@ -74,6 +74,8 @@ mod kubernetes_public_endpoint;
 mod kubernetes_registry;
 #[cfg(feature = "kubernetes")]
 mod kubernetes_runtime_credentials;
+#[cfg(any(feature = "kubernetes", feature = "gcp"))]
+mod registry_pull;
 #[cfg(feature = "kubernetes")]
 pub use kubernetes_runtime_credentials::refresh_installed_credentials;
 #[cfg(feature = "kubernetes")]

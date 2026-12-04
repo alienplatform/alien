@@ -283,7 +283,7 @@ impl KubernetesDaemonController {
             _ => None,
         };
         let image_pull_secret_name = if let Some(image) = proxy_image {
-            let token = crate::kubernetes_registry::pull_credential(ctx, &config.id).await?;
+            let token = crate::registry_pull::pull_credential(ctx, &config.id).await?;
             let secret_name = registry_secret_name.clone();
             let secrets_client = ctx
                 .service_provider
@@ -768,7 +768,7 @@ impl KubernetesDaemonController {
             _ => None,
         };
         let image_pull_secret_name = if let Some(image) = proxy_image {
-            let token = crate::kubernetes_registry::pull_credential(ctx, &config.id).await?;
+            let token = crate::registry_pull::pull_credential(ctx, &config.id).await?;
             let secret_name = registry_secret_name.clone();
             let secrets_client = ctx
                 .service_provider

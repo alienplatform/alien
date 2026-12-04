@@ -34,8 +34,9 @@ const OTHER_WORKSPACE_REPO: &str = "artifacts/default-prj_b";
 
 /// Tokens name their subject: `key.<ws>` is a workspace API key, `member.<ws>` a workspace member
 /// user, `viewer.<ws>.<project>` a project viewer (what a telemetry query token carries),
-/// `dev.<ws>.<project>` a project developer and `deploy.<ws>.<project>.<deployment>` a deployment
-/// token.
+/// `dev.<ws>.<project>` a project developer, `deploy.<ws>.<project>.<deployment>` a deployment
+/// token and `pull.<ws>.<project>.<deployment>` the registry pull credential the manager issues for
+/// a deployment.
 struct TwoWorkspaceValidator;
 
 #[async_trait]
@@ -83,6 +84,14 @@ impl AuthValidator for TwoWorkspaceValidator {
                     deployment_id: deployment.to_string(),
                 },
                 Role::DeploymentManager,
+            ),
+            ["pull", _, project, deployment] => (
+                service_account,
+                Scope::Deployment {
+                    project_id: project.to_string(),
+                    deployment_id: deployment.to_string(),
+                },
+                Role::RegistryPull,
             ),
             _ => return Ok(None),
         };
@@ -429,6 +438,29 @@ async fn own_workspace_image_access_reaches_upstream() {
     }
     for (method, target) in push_requests(OWN_REPO) {
         assert_denied(&setup, method, &target, deployment).await;
+    }
+}
+
+/// A deployment's registry pull credential reads its own project's images and nothing its
+/// deployment token could not: no sibling project, no project its release does not name, no other
+/// workspace, and no push.
+#[tokio::test]
+async fn deployment_pull_credential_reads_only_what_its_deployment_may() {
+    let setup = setup().await;
+    let pull = setup.deployment_token.replacen("deploy.", "pull.", 1);
+    for target in pull_paths(OWN_REPO) {
+        assert_forwarded(&setup, "GET", &target, &pull).await;
+        assert_forwarded(&setup, "HEAD", &target, &pull).await;
+    }
+    for target in pull_paths(SIBLING_REPO)
+        .into_iter()
+        .chain(pull_paths(UNLISTED_REPO))
+        .chain(pull_paths(OTHER_WORKSPACE_REPO))
+    {
+        assert_denied(&setup, "GET", &target, &pull).await;
+    }
+    for (method, target) in push_requests(OWN_REPO) {
+        assert_denied(&setup, method, &target, &pull).await;
     }
 }
 

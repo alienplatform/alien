@@ -931,7 +931,7 @@ async fn ensure_image_pull_secret(
     if !image_is_from_manager(image, ctx.deployment_config.manager_url.as_deref()) {
         return Ok(None);
     }
-    let token = crate::kubernetes_registry::pull_credential(ctx, &sandbox.id).await?;
+    let token = crate::registry_pull::pull_credential(ctx, &sandbox.id).await?;
     let name = format!("{}-registry", pull_secret_workload_name(&sandbox.id));
     let secrets = ctx
         .service_provider

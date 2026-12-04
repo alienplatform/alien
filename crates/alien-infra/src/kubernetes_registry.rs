@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::{ErrorData, Result};
+use crate::registry_pull::pull_credential;
 use alien_error::{Context, ContextError, IntoAlienError};
 use k8s_openapi::api::core::v1::Secret;
 use k8s_openapi::api::core::v1::{LocalObjectReference, PodSpec};
@@ -46,42 +47,6 @@ pub(crate) async fn refresh_pull_secret(
         false,
     )
     .await
-}
-
-pub(crate) async fn pull_credential(
-    ctx: &crate::core::ResourceControllerContext<'_>,
-    resource_id: &str,
-) -> Result<String> {
-    let invalid = || {
-        alien_error::AlienError::new(ErrorData::ResourceConfigInvalid {
-            message: "Registry pull authority is unavailable or expired".into(),
-            resource_id: Some(resource_id.to_owned()),
-        })
-    };
-    if ctx.deployment_config.runtime_identity_audience.is_none() {
-        return ctx
-            .deployment_config
-            .deployment_token
-            .clone()
-            .ok_or_else(invalid);
-    }
-    let id = crate::kubernetes_runtime_credentials::deployment_id(ctx, resource_id)?;
-    let credential = ctx
-        .service_provider
-        .runtime_registry_pull_credential(id)
-        .await?
-        .ok_or_else(invalid)?;
-    let now = chrono::Utc::now();
-    if credential.token.is_empty()
-        || credential.expires_at <= now
-        || credential.expires_at
-            > now
-                + alien_client_core::runtime_credentials::REGISTRY_PULL_LIFETIME
-                + alien_client_core::runtime_credentials::ALLOWED_CLOCK_SKEW
-    {
-        return Err(invalid());
-    }
-    Ok(credential.token)
 }
 
 pub(crate) async fn ensure_registry_pull_secret(

@@ -609,6 +609,42 @@ async fn test_proxy_manifest_fetch() {
     assert_eq!(manifest["schemaVersion"], 2);
 }
 
+/// A registry pull credential signed with the manager's runtime key for a deployment reads that
+/// deployment's release image.
+#[tokio::test]
+async fn a_deployments_registry_pull_credential_reads_its_release_image() {
+    use alien_manager::auth::runtime_capability::{
+        RuntimeCredentials, RuntimeGrant, RuntimePurpose,
+    };
+
+    let s = setup().await;
+    let key = alien_manager::bootstrap::runtime_capability_key(&s._state_dir).unwrap();
+    let credentials = RuntimeCredentials::new(s.manager_url.clone(), key).unwrap();
+    let token = credentials
+        .issue(
+            RuntimeGrant {
+                workspace_id: "default".into(),
+                project_id: "default".into(),
+                deployment_id: s.deployment_id.clone(),
+                component_id: "registry-controller".into(),
+                purpose: RuntimePurpose::RegistryPull,
+            },
+            chrono::Utc::now() + chrono::Duration::hours(1),
+        )
+        .unwrap()
+        .token;
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "{}/v2/artifacts/test-fn/manifests/v1",
+            s.manager_url
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "{}", resp.text().await.unwrap());
+}
+
 /// Pull the manifest and blob through the proxy using oci-client — end-to-end test.
 #[tokio::test]
 async fn test_proxy_pull_manifest_and_blob() {

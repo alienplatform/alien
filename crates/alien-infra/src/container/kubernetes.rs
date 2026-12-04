@@ -479,7 +479,7 @@ impl KubernetesContainerController {
             ctx.deployment_config.manager_url.as_deref(),
             ctx.deployment_config.image_registry.is_some(),
         ) {
-            let token = crate::kubernetes_registry::pull_credential(ctx, &config.id).await?;
+            let token = crate::registry_pull::pull_credential(ctx, &config.id).await?;
             let secret_name = registry_secret_name.clone();
             let secrets_client = ctx
                 .service_provider
@@ -1654,7 +1654,7 @@ impl KubernetesContainerController {
             ctx.deployment_config.manager_url.as_deref(),
             ctx.deployment_config.image_registry.is_some(),
         ) {
-            let token = crate::kubernetes_registry::pull_credential(ctx, &config.id).await?;
+            let token = crate::registry_pull::pull_credential(ctx, &config.id).await?;
             let secret_name = registry_secret_name.clone();
             let secrets_client = ctx
                 .service_provider
