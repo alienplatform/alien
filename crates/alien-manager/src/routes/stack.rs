@@ -548,6 +548,16 @@ async fn stack_import_as(
         )
             .into_response();
     }
+    if existing_deployment.as_ref().is_some_and(|existing| {
+        existing.import_source.is_some()
+            && state.authz.can_import_setup(&subject, existing)
+            && registers_replaced_setup(existing, &req)
+    }) {
+        return AlienError::new(ErrorData::ImportedDeploymentConflict {
+            reason: "This stack registered a setup that the deployment has replaced, and the rollback cannot return to it from the deployment's current state. Continue the stack's rollback with the registration skipped, then register the stack again.".into(),
+        })
+        .into_response();
+    }
     // The registration of the setup the deployment was already returned to, sent again because
     // the answer was lost: nothing to write.
     if let Some(existing) = existing_deployment.as_ref().filter(|existing| {
@@ -1731,6 +1741,32 @@ pub fn previous_setup_to_restore<'a>(
             || previous.release_id.as_deref() == Some(current_release))
         && validate_import_handoff(req, &previous.prepared_stack).is_ok())
     .then_some(previous)
+}
+
+/// A registration of the setup this deployment replaced, which is not a valid rollback.
+///
+/// The record is fresh and unused, the row is on another setup, and the registration names the
+/// recorded previous one. Taking it as a plain registration would put the old setup under the
+/// newer release. Refused instead; recovery is `continue-update-rollback` with the registration
+/// skipped, then registering again (the CloudFormation setup update runbook).
+///
+/// Narrow on purpose: a registration of any other fingerprint, or of the row's own setup (a
+/// generator revision bump, a repair rerun at the same release), is unaffected.
+fn registers_replaced_setup(existing: &DeploymentRecord, req: &StackImportRequest) -> bool {
+    let Some(previous) = existing
+        .runtime_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.previous_setup.as_ref())
+    else {
+        return false;
+    };
+    previous_setup_is_fresh(previous)
+        && !previous.restored
+        && req.setup_target == previous.setup_target
+        && req.setup_fingerprint == previous.setup_fingerprint
+        && req.setup_fingerprint_version == previous.setup_fingerprint_version
+        && existing.setup_fingerprint.as_deref() != Some(req.setup_fingerprint.as_str())
+        && previous_setup_to_restore(existing, req).is_none()
 }
 
 /// How long a recorded previous setup stays usable for a rollback.
@@ -4038,6 +4074,37 @@ mod setup_update_authorization_tests {
         let restored = previous_setup_to_restore(&applied, &rollback)
             .expect("Bp's setup registering again is a restore");
         assert_eq!(restored.release_id.as_deref(), Some("old-release"));
+    }
+
+    /// A registration that names the setup a deployment replaced, while the release has moved on
+    /// and the rollback is no valid restore, is refused instead of taken at the newer release.
+    #[test]
+    fn a_registration_of_the_replaced_setup_that_is_no_restore_is_refused() {
+        let (mut existing, mut rollback) = previous_setup_record();
+        let previous = existing
+            .runtime_metadata
+            .as_ref()
+            .unwrap()
+            .previous_setup
+            .clone()
+            .unwrap();
+        existing.setup_fingerprint = Some("b2-artifact".into());
+        existing.current_release_id = Some("moved-release".into());
+        existing.desired_release_id = None;
+        existing.status = "running".into();
+        assert!(previous_setup_to_restore(&existing, &rollback).is_none());
+        assert!(registers_replaced_setup(&existing, &rollback));
+
+        // The release it ran: a valid restore, not refused.
+        existing.current_release_id = Some(previous.update_release_id.clone());
+        existing.setup_fingerprint = Some(previous.update_setup_fingerprint.clone());
+        assert!(!registers_replaced_setup(&existing, &rollback));
+
+        // The row's own setup registering again (a repair rerun) is not affected.
+        existing.setup_fingerprint = Some("b2-artifact".into());
+        existing.current_release_id = Some("moved-release".into());
+        rollback.setup_fingerprint = "b2-artifact".into();
+        assert!(!registers_replaced_setup(&existing, &rollback));
     }
 
     /// A record written before the update's stack was recorded still deserializes, and a second
