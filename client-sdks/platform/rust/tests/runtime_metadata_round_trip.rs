@@ -182,7 +182,7 @@ fn fully_populated_previous_setup(at: chrono::DateTime<chrono::Utc>) -> alien_co
         update_release_id: "rel_gggggggggggggggggggggggggggg".to_string(),
         update_setup_fingerprint: "update-fingerprint".to_string(),
         prepared_stack: prepared_stack.clone(),
-        update_prepared_stack: Some(prepared_stack),
+        update_prepared_stack: Some(Box::new(prepared_stack)),
         frozen_resources: [("bucket".to_string(), json!({"status": "running"}))]
             .into_iter()
             .collect(),
