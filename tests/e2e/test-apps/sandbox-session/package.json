@@ -10,7 +10,7 @@
   "dependencies": {
     "@alienplatform/sdk": "workspace:*",
     "@alienplatform/core": "workspace:*",
-    "hono": "^4.0.0"
+    "hono": "^4.13.16"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",
