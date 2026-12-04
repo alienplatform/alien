@@ -1135,6 +1135,28 @@ impl GcpAgentPlatformTemplateController {
             .get_gcp_agent_platform_client(gcp_config)?;
         let (engine, template_id) = self.engine_and_template(&config.id)?;
 
+        // The owner republishes the gateway configuration on every heartbeat, as on Azure: an
+        // internet sandbox added later, for example in a setup rerun that keeps this one serving,
+        // must reach the gateway's audiences although no update reaches the owner. Only the owner
+        // writes the configuration, and an unchanged one writes nothing. A desired stack without
+        // the gateway is a deployment being torn down: there is nothing to publish to.
+        if uses_gateway_path(config)
+            && alien_core::sandbox_egress::has_sandbox_gateway(ctx.desired_stack)
+            && matches!(
+                self.egress_gateway,
+                Some(alien_core::bindings::SandboxEgressBinding::Gateway(_))
+            )
+        {
+            super::gcp_egress::publish_config(
+                ctx,
+                self.egress_gateway.as_ref(),
+                self.egress_public_key.as_ref(),
+                &mut self.egress_config_digest,
+                &mut self.egress_replica_secret_ready,
+            )
+            .await?;
+        }
+
         // On this platform a resource's state is not a health signal for the sessions cut from it —
         // a session can be dead while everything here reads healthy. For the template itself the
         // lifecycle state is the only signal there is, so the heartbeat confirms exactly that and
@@ -3269,5 +3291,105 @@ mod tests {
             format!("{error:?}").contains("Private Service Connect"),
             "{error:?}"
         );
+    }
+
+    /// A serving owner learns an internet sandbox added later on its next heartbeat, so the
+    /// gateway accepts the new sandbox's tokens although the owner itself was never updated.
+    #[cfg(feature = "local")]
+    #[tokio::test]
+    async fn a_serving_owner_publishes_a_later_internet_sandbox_on_its_heartbeat() {
+        use crate::network::GcpNetworkController;
+        use crate::vault::LocalVaultController;
+        use alien_bindings::{providers::vault::LocalVault, Vault as _};
+        use alien_core::{Network, NetworkSettings, Vault};
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = LocalVault::new("secrets".into(), dir.path().into());
+        let key = crate::sandbox::egress::create_signing_key(&vault)
+            .await
+            .unwrap();
+        let internet = |id: &str| {
+            Sandbox::new(id.into())
+                .code(SandboxCode::Image {
+                    image: "ubuntu:24.04".into(),
+                    bundled_from: None,
+                })
+                .egress(SandboxEgress::Internet)
+                .lifecycle(SandboxLifecyclePolicy::default())
+                .build()
+        };
+        let mut network = GcpNetworkController::mock_ready("network");
+        network.sandbox_network = Some(alien_core::import::data::GcpSandboxNetwork {
+            network_attachment: "projects/p/regions/us-central1/networkAttachments/a".into(),
+            attachment_cidr: "192.168.250.0/28".into(),
+            gateway_cidr: "192.168.251.0/27".into(),
+            gateway_ips: vec!["192.168.251.10".into(), "192.168.251.11".into()],
+            proxy_port: 3128,
+            vpc_cidrs: vec!["100.64.0.0/16".into()],
+        });
+        let mut controller = GcpAgentPlatformTemplateController::mock_ready("eng", "tpl1");
+        controller.egress_public_key = Some(key.clone());
+        controller.egress_replica_secret_ready = true;
+        controller.egress_ready = true;
+        controller.egress_gateway = Some(alien_core::bindings::SandboxEgressBinding::Gateway(
+            alien_core::bindings::SandboxEgressGateway {
+                container: alien_core::sandbox_egress::SANDBOX_EGRESS_GATEWAY_ID.into(),
+                audience: "test/agents".into(),
+                signing_key: alien_core::bindings::SandboxEgressSigningKey {
+                    vault: alien_core::SECRETS_VAULT_ID.into(),
+                    key: crate::sandbox::egress::SIGNING_KEY.into(),
+                },
+                kid: key.kid.clone(),
+                admin_ca_pem: None,
+                replicas: None,
+                links: Default::default(),
+            },
+        ));
+        let mut m = MockAgentPlatformApi::new();
+        m.expect_get_template()
+            .returning(|_, id| Ok(active_template(id)));
+        let mut executor = SingleControllerExecutor::builder()
+            .resource(internet("agents"))
+            .controller(controller)
+            .platform(Platform::Gcp)
+            .service_provider(provider_with(Arc::new(m)))
+            .with_test_dependencies()
+            .with_dependency(
+                Network::new("network".into())
+                    .settings(NetworkSettings::Create {
+                        cidr: Some("100.64.0.0/16".into()),
+                        availability_zones: 1,
+                    })
+                    .build(),
+                network,
+            )
+            .with_dependency(
+                Vault::new(alien_core::SECRETS_VAULT_ID.into()).build(),
+                LocalVaultController {
+                    vault_path: Some(dir.path().to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+            .with_stack_resource(internet("workers"), alien_core::ResourceLifecycle::Frozen)
+            .build()
+            .await
+            .expect("executor builds");
+
+        executor.step().await.expect("a Ready heartbeat succeeds");
+
+        let stored: serde_json::Value = serde_json::from_str(
+            &vault
+                .get_secret(crate::sandbox::egress::GATEWAY_CONFIG)
+                .await
+                .expect("the owner published the configuration"),
+        )
+        .unwrap();
+        let audiences = stored["audiences"].as_array().unwrap();
+        for audience in ["test/agents", "test/workers"] {
+            assert!(
+                audiences.iter().any(|value| value == audience),
+                "{audience} missing from {stored}"
+            );
+        }
     }
 }
