@@ -84,6 +84,21 @@ fn template_identity(sandbox: &Sandbox) -> Result<(String, SandboxLimits, bool, 
     ))
 }
 
+/// The preview ports the template declares after the agent's own, sorted and without repeats. They
+/// are part of the template body, so a change to them is a replace.
+fn declared_preview_ports(sandbox: &Sandbox) -> Vec<i32> {
+    let agent_port = i32::from(GCP_AGENT_PLATFORM.port);
+    let mut ports: Vec<i32> = sandbox
+        .preview_ports
+        .iter()
+        .map(|port| i32::from(*port))
+        .filter(|port| *port != agent_port)
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
 /// The image Agent Platform pulls. Agent Platform pulls from the registry directly, as its own
 /// service agent, which the manager's registry grant names; it cannot pull through the manager's
 /// proxy. An image in a per-project repository on any host but Artifact Registry's own was pushed
@@ -223,17 +238,8 @@ fn build_template_body(
     // Ingress only reaches a port the template declares: the agent's own, then every preview port.
     // The agent's port is first because `:execute` goes to the FIRST declared port (measured: with
     // the ports sorted, a preview port below the agent's received the control traffic).
-    let agent_port = i32::from(GCP_AGENT_PLATFORM.port);
-    let mut preview_ports: Vec<i32> = sandbox
-        .preview_ports
-        .iter()
-        .map(|port| i32::from(*port))
-        .filter(|port| *port != agent_port)
-        .collect();
-    preview_ports.sort_unstable();
-    preview_ports.dedup();
-    let mut declared_ports = vec![agent_port];
-    declared_ports.extend(preview_ports);
+    let mut declared_ports = vec![i32::from(GCP_AGENT_PLATFORM.port)];
+    declared_ports.extend(declared_preview_ports(sandbox));
 
     Ok(SandboxEnvironmentTemplate {
         name: None,
@@ -1221,6 +1227,7 @@ impl GcpAgentPlatformTemplateController {
         self.egress = Some(config.egress.clone());
         self.default_policy = config.default_policy.clone();
         self.preview_ports = config.preview_ports.clone();
+        self.max_lifetime_seconds = config.lifecycle.max_lifetime_seconds;
         let previous = ctx.previous_resource_config::<Sandbox>()?;
 
         // A direct setup run owns the grants around the engine, so each setup run places the ones
@@ -1247,7 +1254,9 @@ impl GcpAgentPlatformTemplateController {
 
         // The template is immutable, so an unchanged body needs no work and a changed one is a
         // replace, never an in-place edit.
-        if template_identity(config)? == template_identity(previous)? {
+        if template_identity(config)? == template_identity(previous)?
+            && declared_preview_ports(config) == declared_preview_ports(previous)
+        {
             info!(id=%config.id, "sandbox template unchanged; nothing to replace");
             return Ok(HandlerAction::Continue {
                 state: Ready,
@@ -2452,6 +2461,63 @@ mod tests {
             Some("tpl1"),
             "an unchanged body keeps the original template"
         );
+    }
+
+    /// An update that adds a preview port replaces the template, since the template declares its
+    /// ports, and one that changes only the lifetime keeps it and publishes the new lifetime.
+    #[tokio::test]
+    async fn an_update_replaces_for_a_new_preview_port_and_publishes_a_new_lifetime() {
+        use crate::core::ResourceController;
+        for (ports, ttl, replaces) in [(vec![8080], Some(3600), true), (vec![], Some(7200), false)]
+        {
+            let mut m = MockAgentPlatformApi::new();
+            serve_empty_project(&mut m);
+            m.expect_get_template()
+                .returning(|_, id| Ok(active_template(id)));
+            if replaces {
+                m.expect_create_template()
+                    .times(1)
+                    .returning(|_, _| Ok(pending_op()));
+                m.expect_get_operation().returning(|_| Ok(done_op("tpl2")));
+                m.expect_list_templates()
+                    .returning(|_| Ok(vec![active_template("tpl1"), active_template("tpl2")]));
+                m.expect_delete_template().returning(|_, _| Ok(()));
+            } else {
+                m.expect_create_template().never();
+            }
+            let resource = sandbox_with(SandboxEgress::None, "ubuntu:24.04", Some(3600), None);
+            let mut executor = SingleControllerExecutor::builder()
+                .resource(resource.clone())
+                .controller(GcpAgentPlatformTemplateController::mock_ready(
+                    "eng", "tpl1",
+                ))
+                .platform(Platform::Gcp)
+                .service_provider(provider_with(Arc::new(m)))
+                .with_test_dependencies()
+                .build()
+                .await
+                .expect("executor builds");
+
+            let mut updated = sandbox_with(SandboxEgress::None, "ubuntu:24.04", ttl, None);
+            updated.preview_ports = ports;
+            executor.update(updated).expect("update accepted");
+            executor.run_until_terminal().await.expect("update runs");
+            assert_eq!(executor.status(), ResourceStatus::Running);
+            let controller = executor
+                .internal_state::<GcpAgentPlatformTemplateController>()
+                .expect("downcasts");
+            assert_eq!(
+                controller.template_id.as_deref(),
+                Some(if replaces { "tpl2" } else { "tpl1" })
+            );
+            let params = controller.get_binding_params().unwrap().unwrap();
+            match serde_json::from_value(params).unwrap() {
+                alien_core::bindings::SandboxBinding::GcpAgentPlatform(b) => {
+                    assert_eq!(b.max_lifetime_seconds, ttl)
+                }
+                other => panic!("unexpected binding {other:?}"),
+            }
+        }
     }
 
     // ---- 3. Replace on image change: new template ACTIVE before the old is reaped. -------------
