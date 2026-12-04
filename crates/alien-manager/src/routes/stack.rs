@@ -551,7 +551,7 @@ async fn stack_import_as(
     if existing_deployment.as_ref().is_some_and(|existing| {
         existing.import_source.is_some()
             && state.authz.can_import_setup(&subject, existing)
-            && registers_replaced_setup(existing, &req)
+            && refuses_replaced_setup(existing, &req)
     }) {
         return AlienError::new(ErrorData::ImportedDeploymentConflict {
             reason: "This stack registered a setup that the deployment has replaced, and the rollback cannot return to it from the deployment's current state. Continue the stack's rollback with the registration skipped, then register the stack again.".into(),
@@ -1769,6 +1769,12 @@ fn registers_replaced_setup(existing: &DeploymentRecord, req: &StackImportReques
         && previous_setup_to_restore(existing, req).is_none()
 }
 
+/// The replaced setup's registration that is refused: not a valid restore and not the rollback to
+/// the installed setup, which main accepts without a recorded previous setup.
+fn refuses_replaced_setup(existing: &DeploymentRecord, req: &StackImportRequest) -> bool {
+    registers_replaced_setup(existing, req) && !is_rollback_to_installed_setup(existing, req)
+}
+
 /// How long a recorded previous setup stays usable for a rollback.
 ///
 /// Longest a CloudFormation rollback can still be registering after the update's setup was
@@ -2518,37 +2524,41 @@ fn reimport_runtime_metadata(
             .take()
             .filter(previous_setup_is_fresh);
         match kept {
-            // The pending update's setup was registered, so a stack rollback of this update
-            // returns to that setup, not to the one before it: the record names it, with the
-            // stack it registered and the release that is current now.
-            Some(previous) if previous.update_prepared_stack.is_some() => {
-                let pending_stack = previous
-                    .update_prepared_stack
-                    .as_ref()
-                    .unwrap_or(baseline_stack);
-                previous_setup_before_update(
-                    existing,
-                    pending_stack,
-                    prepared_stack,
-                    imported_state,
-                    release_id,
-                    req,
-                    answers_before,
-                )
-                .map(|mut replaced| {
-                    replaced.setup_fingerprint = previous.update_setup_fingerprint.clone();
-                    replaced
-                })
-            }
-            // Written before the update's stack was recorded: keep the older step back, which
-            // returns to the setup the installation ran before either update.
             Some(mut previous) => {
-                previous.update_release_id = release_id.to_string();
-                previous.update_setup_fingerprint = req.setup_fingerprint.clone();
-                previous.update_prepared_stack = Some(prepared_stack.clone());
-                previous.frozen_state_unchanged = frozen_configs(imported_state)
-                    == previous_frozen_configs(&previous.frozen_resources);
-                Some(previous)
+                // The pending update's setup was registered and imported, and a different setup
+                // registers now: a stack rollback of this update returns to that setup, not to
+                // the one before it. The record names it, with the stack it registered and the
+                // release that is current now. The same artifact registering again (a resend) or
+                // a pending setup that never reached the stack state keeps the older step.
+                let chained = previous.update_prepared_stack.clone().filter(|_| {
+                    req.setup_fingerprint != previous.update_setup_fingerprint
+                        && update_setup_was_imported(existing, &previous)
+                });
+                if let Some(pending_stack) = chained {
+                    let update_setup_fingerprint = previous.update_setup_fingerprint.clone();
+                    previous_setup_before_update(
+                        existing,
+                        &pending_stack,
+                        prepared_stack,
+                        imported_state,
+                        release_id,
+                        req,
+                        answers_before,
+                    )
+                    .map(|mut replaced| {
+                        replaced.setup_fingerprint = update_setup_fingerprint;
+                        replaced
+                    })
+                } else {
+                    // Keep the older step back, which returns to the setup the installation ran
+                    // before the pending update.
+                    previous.update_release_id = release_id.to_string();
+                    previous.update_setup_fingerprint = req.setup_fingerprint.clone();
+                    previous.update_prepared_stack = Some(prepared_stack.clone());
+                    previous.frozen_state_unchanged = frozen_configs(imported_state)
+                        == previous_frozen_configs(&previous.frozen_resources);
+                    Some(previous)
+                }
             }
             None => None,
         }
@@ -3869,6 +3879,19 @@ mod setup_update_authorization_tests {
         assert!(!is_rollback_to_installed_setup(&existing, &rollback));
     }
 
+    fn state_with_frozen(id: &str) -> StackState {
+        let mut state = StackState::new(Platform::Aws);
+        let mut resource = alien_core::StackResourceState::new_pending(
+            "storage".into(),
+            alien_core::Resource::new(Storage::new(id.to_string()).build()),
+            Some(ResourceLifecycle::Frozen),
+            Vec::new(),
+        );
+        resource.status = ResourceStatus::Running;
+        state.resources.insert(id.to_string(), resource);
+        state
+    }
+
     fn previous_setup_record() -> (DeploymentRecord, StackImportRequest) {
         let baseline = stack("worker", "data");
         let mut existing = record(baseline.clone());
@@ -4016,9 +4039,11 @@ mod setup_update_authorization_tests {
             setup_fingerprint: "new-artifact".into(),
             setup_fingerprint_version: 1,
         });
-        // The release that ran before both updates is still current; Bp's release failed.
+        // The release that ran before both updates is still current; Bp's release failed. Bp's
+        // setup was applied: its frozen resource is in the stack state.
         existing.current_release_id = Some("old-release".into());
         existing.status = "update-failed".into();
+        existing.stack_state = Some(state_with_frozen("bp-data"));
 
         let mut b2 = request();
         b2.setup_fingerprint = "b2-artifact".into();
@@ -4074,6 +4099,126 @@ mod setup_update_authorization_tests {
         let restored = previous_setup_to_restore(&applied, &rollback)
             .expect("Bp's setup registering again is a restore");
         assert_eq!(restored.release_id.as_deref(), Some("old-release"));
+    }
+
+    /// The installed-setup rollback is accepted on main without a recorded previous setup. The
+    /// refusal of a replaced setup must not catch it, even when the record cannot restore (no
+    /// release recorded, or a fingerprint version the row does not run).
+    #[test]
+    fn the_replaced_setup_guard_leaves_the_installed_setup_rollback_alone() {
+        let (mut existing, rollback) = previous_setup_record();
+        let metadata = existing.runtime_metadata.as_mut().unwrap();
+        metadata.setup_update_authorization = Some(SetupUpdateAuthorization {
+            nonce: "n".into(),
+            baseline_frozen_digest: "a".into(),
+            target_frozen_digest: "b".into(),
+            release_id: "update-release".into(),
+            setup_target: "target".into(),
+            setup_fingerprint: "new-artifact".into(),
+            setup_fingerprint_version: 1,
+        });
+        // The installed lane is the setup before the update; the row already runs the update's.
+        existing.setup_metadata = Some(serde_json::json!({
+            INSTALLED_SETUP_FINGERPRINT: "old-artifact",
+            INSTALLED_SETUP_FINGERPRINT_VERSION: 1,
+        }));
+        existing.setup_target = Some("target".into());
+        existing.setup_fingerprint_version = Some(1);
+        assert!(is_rollback_to_installed_setup(&existing, &rollback));
+
+        // A record that names no release cannot restore.
+        existing
+            .runtime_metadata
+            .as_mut()
+            .unwrap()
+            .previous_setup
+            .as_mut()
+            .unwrap()
+            .release_id = None;
+        assert!(previous_setup_to_restore(&existing, &rollback).is_none());
+        assert!(registers_replaced_setup(&existing, &rollback));
+        assert!(!refuses_replaced_setup(&existing, &rollback));
+    }
+
+    /// Bp's own artifact registering again while its update is pending (a resend) keeps the record
+    /// of the setup before Bp, so a later rollback to that setup still restores.
+    #[test]
+    fn the_pending_updates_artifact_registered_again_keeps_the_older_step() {
+        let (mut existing, _) = previous_setup_record();
+        let bp_stack = stack("worker", "bp-data");
+        let metadata = existing.runtime_metadata.as_mut().unwrap();
+        metadata
+            .previous_setup
+            .as_mut()
+            .unwrap()
+            .update_prepared_stack = Some(bp_stack.clone());
+        metadata.setup_update_authorization = Some(SetupUpdateAuthorization {
+            nonce: "n".into(),
+            baseline_frozen_digest: "a".into(),
+            target_frozen_digest: "b".into(),
+            release_id: "update-release".into(),
+            setup_target: "target".into(),
+            setup_fingerprint: "new-artifact".into(),
+            setup_fingerprint_version: 1,
+        });
+        existing.current_release_id = Some("old-release".into());
+        existing.status = "update-failed".into();
+        let mut again = request();
+        again.setup_fingerprint = "new-artifact".into();
+        let metadata = reimport_runtime_metadata(
+            &existing,
+            &bp_stack,
+            &StackState::new(Platform::Aws),
+            "update-release",
+            &again,
+            Default::default(),
+        )
+        .expect("Bp registers again");
+        let previous = metadata.previous_setup.expect("the record is kept");
+        assert_eq!(previous.setup_fingerprint, "old-artifact");
+        assert_eq!(previous.update_setup_fingerprint, "new-artifact");
+    }
+
+    /// Bp's stack update already rolled back to the installed setup (nothing imported), so B2's
+    /// registration must not record Bp as the setup before it.
+    #[test]
+    fn a_second_update_after_a_rolled_back_first_keeps_the_older_step() {
+        let (mut existing, _) = previous_setup_record();
+        let bp_stack = stack("worker", "bp-data");
+        let metadata = existing.runtime_metadata.as_mut().unwrap();
+        let previous = metadata.previous_setup.as_mut().unwrap();
+        previous.update_prepared_stack = Some(bp_stack);
+        previous.frozen_state_unchanged = false;
+        metadata.setup_update_authorization = Some(SetupUpdateAuthorization {
+            nonce: "n".into(),
+            baseline_frozen_digest: "a".into(),
+            target_frozen_digest: "b".into(),
+            release_id: "update-release".into(),
+            setup_target: "target".into(),
+            setup_fingerprint: "new-artifact".into(),
+            setup_fingerprint_version: 1,
+        });
+        // The stack state still holds the installed setup's resources: Bp was never imported.
+        existing.current_release_id = Some("old-release".into());
+        existing.status = "update-failed".into();
+        let mut b2 = request();
+        b2.setup_fingerprint = "b2-artifact".into();
+        let mut b2_stack = stack("worker", "data");
+        b2_stack.permissions.management = alien_core::permissions::ManagementPermissions::Extend(
+            alien_core::permissions::PermissionProfile::new()
+                .resource("data", ["storage/data-read"]),
+        );
+        let metadata = reimport_runtime_metadata(
+            &existing,
+            &b2_stack,
+            &StackState::new(Platform::Aws),
+            "b2-release",
+            &b2,
+            Default::default(),
+        )
+        .expect("the second update registers");
+        let previous = metadata.previous_setup.expect("a step back is recorded");
+        assert_eq!(previous.setup_fingerprint, "old-artifact");
     }
 
     /// A registration that names the setup a deployment replaced, while the release has moved on
