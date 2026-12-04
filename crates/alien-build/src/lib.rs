@@ -2,7 +2,6 @@ mod built_architectures;
 pub(crate) mod command_output;
 mod commands_receiver;
 pub mod dependencies;
-mod dockerignore;
 pub mod error;
 pub mod gcp_sandbox_image;
 mod image_size;
@@ -19,10 +18,7 @@ mod sandbox_manifest;
 #[cfg(test)]
 mod sandbox_publish_tests;
 pub mod settings;
-mod source_input;
 pub mod toolchain;
-
-pub use source_input::docker_source_input_hash;
 
 use alien_core::{
     alien_event, bindings::LEGACY_REPOSITORY_PUSH_REFUSAL, AlienEvent, BinaryTarget, Container,
