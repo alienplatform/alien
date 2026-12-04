@@ -1898,6 +1898,7 @@ fn restore_previous_setup(
 fn previous_setup_before_update(
     existing: &DeploymentRecord,
     baseline: &Stack,
+    update_stack: &Stack,
     imported_state: &StackState,
     release_id: &str,
     req: &StackImportRequest,
@@ -1920,6 +1921,7 @@ fn previous_setup_before_update(
         release_id: existing.current_release_id.clone(),
         update_release_id: release_id.to_string(),
         update_setup_fingerprint: req.setup_fingerprint.clone(),
+        update_prepared_stack: Some(update_stack.clone()),
         prepared_stack: baseline.clone(),
         frozen_resources,
         persisted_gate_answers,
@@ -2475,23 +2477,50 @@ fn reimport_runtime_metadata(
             .flatten()
             .filter(previous_setup_is_fresh)
     } else if pending_before {
-        // A corrected update registered while one is pending still returns to the setup the
-        // installation ran before either.
-        metadata
+        let kept = metadata
             .previous_setup
             .take()
-            .filter(previous_setup_is_fresh)
-            .map(|mut previous| {
+            .filter(previous_setup_is_fresh);
+        match kept {
+            // The pending update's setup was registered, so a stack rollback of this update
+            // returns to that setup, not to the one before it: the record names it, with the
+            // stack it registered and the release that is current now.
+            Some(previous) if previous.update_prepared_stack.is_some() => {
+                let pending_stack = previous
+                    .update_prepared_stack
+                    .as_ref()
+                    .unwrap_or(baseline_stack);
+                previous_setup_before_update(
+                    existing,
+                    pending_stack,
+                    prepared_stack,
+                    imported_state,
+                    release_id,
+                    req,
+                    answers_before,
+                )
+                .map(|mut replaced| {
+                    replaced.setup_fingerprint = previous.update_setup_fingerprint.clone();
+                    replaced
+                })
+            }
+            // Written before the update's stack was recorded: keep the older step back, which
+            // returns to the setup the installation ran before either update.
+            Some(mut previous) => {
                 previous.update_release_id = release_id.to_string();
                 previous.update_setup_fingerprint = req.setup_fingerprint.clone();
+                previous.update_prepared_stack = Some(prepared_stack.clone());
                 previous.frozen_state_unchanged = frozen_configs(imported_state)
                     == previous_frozen_configs(&previous.frozen_resources);
-                previous
-            })
+                Some(previous)
+            }
+            None => None,
+        }
     } else {
         previous_setup_before_update(
             existing,
             baseline_stack,
+            prepared_stack,
             imported_state,
             release_id,
             req,
@@ -3030,10 +3059,7 @@ fn validate_reserved_setup_management(
     Ok(())
 }
 
-fn validate_import_handoff(
-    req: &StackImportRequest,
-    stack: &Stack,
-) -> crate::error::Result<()> {
+fn validate_import_handoff(req: &StackImportRequest, stack: &Stack) -> crate::error::Result<()> {
     let delivered: std::collections::HashSet<&str> = req
         .resources
         .iter()
@@ -3823,6 +3849,7 @@ mod setup_update_authorization_tests {
                 release_id: Some("old-release".into()),
                 update_release_id: "update-release".into(),
                 update_setup_fingerprint: "new-artifact".into(),
+                update_prepared_stack: None,
                 prepared_stack: baseline,
                 frozen_resources: Default::default(),
                 persisted_gate_answers: Default::default(),
@@ -3921,6 +3948,7 @@ mod setup_update_authorization_tests {
         let recorded = previous_setup_before_update(
             &existing,
             &Stack::new("s".into()).build(),
+            &Stack::new("u".into()).build(),
             &state,
             "update-release",
             &request(),
@@ -3928,6 +3956,135 @@ mod setup_update_authorization_tests {
         )
         .unwrap();
         assert!(recorded.frozen_state_unchanged);
+    }
+
+    /// Update Bp's setup was registered and its release failed (Bp's authorization stays pending),
+    /// then update B2's setup registers. CloudFormation rolls B2's update back to Bp's setup, so
+    /// the record B2 leaves must describe Bp's setup, not the setup before Bp.
+    #[test]
+    fn a_second_update_registered_after_a_failed_one_records_the_setup_it_replaces() {
+        let (mut existing, _) = previous_setup_record();
+        let bp_stack = stack("worker", "bp-data");
+        let metadata = existing.runtime_metadata.as_mut().unwrap();
+        metadata
+            .previous_setup
+            .as_mut()
+            .unwrap()
+            .update_prepared_stack = Some(bp_stack.clone());
+        metadata.setup_update_authorization = Some(SetupUpdateAuthorization {
+            nonce: "n".into(),
+            baseline_frozen_digest: "a".into(),
+            target_frozen_digest: "b".into(),
+            release_id: "update-release".into(),
+            setup_target: "target".into(),
+            setup_fingerprint: "new-artifact".into(),
+            setup_fingerprint_version: 1,
+        });
+        // The release that ran before both updates is still current; Bp's release failed.
+        existing.current_release_id = Some("old-release".into());
+        existing.status = "update-failed".into();
+
+        let mut b2 = request();
+        b2.setup_fingerprint = "b2-artifact".into();
+        let mut b2_stack = stack("worker", "data");
+        b2_stack.permissions.management = alien_core::permissions::ManagementPermissions::Extend(
+            alien_core::permissions::PermissionProfile::new()
+                .resource("data", ["storage/data-read"]),
+        );
+        let metadata = reimport_runtime_metadata(
+            &existing,
+            &b2_stack,
+            &StackState::new(Platform::Aws),
+            "b2-release",
+            &b2,
+            Default::default(),
+        )
+        .expect("the second update registers");
+
+        let previous = metadata
+            .previous_setup
+            .expect("B2's update records a step back");
+        assert_eq!(
+            previous.setup_fingerprint, "new-artifact",
+            "the setup before B2 is Bp's"
+        );
+        assert_eq!(previous.update_setup_fingerprint, "b2-artifact");
+        assert_eq!(previous.update_release_id, "b2-release");
+        assert_eq!(previous.release_id.as_deref(), Some("old-release"));
+        assert_eq!(
+            previous.prepared_stack, bp_stack,
+            "Bp's prepared stack, not the baseline's"
+        );
+
+        // B2's release was applied (authorization consumed), then the stack rolled back: Bp's
+        // setup registers again and returns to the release that ran with it.
+        let mut applied = existing.clone();
+        applied.runtime_metadata = Some(RuntimeMetadata {
+            previous_setup: Some(previous),
+            setup_update_authorization: None,
+            ..applied.runtime_metadata.clone().unwrap()
+        });
+        applied.setup_fingerprint = Some("b2-artifact".into());
+        applied.current_release_id = Some("b2-release".into());
+        applied.desired_release_id = None;
+        applied.status = "running".into();
+        let mut rollback = request();
+        rollback.setup_fingerprint = "new-artifact".into();
+        rollback.resources = vec![ImportedResource {
+            id: "bp-data".into(),
+            resource_type: Storage::RESOURCE_TYPE,
+            import_data: serde_json::json!({}),
+        }];
+        let restored = previous_setup_to_restore(&applied, &rollback)
+            .expect("Bp's setup registering again is a restore");
+        assert_eq!(restored.release_id.as_deref(), Some("old-release"));
+    }
+
+    /// A record written before the update's stack was recorded still deserializes, and a second
+    /// update keeps its older step back instead of failing.
+    #[test]
+    fn a_record_written_before_the_update_stack_was_recorded_is_kept() {
+        let (mut existing, _) = previous_setup_record();
+        let mut json = serde_json::to_value(
+            existing
+                .runtime_metadata
+                .as_ref()
+                .unwrap()
+                .previous_setup
+                .as_ref()
+                .unwrap(),
+        )
+        .unwrap();
+        json.as_object_mut().unwrap().remove("updatePreparedStack");
+        let old: alien_core::PreviousSetup = serde_json::from_value(json).unwrap();
+        assert!(old.update_prepared_stack.is_none());
+        let metadata = existing.runtime_metadata.as_mut().unwrap();
+        metadata.previous_setup = Some(old);
+        metadata.setup_update_authorization = Some(SetupUpdateAuthorization {
+            nonce: "n".into(),
+            baseline_frozen_digest: "a".into(),
+            target_frozen_digest: "b".into(),
+            release_id: "update-release".into(),
+            setup_target: "target".into(),
+            setup_fingerprint: "new-artifact".into(),
+            setup_fingerprint_version: 1,
+        });
+        let mut b2 = request();
+        b2.setup_fingerprint = "b2-artifact".into();
+        let metadata = reimport_runtime_metadata(
+            &existing,
+            &stack("worker", "b2-data"),
+            &StackState::new(Platform::Aws),
+            "b2-release",
+            &b2,
+            Default::default(),
+        )
+        .expect("the second update registers");
+        let previous = metadata
+            .previous_setup
+            .expect("the older step back is kept");
+        assert_eq!(previous.setup_fingerprint, "old-artifact");
+        assert_eq!(previous.update_setup_fingerprint, "b2-artifact");
     }
 
     /// The previous setup is accepted after its update was applied and while it is applying, from a

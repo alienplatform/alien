@@ -65,6 +65,11 @@ pub struct PreviousSetup {
     pub update_release_id: String,
     /// Artifact revision of the update itself, which is not a rollback target.
     pub update_setup_fingerprint: String,
+    /// Prepared stack of the update's own setup, so a later update registered while this one is
+    /// unfinished can record this setup as the one it replaces. Absent in records written before
+    /// it existed; such a record is kept as is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_prepared_stack: Option<crate::Stack>,
     /// Prepared stack of the previous setup. It cannot be rebuilt from the release alone:
     /// it carries the preflight mutations and the recorded gate answers.
     pub prepared_stack: crate::Stack,
