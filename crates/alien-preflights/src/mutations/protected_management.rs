@@ -133,12 +133,14 @@ impl StackMutation for ProtectedManagementRefusalMutation {
                 ));
             }
             // A link puts a firewall rule in front of the linked container after setup, and on a
-            // protected install only setup creates firewall rules.
+            // protected install only setup creates firewall rules. On GKE a link is a Kubernetes
+            // Service and needs no firewall rule.
             if let Some((id, _)) = stack.resources().find(|(_, entry)| {
-                entry
-                    .config
-                    .downcast_ref::<Sandbox>()
-                    .is_some_and(|sandbox| !sandbox.gateway_links.is_empty())
+                stack_state.platform == Platform::Gcp
+                    && entry
+                        .config
+                        .downcast_ref::<Sandbox>()
+                        .is_some_and(|sandbox| !sandbox.gateway_links.is_empty())
             }) {
                 return Err(refusal(
                     format!(
@@ -394,6 +396,12 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("{platform:?} keeps links: {error}"));
         }
+        let mut gke = config(true, SetupManagement::Manual);
+        gke.base_platform = Some(Platform::Gcp);
+        mutation
+            .mutate(stack(), &StackState::new(Platform::Kubernetes), &gke)
+            .await
+            .unwrap_or_else(|error| panic!("GKE keeps links: {error}"));
     }
 
     fn inline(id: &str) -> PermissionSetReference {
