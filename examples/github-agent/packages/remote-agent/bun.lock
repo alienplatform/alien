@@ -18,6 +18,9 @@
       },
     },
   },
+  "overrides": {
+    "zod": "4.6.7",
+  },
   "packages": {
     "@alienplatform/commands-client": ["@alienplatform/commands-client@1.0.0", "", { "dependencies": { "@alienplatform/core": "^1.0.1", "@alienplatform/platform-api": "^1.0.68", "zod": "4.3.2" } }, "sha512-+RNIzP7F3K49WRDRMusgi0IWSUgraCut49mlJOXCfeRKS7V7L4Alkr/jD1Nhpg7TXfwANGLdQHR2FFEP1axyjg=="],
 
@@ -321,17 +324,7 @@
 
     "zod": ["zod@4.6.7", "", {}, "sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg=="],
 
-    "@alienplatform/commands-client/zod": ["zod@4.3.2", "", {}, "sha512-b8L8yn4rIVfiXyHAmnr52/ZEpDumlT0bmxiq3Ws1ybrinhflGpt12Hvv54kYnEsGPRs6o/Ka3/ppA2OWY21IVg=="],
-
-    "@alienplatform/core/zod": ["zod@4.3.2", "", {}, "sha512-b8L8yn4rIVfiXyHAmnr52/ZEpDumlT0bmxiq3Ws1ybrinhflGpt12Hvv54kYnEsGPRs6o/Ka3/ppA2OWY21IVg=="],
-
-    "@alienplatform/platform-api/zod": ["zod@4.3.2", "", {}, "sha512-b8L8yn4rIVfiXyHAmnr52/ZEpDumlT0bmxiq3Ws1ybrinhflGpt12Hvv54kYnEsGPRs6o/Ka3/ppA2OWY21IVg=="],
-
-    "@alienplatform/sdk/zod": ["zod@4.3.2", "", {}, "sha512-b8L8yn4rIVfiXyHAmnr52/ZEpDumlT0bmxiq3Ws1ybrinhflGpt12Hvv54kYnEsGPRs6o/Ka3/ppA2OWY21IVg=="],
-
     "@alienplatform/testing/@alienplatform/core": ["@alienplatform/core@1.0.1", "", { "dependencies": { "@openapi-contrib/json-schema-to-openapi-schema": "^4.0.0", "serialize-error": "^12.0.0", "zod": "4.3.2" } }, "sha512-6J67tqZIbLBzQHRF+WEVWs+kAlS+1nIUrw82n05+07DxSkgTmE/YyHysqA6rbn+WUhlbK/GtWe1PPdD03fMqpA=="],
-
-    "@alienplatform/testing/zod": ["zod@4.3.2", "", {}, "sha512-b8L8yn4rIVfiXyHAmnr52/ZEpDumlT0bmxiq3Ws1ybrinhflGpt12Hvv54kYnEsGPRs6o/Ka3/ppA2OWY21IVg=="],
 
     "@grpc/proto-loader/yargs": ["yargs@17.7.3", "", { "dependencies": { "cliui": "^8.0.1", "escalade": "^3.1.1", "get-caller-file": "^2.0.5", "require-directory": "^2.1.1", "string-width": "^4.2.3", "y18n": "^5.0.5", "yargs-parser": "^21.1.1" } }, "sha512-GZtjxm/J/4TSxuL3FNYjCmLktBTnIw/rVmKSIyKeYAZpmJB2ig9VauCC5xsa82GNKVKDAqpOn3KVzNt0zmrU0g=="],
 
