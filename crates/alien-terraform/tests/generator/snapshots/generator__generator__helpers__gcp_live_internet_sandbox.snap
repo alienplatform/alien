@@ -1470,7 +1470,7 @@ resource "google_project_iam_custom_role" "gcp_role_manage_container_link_load_b
   project     = var.gcp_project
   role_id     = format("role_%s_manage_container_link_load_balancer", local.gcp_custom_role_prefix)
   title       = "${local.deployment_name}: Manage Container Link Load Balancer"
-  description = "Used by ${local.deployment_name}. Create, read, use and delete the deployment's sandbox link load balancer parts (regional health checks and backend services, internal addresses, forwarding rules) and their firewall rules, by name. Resource prefix: ${local.resource_prefix}."
+  description = "Used by ${local.deployment_name}. Create, read, use and delete the deployment's sandbox link load balancer parts (regional health checks and backend services, internal addresses, forwarding rules), by name. Resource prefix: ${local.resource_prefix}."
   stage       = "GA"
   permissions = [
     "compute.addresses.create",
@@ -1480,9 +1480,6 @@ resource "google_project_iam_custom_role" "gcp_role_manage_container_link_load_b
     "compute.addresses.get",
     "compute.addresses.use",
     "compute.addresses.useInternal",
-    "compute.firewalls.create",
-    "compute.firewalls.delete",
-    "compute.firewalls.get",
     "compute.forwardingRules.create",
     "compute.forwardingRules.delete",
     "compute.forwardingRules.get",
@@ -1502,11 +1499,9 @@ resource "google_project_iam_custom_role" "gcp_role_use_network_for_container_li
   project     = var.gcp_project
   role_id     = format("role_%s_use_network_for_container_link_load_bala", local.gcp_custom_role_prefix)
   title       = "${local.deployment_name}: Use Network For Container Link Load Balancer"
-  description = "Used by ${local.deployment_name}. Project-wide: use networks and subnets, update a network's firewall policy, get regional and global operations. Resource prefix: ${local.resource_prefix}."
+  description = "Used by ${local.deployment_name}. Project-wide: use networks and subnets, get regional operations. Resource prefix: ${local.resource_prefix}."
   stage       = "GA"
   permissions = [
-    "compute.globalOperations.get",
-    "compute.networks.updatePolicy",
     "compute.networks.use",
     "compute.regionOperations.get",
     "compute.subnetworks.use"
@@ -1539,7 +1534,7 @@ resource "google_project_iam_member" "gcp_role_manage_container_link_load_balanc
   condition {
     title       = "ContainerLinkLoadBalancerOnly"
     description = "Limit to ContainerLinkLoadBalancerOnly"
-    expression  = "(resource.name.startsWith(\"projects/${var.gcp_project}/regions/${var.gcp_region}/healthChecks/${local.resource_prefix}-\") || resource.name.startsWith(\"projects/${var.gcp_project}/regions/${var.gcp_region}/backendServices/${local.resource_prefix}-\") || resource.name.startsWith(\"projects/${var.gcp_project}/regions/${var.gcp_region}/addresses/${local.resource_prefix}-\") || resource.name.startsWith(\"projects/${var.gcp_project}/regions/${var.gcp_region}/forwardingRules/${local.resource_prefix}-\") || resource.name.startsWith(\"projects/${var.gcp_project}/global/firewalls/${local.resource_prefix}-\")) && resource.name.endsWith(\"-link\")"
+    expression  = "(resource.name.startsWith(\"projects/${var.gcp_project}/regions/${var.gcp_region}/healthChecks/${local.resource_prefix}-\") || resource.name.startsWith(\"projects/${var.gcp_project}/regions/${var.gcp_region}/backendServices/${local.resource_prefix}-\") || resource.name.startsWith(\"projects/${var.gcp_project}/regions/${var.gcp_region}/addresses/${local.resource_prefix}-\") || resource.name.startsWith(\"projects/${var.gcp_project}/regions/${var.gcp_region}/forwardingRules/${local.resource_prefix}-\")) && resource.name.endsWith(\"-link\")"
   }
 }
 
