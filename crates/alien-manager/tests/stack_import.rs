@@ -6558,9 +6558,10 @@ async fn an_unused_secret_value_is_not_refused_when_the_controller_is_answered_o
     assert_eq!(status, StatusCode::CREATED, "body = {json:#}");
 }
 
-/// A setup update's apply failed and left the deployment on the installed setup and release, with
-/// the update's release only wanted. The stack's rollback registers the installed setup again,
-/// resolved against the installed release: it is accepted and changes nothing.
+/// A setup update's apply failed: the deployment is `update-failed` on the installed release A
+/// with the update's release B wanted. The stack's rollback registers the installed setup again,
+/// resolved against A. The registration is accepted, the deployment stays on A and its setup, and
+/// the wanted release is not changed by the registration.
 #[tokio::test]
 async fn the_installed_setup_registered_again_after_a_failed_update_is_accepted() {
     let fixture = make_fixture_with_group_inputs(
@@ -6576,10 +6577,106 @@ async fn the_installed_setup_registered_again_after_a_failed_update_is_accepted(
         .unwrap()
         .deployment_id;
     mark_imported_deployment_running(&fixture, &deployment_id, stack_with_storage("assets")).await;
+    // Release B adds a frozen store; its apply failed.
+    let stack_b = Stack::new("imported".to_string())
+        .add(
+            Storage::new("assets".to_string()).build(),
+            ResourceLifecycle::Frozen,
+        )
+        .add(
+            Storage::new("extras".to_string()).build(),
+            ResourceLifecycle::Frozen,
+        )
+        .build();
+    let release_b = fixture
+        .state
+        .release_store
+        .create_release(
+            &alien_manager::auth::Subject::system(),
+            CreateReleaseParams {
+                project_id: "default".to_string(),
+                stacks: HashMap::from([(Platform::Aws, stack_b.clone())]),
+                git_commit_sha: None,
+                git_commit_ref: None,
+                git_commit_message: None,
+                signed_stacks: Default::default(),
+                setup_templates: Default::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    let running = stored(&fixture, &deployment_id).await;
+    fixture
+        .deployment_store
+        .reconcile(
+            &alien_manager::auth::Subject::system(),
+            ReconcileData {
+                deployment_id: running.id.clone(),
+                session: "test-failed-update".to_string(),
+                execution_claim: None,
+                state: DeploymentState {
+                    status: DeploymentStatus::UpdateFailed,
+                    platform: running.platform,
+                    current_release: Some(ReleaseInfo {
+                        release_id: fixture.release_id.clone(),
+                        version: None,
+                        description: None,
+                        stack: stack_with_storage("assets"),
+                        signed: None,
+                        signer_lists: Vec::new(),
+                    }),
+                    target_release: Some(ReleaseInfo {
+                        release_id: Some(release_b.clone()),
+                        version: None,
+                        description: None,
+                        stack: stack_b,
+                        signed: None,
+                        signer_lists: Vec::new(),
+                    }),
+                    stack_state: running.stack_state.clone(),
+                    error: None,
+                    environment_info: running.environment_info.clone(),
+                    runtime_metadata: running.runtime_metadata.clone(),
+                    retry_requested: false,
+                    protocol_version: running.deployment_protocol_version,
+                },
+                update_heartbeat: false,
+                suggested_delay_ms: None,
+                heartbeats: vec![],
+                observed_inventory_batches: vec![],
+                capabilities: vec![],
+                operator_version: None,
+                operations_report: None,
+            },
+        )
+        .await
+        .expect("the failed update is recorded");
+    fixture
+        .deployment_store
+        .set_deployment_desired_release(
+            &alien_manager::auth::Subject::system(),
+            &deployment_id,
+            &release_b,
+        )
+        .await
+        .expect("the update's release is wanted");
     let before = stored(&fixture, &deployment_id).await;
-    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(before.status, "update-failed");
+    assert_eq!(
+        before.desired_release_id.as_deref(),
+        Some(release_b.as_str())
+    );
+
+    // The registration names the installed release A.
+    let mut rollback = installed.clone();
+    rollback.release_id = fixture.release_id.clone();
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &rollback).await;
     assert_eq!(status, StatusCode::OK, "body = {json:#}");
     let after = stored(&fixture, &deployment_id).await;
+    // Nothing is rescheduled: the deployment is still failed, still on A, still wanting B.
+    assert_eq!(after.status, "update-failed");
+    assert_eq!(after.desired_release_id, before.desired_release_id);
     assert_eq!(after.current_release_id, before.current_release_id);
     assert_eq!(after.setup_fingerprint, before.setup_fingerprint);
     assert_eq!(
