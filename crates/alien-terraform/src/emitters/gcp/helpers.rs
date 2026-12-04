@@ -710,6 +710,7 @@ mod tests {
                 "container/provision#0",
                 "container/provision#1",
                 "container/provision#2",
+                "container/provision#3",
                 "sandbox/private-endpoint#0",
                 "sandbox/templates#0",
                 "test/long-description#0",
