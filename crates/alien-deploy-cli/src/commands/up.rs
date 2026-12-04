@@ -119,7 +119,7 @@ pub struct UpArgs {
     pub name: Option<String>,
 
     /// Setup item to install from the setup link (application, models, keys,
-    /// storage, registry or sandbox). Defaults to the link's only item.
+    /// storage or registry). Defaults to the link's only item.
     #[arg(long = "setup-item", value_enum)]
     pub setup_item: Option<SetupItem>,
 

@@ -327,7 +327,6 @@ async fn onboard_platform(mut args: OnboardArgs, ctx: ExecutionMode, name: Strin
                         SetupItem::Keys => alien_platform_api::types::DeploymentSetupItemSelectionItem::Keys,
                         SetupItem::Storage => alien_platform_api::types::DeploymentSetupItemSelectionItem::Bucket,
                         SetupItem::Registry => alien_platform_api::types::DeploymentSetupItemSelectionItem::Registry,
-                        SetupItem::Sandbox => alien_platform_api::types::DeploymentSetupItemSelectionItem::Sandbox,
                     },
                     provider_allowlist: Vec::new(),
                     release_channel: None,
@@ -493,7 +492,6 @@ async fn fetch_available_setup(
             DeploymentLinkSetupResponseSetupItemsItem::Keys => SetupItem::Keys,
             DeploymentLinkSetupResponseSetupItemsItem::Bucket => SetupItem::Storage,
             DeploymentLinkSetupResponseSetupItemsItem::Registry => SetupItem::Registry,
-            DeploymentLinkSetupResponseSetupItemsItem::Sandbox => SetupItem::Sandbox,
         })
         .collect();
     let supported_platforms = setup

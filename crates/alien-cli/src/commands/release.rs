@@ -1816,7 +1816,7 @@ async fn auto_build_for_platforms(
     Ok(())
 }
 
-pub(crate) fn auto_build_settings_for_platform(
+fn auto_build_settings_for_platform(
     platform_str: &str,
     output_dir: &PathBuf,
     override_base_image: Option<String>,
@@ -2461,7 +2461,7 @@ fn manager_proxy_repository(
 
 /// Push settings for `repository` on the manager's OCI proxy at `registry_host`, which forwards
 /// the push to the upstream cloud registry. `registry_host` may carry a URL scheme.
-pub(crate) fn manager_proxy_push_settings(
+fn manager_proxy_push_settings(
     registry_host: &str,
     repository: &str,
     platform: Platform,

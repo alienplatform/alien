@@ -31,50 +31,6 @@ pub async fn manifest_digest(image: &str, options: &PushOptions) -> Result<Optio
     }
 }
 
-/// Points the tag in `target` at the manifest `source` names, in the same repository, and
-/// returns the manifest digest. The manifest bytes are copied verbatim, so an image index keeps
-/// its digest and its per-platform entries.
-pub async fn tag_manifest(source: &str, target: &str, options: &PushOptions) -> Result<String> {
-    let source_reference = parse(source)?;
-    let target_reference = parse(target)?;
-    let client = client(options);
-    let (manifest, digest) = client
-        .pull_manifest_raw(&source_reference, &options.auth, &MANIFEST_MEDIA_TYPES)
-        .await
-        .map_err(|error| lookup_error(source, &error))?;
-    let media_type = crate::manifest_media_type(&manifest).unwrap_or_else(|| {
-        if has_manifests_field(&manifest) {
-            OCI_IMAGE_INDEX_MEDIA_TYPE.to_string()
-        } else {
-            OCI_IMAGE_MEDIA_TYPE.to_string()
-        }
-    });
-    let content_type = media_type.parse().map_err(|_| {
-        AlienError::new(ErrorData::ImageLookupRejected {
-            image: source.to_string(),
-            reason: format!("Manifest media type '{media_type}' is not a valid header"),
-        })
-    })?;
-
-    client
-        .store_auth_if_needed(target_reference.resolve_registry(), &options.auth)
-        .await;
-    client
-        .push_manifest_raw(&target_reference, manifest, content_type)
-        .await
-        .map_err(|error| match registry_failure(&error) {
-            RegistryFailure::Transient(reason) => AlienError::new(ErrorData::ImagePushFailed {
-                image: target.to_string(),
-                reason,
-            }),
-            RegistryFailure::Rejected(reason) => AlienError::new(ErrorData::ImagePushRejected {
-                image: target.to_string(),
-                reason,
-            }),
-        })?;
-    Ok(digest)
-}
-
 /// The digest of the image pushed at `image`, checked against the OCI archives it was pushed
 /// from. The registry's manifest, or each manifest of its index, must name exactly the config
 /// and layers of one of `archives`, and the digest is computed from the bytes fetched. A
@@ -304,11 +260,6 @@ fn is_missing_manifest(error: &OciDistributionError) -> bool {
     }
 }
 
-fn has_manifests_field(manifest: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(manifest)
-        .is_ok_and(|value| value.get("manifests").is_some())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,46 +281,6 @@ mod tests {
 
     fn digest_of(bytes: &[u8]) -> String {
         format!("sha256:{:x}", Sha256::digest(bytes))
-    }
-
-    #[tokio::test]
-    async fn tagging_copies_the_manifest_bytes_under_the_new_tag() {
-        let server = MockServer::start_async().await;
-        let digest = digest_of(INDEX.as_bytes());
-        let pull = server
-            .mock_async(|when, then| {
-                when.method(GET).path("/v2/acme/sandbox/manifests/pushed");
-                then.status(200)
-                    .header("content-type", OCI_IMAGE_INDEX_MEDIA_TYPE)
-                    .header("docker-content-digest", digest.as_str())
-                    .body(INDEX);
-            })
-            .await;
-        let push = server
-            .mock_async(|when, then| {
-                when.method(PUT)
-                    .path("/v2/acme/sandbox/manifests/source-abc")
-                    .header("content-type", OCI_IMAGE_INDEX_MEDIA_TYPE)
-                    .body(INDEX);
-                then.status(201).header(
-                    "location",
-                    format!("/v2/acme/sandbox/manifests/{digest}").as_str(),
-                );
-            })
-            .await;
-
-        let host = server.address().to_string();
-        let tagged = tag_manifest(
-            &format!("{host}/acme/sandbox:pushed"),
-            &format!("{host}/acme/sandbox:source-abc"),
-            &options(),
-        )
-        .await
-        .expect("the manifest should be tagged");
-
-        pull.assert_async().await;
-        push.assert_async().await;
-        assert_eq!(tagged, digest);
     }
 
     #[tokio::test]
