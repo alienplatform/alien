@@ -1981,7 +1981,7 @@ fn previous_setup_before_update(
         release_id: existing.current_release_id.clone(),
         update_release_id: release_id.to_string(),
         update_setup_fingerprint: req.setup_fingerprint.clone(),
-        update_prepared_stack: Some(update_stack.clone()),
+        update_prepared_stack: Some(Box::new(update_stack.clone())),
         prepared_stack: baseline.clone(),
         frozen_resources,
         persisted_gate_answers,
@@ -2548,7 +2548,7 @@ fn reimport_runtime_metadata(
                 // the one before it. The record names it, with the stack it registered and the
                 // release that is current now. The same artifact registering again (a resend) or
                 // a pending setup that never reached the stack state keeps the older step.
-                let chained = previous.update_prepared_stack.clone().filter(|_| {
+                let chained = previous.update_prepared_stack.as_deref().cloned().filter(|_| {
                     req.setup_fingerprint != previous.update_setup_fingerprint
                         && update_setup_was_imported(existing, &previous)
                 });
@@ -2572,7 +2572,7 @@ fn reimport_runtime_metadata(
                     // before the pending update.
                     previous.update_release_id = release_id.to_string();
                     previous.update_setup_fingerprint = req.setup_fingerprint.clone();
-                    previous.update_prepared_stack = Some(prepared_stack.clone());
+                    previous.update_prepared_stack = Some(Box::new(prepared_stack.clone()));
                     previous.frozen_state_unchanged = frozen_configs(imported_state)
                         == previous_frozen_configs(&previous.frozen_resources);
                     Some(previous)
@@ -4047,7 +4047,7 @@ mod setup_update_authorization_tests {
             .previous_setup
             .as_mut()
             .unwrap()
-            .update_prepared_stack = Some(bp_stack.clone());
+            .update_prepared_stack = Some(Box::new(bp_stack.clone()));
         metadata.setup_update_authorization = Some(SetupUpdateAuthorization {
             nonce: "n".into(),
             baseline_frozen_digest: "a".into(),
@@ -4169,7 +4169,7 @@ mod setup_update_authorization_tests {
             .previous_setup
             .as_mut()
             .unwrap()
-            .update_prepared_stack = Some(bp_stack.clone());
+            .update_prepared_stack = Some(Box::new(bp_stack.clone()));
         metadata.setup_update_authorization = Some(SetupUpdateAuthorization {
             nonce: "n".into(),
             baseline_frozen_digest: "a".into(),
@@ -4205,7 +4205,7 @@ mod setup_update_authorization_tests {
         let bp_stack = stack("worker", "bp-data");
         let metadata = existing.runtime_metadata.as_mut().unwrap();
         let previous = metadata.previous_setup.as_mut().unwrap();
-        previous.update_prepared_stack = Some(bp_stack);
+        previous.update_prepared_stack = Some(Box::new(bp_stack));
         previous.frozen_state_unchanged = false;
         metadata.setup_update_authorization = Some(SetupUpdateAuthorization {
             nonce: "n".into(),
