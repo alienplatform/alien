@@ -554,7 +554,7 @@ async fn stack_import_as(
             && refuses_replaced_setup(existing, &req)
     }) {
         return AlienError::new(ErrorData::ImportedDeploymentConflict {
-            reason: "This stack registered a setup that the deployment has replaced, and the rollback cannot return to it from the deployment's current state. Continue the stack's rollback with the registration skipped, then register the stack again.".into(),
+            reason: replaced_setup_refusal(req.source_kind),
         })
         .into_response();
     }
@@ -1767,6 +1767,24 @@ fn registers_replaced_setup(existing: &DeploymentRecord, req: &StackImportReques
         && req.setup_fingerprint_version == previous.setup_fingerprint_version
         && existing.setup_fingerprint.as_deref() != Some(req.setup_fingerprint.as_str())
         && previous_setup_to_restore(existing, req).is_none()
+}
+
+/// The refusal's text, with the recovery for the source that registered.
+fn replaced_setup_refusal(source: Option<alien_core::ImportSourceKind>) -> String {
+    let recovery = match source {
+        Some(alien_core::ImportSourceKind::Terraform) => {
+            "Run the Terraform apply again once the release settles or the previous setup's window has passed."
+        }
+        Some(alien_core::ImportSourceKind::CloudFormation) => {
+            "Continue the stack's rollback with the registration skipped, then register the stack again."
+        }
+        _ => {
+            "For CloudFormation, continue the stack's rollback with the registration skipped, then register the stack again. For Terraform, run the apply again once the release settles or the previous setup's window has passed."
+        }
+    };
+    format!(
+        "This stack registered a setup that the deployment has replaced, and the rollback cannot return to it from the deployment's current state. {recovery}"
+    )
 }
 
 /// The replaced setup's registration that is refused: not a valid restore and not the rollback to

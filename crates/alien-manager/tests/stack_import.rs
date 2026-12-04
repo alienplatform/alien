@@ -2271,6 +2271,16 @@ async fn install_then_register_update_with_inputs(
     inputs: Option<serde_json::Value>,
     group_values: HashMap<String, serde_json::Value>,
 ) -> (Fixture, String, StackImportRequest, StackImportRequest) {
+    install_then_register_update_at_version(inputs, group_values, 1).await
+}
+
+/// As `install_then_register_update_with_inputs`, with the update's setup prepared at
+/// `update_fingerprint_version`.
+async fn install_then_register_update_at_version(
+    inputs: Option<serde_json::Value>,
+    group_values: HashMap<String, serde_json::Value>,
+    update_fingerprint_version: u32,
+) -> (Fixture, String, StackImportRequest, StackImportRequest) {
     let with_inputs = |mut stack: Stack| {
         if let Some(inputs) = &inputs {
             stack.inputs = serde_json::from_value(inputs.clone()).unwrap();
@@ -2319,6 +2329,7 @@ async fn install_then_register_update_with_inputs(
     let mut update = aws_two_store_import_request("acme-prod", "us-east-1", "assets", "extras");
     update.release_id = Some(next_release_id);
     update.setup_fingerprint = "updated".to_string();
+    update.setup_fingerprint_version = update_fingerprint_version;
     let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &update).await;
     assert_eq!(status, StatusCode::OK, "body = {json:#}");
     (fixture, deployment_id, installed, update)
@@ -2476,6 +2487,43 @@ async fn a_rollback_while_the_deployment_is_deleting_is_refused_at_once() {
     .await;
     let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
     assert_eq!(status, StatusCode::CONFLICT, "body = {json:#}");
+}
+
+/// The deployment moved on past the update (a later release runs, no update is pending), so the
+/// setup it replaced is no valid rollback: refused with a 409 that names the recovery, and nothing
+/// changes.
+#[tokio::test]
+async fn the_replaced_setup_registered_after_the_deployment_moved_on_is_refused_with_the_recovery()
+{
+    let (fixture, deployment_id, installed, _update) = install_then_register_update().await;
+    report_deployment(
+        &fixture,
+        &deployment_id,
+        DeploymentStatus::Running,
+        "a-later-live-only-release",
+        |metadata| metadata.setup_update_authorization = None,
+    )
+    .await;
+    let before = stored(&fixture, &deployment_id).await;
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::CONFLICT, "body = {json:#}");
+    let message = json["message"].as_str().expect("error message");
+    assert!(
+        message.contains("has replaced") && message.contains("registration skipped"),
+        "{message}"
+    );
+    let after = stored(&fixture, &deployment_id).await;
+    assert_eq!(after.current_release_id, before.current_release_id);
+    assert_eq!(after.setup_fingerprint, before.setup_fingerprint);
+    assert_eq!(after.runtime_metadata, before.runtime_metadata);
+
+    // A Terraform registration gets the Terraform recovery.
+    let mut terraform = installed.clone();
+    terraform.source_kind = Some(ImportSourceKind::Terraform);
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &terraform).await;
+    assert_eq!(status, StatusCode::CONFLICT, "body = {json:#}");
+    let message = json["message"].as_str().expect("error message");
+    assert!(message.contains("Terraform apply again"), "{message}");
 }
 
 /// A deployment that moved on to a later release is not rolled back past the code it runs, and
