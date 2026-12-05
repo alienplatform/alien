@@ -2575,17 +2575,11 @@ async fn a_rollback_after_a_later_release_is_not_accepted_and_a_corrected_update
     );
 }
 
-/// What a failed rollout of release D leaves behind: the installed setup C, D's setup
-/// registered and authorized, and D's rollout failed.
-struct FailedSetupUpdate {
-    fixture: Fixture,
-    deployment_id: String,
-    prepared_c_digest: String,
-    prepared_d_digest: String,
-    update_d: StackImportRequest,
-}
-
-async fn a_setup_update_whose_rollout_failed() -> FailedSetupUpdate {
+/// Release D's setup update was registered and applied, then D's rollout failed. The installed
+/// setup is D's, so registering it again needs no authorization, and the next setup update is
+/// compared with D's setup, not with the setup before D.
+#[tokio::test]
+async fn a_setup_update_after_a_failed_rollout_is_compared_with_the_applied_setup() {
     let fixture = make_fixture(Some(stack_with_storage("assets"))).await;
     let installed = aws_s3_import_request("acme-prod", "us-east-1", "assets", "acme-imports");
     let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
@@ -2663,11 +2657,12 @@ async fn a_setup_update_whose_rollout_failed() -> FailedSetupUpdate {
             .map(|authorization| authorization.target_frozen_digest.clone()),
         Some(prepared_d.setup_update_digest())
     );
-    // The update runs: the deployment prepares D, and D's rollout fails. A failed rollout does
-    // not settle which setup is installed, so the authorization stays.
+    // The update runs: the deployment prepares D, and D's rollout fails.
     let mut metadata = pending.runtime_metadata.clone().unwrap();
     metadata.pending_prepared_stack = Some(prepared_d.clone());
     metadata.pending_prepared_release_id = Some(release_d.clone());
+    alien_deployment::adopt_applied_setup(&mut metadata);
+    assert!(metadata.setup_update_authorization.is_none());
     let (store_ref, system_ref, fixture_ref) = (&store, &system, &fixture);
     let (release_d_ref, stack_d_ref) = (&release_d, &stack_d);
     let fail_rollout = |record: DeploymentRecord, metadata: RuntimeMetadata| async move {
@@ -2717,80 +2712,58 @@ async fn a_setup_update_whose_rollout_failed() -> FailedSetupUpdate {
             .expect("the failed rollout is recorded");
     };
     fail_rollout(pending.clone(), metadata).await;
-    let prepared_c_digest = pending
-        .runtime_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.prepared_stack.as_ref())
-        .expect("the installed import records its prepared stack")
-        .setup_update_digest();
-    let prepared_d_digest = prepared_d.setup_update_digest();
-    FailedSetupUpdate {
-        fixture,
-        deployment_id,
-        prepared_c_digest,
-        prepared_d_digest,
-        update_d,
-    }
-}
 
-/// A setup update to D was registered and its rollout failed, then CloudFormation rolled the
-/// stack back and registered the installed release again. The rollback is accepted and the
-/// installed setup is still C's: D's setup was never confirmed. Before, the failed rollout made
-/// D's setup the baseline, and the rollback to C was refused, which ended the stack in
-/// UPDATE_ROLLBACK_FAILED.
-#[tokio::test]
-async fn a_rollback_after_a_failed_rollout_of_the_update_is_accepted_and_keeps_the_installed_setup() {
-    let failed = a_setup_update_whose_rollout_failed().await;
-    let FailedSetupUpdate {
-        fixture,
-        deployment_id,
-        prepared_c_digest,
-        ..
-    } = &failed;
-
-    let installed = aws_s3_import_request("acme-prod", "us-east-1", "assets", "acme-imports");
-    let mut rollback = installed.clone();
-    rollback.release_id = failed.update_d.release_id.clone();
-    let (status, json) = post_import(fixture, Some(&fixture.dg_token), &rollback).await;
+    // D's setup registered again needs no authorization: it is installed.
+    update_d.setup_fingerprint = "setup-d-again".to_string();
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &update_d).await;
     assert_eq!(status, StatusCode::OK, "body = {json:#}");
-
-    let metadata = stored(fixture, deployment_id)
+    let again = store
+        .get_deployment(&system, &deployment_id)
         .await
-        .runtime_metadata
-        .expect("runtime metadata");
-    assert_eq!(
-        metadata
-            .prepared_stack
+        .unwrap()
+        .unwrap();
+    assert!(
+        again
+            .runtime_metadata
             .as_ref()
-            .map(|stack| stack.setup_update_digest()),
-        Some(prepared_c_digest.clone()),
-        "the installed setup is C's"
+            .and_then(|metadata| metadata.setup_update_authorization.as_ref())
+            .is_none(),
+        "D's setup is the installed baseline"
+    );
+
+    // Setup registered it again, and the deployment prepares D again and fails again.
+    let again_metadata = again.runtime_metadata.clone().unwrap();
+    fail_rollout(again, again_metadata).await;
+    // The next release adds one frozen resource: the authorization covers D to E only.
+    let mut update_e = aws_two_store_import_request("acme-prod", "us-east-1", "assets", "extras");
+    update_e.resources.push(ImportedResource {
+        id: "archive".to_string(),
+        resource_type: alien_core::Storage::RESOURCE_TYPE.into(),
+        import_data: serde_json::to_value(AwsStorageImportData {
+            bucket_name: "acme-archive".to_string(),
+            bucket_arn: "arn:aws:s3:::acme-archive".to_string(),
+        })
+        .unwrap(),
+    });
+    update_e.release_id = Some(release_e);
+    update_e.setup_fingerprint = "setup-e".to_string();
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &update_e).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let after = store
+        .get_deployment(&system, &deployment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let authorization = after
+        .runtime_metadata
+        .and_then(|metadata| metadata.setup_update_authorization)
+        .expect("E changes setup");
+    assert_eq!(
+        authorization.baseline_frozen_digest,
+        prepared_d.setup_update_digest(),
+        "E is compared with D's setup"
     );
 }
-
-/// The same failed rollout, then the setup update to D registered again (the stack was updated
-/// again with setup): it settles to D. The registration needs no new authorization.
-#[tokio::test]
-async fn a_setup_update_registered_again_after_a_failed_rollout_settles_to_that_update() {
-    let failed = a_setup_update_whose_rollout_failed().await;
-    let fixture = &failed.fixture;
-
-    let mut again = failed.update_d.clone();
-    again.setup_fingerprint = "setup-d-again".to_string();
-    let (status, json) = post_import(fixture, Some(&fixture.dg_token), &again).await;
-    assert_eq!(status, StatusCode::OK, "body = {json:#}");
-
-    let metadata = stored(fixture, &failed.deployment_id)
-        .await
-        .runtime_metadata
-        .expect("runtime metadata");
-    let authorization = metadata
-        .setup_update_authorization
-        .expect("D's setup update is authorized");
-    assert_eq!(authorization.target_frozen_digest, failed.prepared_d_digest);
-    assert_eq!(authorization.baseline_frozen_digest, failed.prepared_c_digest);
-}
-
 
 /// The update adds a resource behind a gate the installed setup already answered. The rollback
 /// delivers only the installed resources, which contradicts the target release's shared gate if it
