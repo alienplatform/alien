@@ -6511,6 +6511,7 @@ async fn a_rollback_is_not_accepted_late_or_without_the_previous_release() {
                     previous.recorded_at = chrono::Utc::now() - chrono::Duration::hours(3);
                 } else {
                     previous.release_id = None;
+                    previous.running_release_id = None;
                 }
             },
         )

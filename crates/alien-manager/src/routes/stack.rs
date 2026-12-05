@@ -481,7 +481,7 @@ async fn stack_import_as(
         };
         tracing::info!(
             deployment_id = %existing.id,
-            release_id = ?previous.release_id,
+            release_id = ?previous.restore_release_id(),
             "Setup registration returns to the previous setup; deployment targets its release again"
         );
         let setup_metadata = merge_setup_metadata(&existing.setup_metadata, setup_metadata);
@@ -493,7 +493,7 @@ async fn stack_import_as(
             environment_info: existing.environment_info.clone(),
             runtime_metadata,
             setup_metadata,
-            current_release_id: previous.release_id.clone(),
+            current_release_id: previous.restore_release_id().map(str::to_string),
             setup_lane: Some(SetupLane {
                 target: previous.setup_target.clone(),
                 fingerprint: previous.setup_fingerprint.clone(),
@@ -1747,9 +1747,8 @@ pub fn previous_setup_restore_check<'a>(
     // Without the release it ran, a restore would pair the previous stack with the update's
     // release, so it is refused. A stack rollback finishes within the control plane's registration
     // window; after that the record is stale.
-    previous
-        .release_id
-        .as_ref()
+    let restore_release = previous
+        .restore_release_id()
         .ok_or("previous_setup_has_no_release_id")?;
     previous_setup_is_fresh(previous)
         .then_some(())
@@ -1780,17 +1779,15 @@ pub fn previous_setup_restore_check<'a>(
     // was pending) the record names that earlier update's setup, which the row never ran, so the
     // row's lane is the one before it and cannot be compared. Any other setup change since
     // replaces the record, so a record that is still here describes this step.
-    let row_runs_release_before_update = current_release != previous.update_release_id
-        && previous.release_id.as_deref() == Some(current_release);
+    let row_runs_release_before_update =
+        current_release != previous.update_release_id && restore_release == current_release;
     if !row_runs_release_before_update
         && row_fingerprint != previous.setup_fingerprint
         && row_fingerprint != previous.update_setup_fingerprint
     {
         return Err("row_fingerprint_is_neither_previous_nor_update_setup");
     }
-    if current_release != previous.update_release_id
-        && previous.release_id.as_deref() != Some(current_release)
-    {
+    if current_release != previous.update_release_id && restore_release != current_release {
         return Err("current_release_is_neither_previous_nor_update_release");
     }
     if validate_import_handoff(req, &previous.prepared_stack).is_err() {
@@ -1955,7 +1952,7 @@ fn restored_setup_registered_again(existing: &DeploymentRecord, req: &StackImpor
         && existing.setup_target.as_deref() == Some(previous.setup_target.as_str())
         && existing.setup_fingerprint.as_deref() == Some(previous.setup_fingerprint.as_str())
         && existing.setup_fingerprint_version == Some(previous.setup_fingerprint_version)
-        && existing.current_release_id.as_deref() == previous.release_id.as_deref()
+        && existing.current_release_id.as_deref() == previous.restore_release_id()
         && previous.restored_request_digest.as_deref()
             == Some(restore_request_digest(req, &previous.prepared_stack.inputs).as_str())
         && metadata
@@ -2078,6 +2075,7 @@ fn previous_setup_before_update(
         setup_fingerprint: existing.setup_fingerprint.clone()?,
         setup_fingerprint_version: existing.setup_fingerprint_version?,
         release_id: existing.current_release_id.clone(),
+        running_release_id: existing.current_release_id.clone(),
         update_release_id: release_id.to_string(),
         update_setup_fingerprint: req.setup_fingerprint.clone(),
         update_prepared_stack: Some(Box::new(update_stack.clone())),
@@ -2664,6 +2662,10 @@ fn reimport_runtime_metadata(
                     )
                     .map(|mut replaced| {
                         replaced.setup_fingerprint = update_setup_fingerprint;
+                        // The setup is the earlier update's, which never ran: its release is
+                        // the one that update registered with. The deployment still runs
+                        // `running_release_id`, which a rollback returns to.
+                        replaced.release_id = Some(previous.update_release_id.clone());
                         replaced
                     })
                 } else {
@@ -4023,6 +4025,7 @@ mod setup_update_authorization_tests {
                 setup_fingerprint: "old-artifact".into(),
                 setup_fingerprint_version: 1,
                 release_id: Some("old-release".into()),
+                running_release_id: Some("old-release".into()),
                 update_release_id: "update-release".into(),
                 update_setup_fingerprint: "new-artifact".into(),
                 update_prepared_stack: None,
@@ -4188,7 +4191,8 @@ mod setup_update_authorization_tests {
         );
         assert_eq!(previous.update_setup_fingerprint, "b2-artifact");
         assert_eq!(previous.update_release_id, "b2-release");
-        assert_eq!(previous.release_id.as_deref(), Some("old-release"));
+        assert_eq!(previous.restore_release_id(), Some("old-release"));
+        assert_eq!(previous.running_release_id.as_deref(), Some("old-release"));
         assert_eq!(
             previous.prepared_stack, bp_stack,
             "Bp's prepared stack, not the baseline's"
@@ -4215,7 +4219,7 @@ mod setup_update_authorization_tests {
         }];
         let restored = previous_setup_to_restore(&applied, &rollback)
             .expect("Bp's setup registering again is a restore");
-        assert_eq!(restored.release_id.as_deref(), Some("old-release"));
+        assert_eq!(restored.restore_release_id(), Some("old-release"));
     }
 
     /// Update Bp's setup registered and its release failed, then update B2's setup registered and
@@ -4276,7 +4280,13 @@ mod setup_update_authorization_tests {
             import_data: serde_json::json!({}),
         }];
         let result = previous_setup_restore_check(&after_b2, &rollback);
-        assert_eq!(result.map(|p| p.release_id.clone()), Ok(Some("old-release".into())));
+        let previous = result.expect("the rollback restores");
+        // The deployment returns to the release it ran, not to the failed update's release that
+        // the recorded setup belongs to.
+        assert_eq!(previous.restore_release_id(), Some("old-release"));
+        assert_eq!(previous.running_release_id.as_deref(), Some("old-release"));
+        assert_eq!(previous.release_id.as_deref(), Some("update-release"));
+        assert_eq!(previous.setup_fingerprint, "new-artifact");
     }
 
     /// The installed-setup rollback is accepted on main without a recorded previous setup. The
@@ -4305,14 +4315,15 @@ mod setup_update_authorization_tests {
         assert!(is_rollback_to_installed_setup(&existing, &rollback));
 
         // A record that names no release cannot restore.
-        existing
+        let previous = existing
             .runtime_metadata
             .as_mut()
             .unwrap()
             .previous_setup
             .as_mut()
-            .unwrap()
-            .release_id = None;
+            .unwrap();
+        previous.release_id = None;
+        previous.running_release_id = None;
         assert!(previous_setup_to_restore(&existing, &rollback).is_none());
         assert!(registers_replaced_setup(&existing, &rollback));
         assert!(!refuses_replaced_setup(&existing, &rollback));
