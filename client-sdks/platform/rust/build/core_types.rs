@@ -39,6 +39,10 @@ const RAW_RESPONSE_PROPERTIES: &[(&str, &str)] = &[
     ("SyncReconcileResponse", "current"),
 ];
 
+/// Properties of the sync list's deployment item kept as raw JSON, like `Deployment`'s.
+const SYNC_LIST_ITEM_RAW_PROPERTIES: &[&str] =
+    &["runtimeMetadata", "stackState", "environmentInfo"];
+
 /// Points the listed request properties at stub components that progenitor replaces with the
 /// `alien-core` types. Keeps `nullable` and fails when a listed property is gone, so a spec
 /// refresh cannot silently stop the replacement.
@@ -65,6 +69,23 @@ pub fn replace_core_types(spec: &mut Value) {
             .and_then(|s| s.get_mut("properties"))
             .and_then(|p| p.get_mut(*property))
             .unwrap_or_else(|| panic!("{schema}.{property} is missing from the Platform spec"));
+        *slot = json!({"nullable": true});
+    }
+    // The sync list's item is an inline copy of the deployment record, so its state properties
+    // are kept raw for the same reason.
+    for property in SYNC_LIST_ITEM_RAW_PROPERTIES {
+        let slot = schemas
+            .get_mut("SyncListResponse")
+            .and_then(|s| s.get_mut("properties"))
+            .and_then(|p| p.get_mut("deployments"))
+            .and_then(|d| d.get_mut("items"))
+            .and_then(|i| i.get_mut("properties"))
+            .and_then(|p| p.get_mut(*property))
+            .unwrap_or_else(|| {
+                panic!(
+                    "SyncListResponse.deployments[].{property} is missing from the Platform spec"
+                )
+            });
         *slot = json!({"nullable": true});
     }
     for (name, _) in CORE_TYPES {
