@@ -1797,18 +1797,39 @@ pub fn log_previous_setup_not_restored(existing: &DeploymentRecord, req: &StackI
         .as_ref()
         .and_then(|metadata| metadata.previous_setup.as_ref())
     else {
+        tracing::info!(
+            deployment_id = %existing.id,
+            clause = "no_previous_setup",
+            "No previous setup is recorded for this registration to restore"
+        );
         return;
     };
+    let age_seconds = (chrono::Utc::now() - previous.recorded_at).num_seconds();
     if !previous_setup_is_fresh(previous) || previous.restored {
+        tracing::info!(
+            deployment_id = %existing.id,
+            clause = if previous.restored { "previous_setup_already_restored" } else { "previous_setup_not_fresh" },
+            age_seconds,
+            window_seconds = PREVIOUS_SETUP_WINDOW.num_seconds(),
+            previous_release_id = previous.release_id.as_deref(),
+            "A recorded previous setup exists but cannot be restored"
+        );
         return;
     }
-    if let Err(clause) = previous_setup_restore_check(existing, req) {
-        tracing::info!(
+    match previous_setup_restore_check(existing, req) {
+        Err(clause) => tracing::info!(
+            deployment_id = %existing.id,
             clause,
+            age_seconds,
             previous_release_id = previous.release_id.as_deref(),
             current_release_id = existing.current_release_id.as_deref(),
             "A recorded previous setup exists but this registration does not restore it"
-        );
+        ),
+        Ok(_) => tracing::info!(
+            deployment_id = %existing.id,
+            age_seconds,
+            "A recorded previous setup passes the restore check for this registration"
+        ),
     }
 }
 
