@@ -1478,6 +1478,17 @@ fn migrate_legacy_remote_bindings_handoff(
     Ok(())
 }
 
+/// A refused re-import answers 400 without the reason in the manager log, so
+/// record a fixed site name and the error variant (never the message).
+fn refused_reimport(site: &'static str, reason: String) -> AlienError<ErrorData> {
+    tracing::info!(
+        site,
+        variant = "BadRequest",
+        "Re-import of the setup registration refused"
+    );
+    AlienError::new(ErrorData::BadRequest { reason })
+}
+
 fn merge_reimported_stack_state(
     importers: &alien_infra::ImporterRegistry,
     req: &StackImportRequest,
@@ -1491,40 +1502,32 @@ fn merge_reimported_stack_state(
             continue;
         };
         let imported_resource = imported.resources.remove(&resource.id).ok_or_else(|| {
-            AlienError::new(ErrorData::BadRequest {
-                reason: format!(
+            refused_reimport("generated_state_missing_resource", format!(
                     "Imported resource '{}' is missing from generated state",
                     resource.id
-                ),
-            })
+                ))
         })?;
         if existing_resource.resource_type != imported_resource.resource_type {
-            return Err(AlienError::new(ErrorData::BadRequest {
-                reason: format!(
+            return Err(refused_reimport("resource_type_mismatch", format!(
                     "Cannot re-import resource '{}': existing type '{}' does not match imported type '{}'",
                     resource.id, existing_resource.resource_type, imported_resource.resource_type
-                ),
-            }));
+                )));
         }
         let platform = import_platform_for_resource(importers, req, &resource.resource_type);
         if existing_resource
             .controller_platform
             .is_some_and(|existing_platform| existing_platform != platform)
         {
-            return Err(AlienError::new(ErrorData::BadRequest {
-                reason: format!(
+            return Err(refused_reimport("controller_platform_mismatch", format!(
                     "Cannot re-import resource '{}': existing controller platform does not match '{}'",
                     resource.id, platform
-                ),
-            }));
+                )));
         }
         let entry = stack.resources.get(&resource.id).ok_or_else(|| {
-            AlienError::new(ErrorData::BadRequest {
-                reason: format!(
+            refused_reimport("resource_absent_from_prepared_stack", format!(
                     "Imported resource '{}' is absent from the prepared stack",
                     resource.id
-                ),
-            })
+                ))
         })?;
         let mut merged = importers
             .merge_reimport(
@@ -1542,12 +1545,10 @@ fn merge_reimported_stack_state(
                 },
             )
             .map_err(|error| {
-                AlienError::new(ErrorData::BadRequest {
-                    reason: format!(
+                refused_reimport("merge_reimport_failed", format!(
                         "Failed to merge re-imported resource '{}': {}",
                         resource.id, error.message
-                    ),
-                })
+                    ))
             })?;
         merged.dependencies = entry.combined_dependencies();
         imported.resources.insert(resource.id.clone(), merged);
