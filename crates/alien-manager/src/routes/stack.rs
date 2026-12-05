@@ -1502,10 +1502,13 @@ fn merge_reimported_stack_state(
             continue;
         };
         let imported_resource = imported.resources.remove(&resource.id).ok_or_else(|| {
-            refused_reimport("generated_state_missing_resource", format!(
+            refused_reimport(
+                "generated_state_missing_resource",
+                format!(
                     "Imported resource '{}' is missing from generated state",
                     resource.id
-                ))
+                ),
+            )
         })?;
         if existing_resource.resource_type != imported_resource.resource_type {
             return Err(refused_reimport("resource_type_mismatch", format!(
@@ -1524,10 +1527,13 @@ fn merge_reimported_stack_state(
                 )));
         }
         let entry = stack.resources.get(&resource.id).ok_or_else(|| {
-            refused_reimport("resource_absent_from_prepared_stack", format!(
+            refused_reimport(
+                "resource_absent_from_prepared_stack",
+                format!(
                     "Imported resource '{}' is absent from the prepared stack",
                     resource.id
-                ))
+                ),
+            )
         })?;
         let mut merged = importers
             .merge_reimport(
@@ -1545,10 +1551,13 @@ fn merge_reimported_stack_state(
                 },
             )
             .map_err(|error| {
-                refused_reimport("merge_reimport_failed", format!(
+                refused_reimport(
+                    "merge_reimport_failed",
+                    format!(
                         "Failed to merge re-imported resource '{}': {}",
                         resource.id, error.message
-                    ))
+                    ),
+                )
             })?;
         merged.dependencies = entry.combined_dependencies();
         imported.resources.insert(resource.id.clone(), merged);
@@ -2645,10 +2654,14 @@ fn reimport_runtime_metadata(
                 // the one before it. The record names it, with the stack it registered and the
                 // release that is current now. The same artifact registering again (a resend) or
                 // a pending setup that never reached the stack state keeps the older step.
-                let chained = previous.update_prepared_stack.as_deref().cloned().filter(|_| {
-                    req.setup_fingerprint != previous.update_setup_fingerprint
-                        && update_setup_was_imported(existing, &previous)
-                });
+                let chained = previous
+                    .update_prepared_stack
+                    .as_deref()
+                    .cloned()
+                    .filter(|_| {
+                        req.setup_fingerprint != previous.update_setup_fingerprint
+                            && update_setup_was_imported(existing, &previous)
+                    });
                 if let Some(pending_stack) = chained {
                     let update_setup_fingerprint = previous.update_setup_fingerprint.clone();
                     previous_setup_before_update(
@@ -4227,7 +4240,8 @@ mod setup_update_authorization_tests {
     /// the setup the installation had before Bp (its lane was never replaced), while the record B2
     /// left names Bp's setup as the one to return to. Bp's setup registering again must restore.
     #[test]
-    fn a_rollback_to_a_failed_updates_setup_restores_while_the_row_still_runs_the_installed_setup() {
+    fn a_rollback_to_a_failed_updates_setup_restores_while_the_row_still_runs_the_installed_setup()
+    {
         let (mut existing, _) = previous_setup_record();
         let bp_stack = stack("worker", "bp-data");
         let metadata = existing.runtime_metadata.as_mut().unwrap();
@@ -4287,6 +4301,67 @@ mod setup_update_authorization_tests {
         assert_eq!(previous.running_release_id.as_deref(), Some("old-release"));
         assert_eq!(previous.release_id.as_deref(), Some("update-release"));
         assert_eq!(previous.setup_fingerprint, "new-artifact");
+    }
+
+    /// A rollback of an update whose release never reached the row (the first update's rollout
+    /// failed, its setup was adopted) leaves the row on the installed release and installed setup.
+    /// The restore passes the row-lane clause on its own, without the chained-step allowance.
+    #[test]
+    fn a_rollback_with_the_row_on_the_installed_setup_restores_without_the_chained_allowance() {
+        let (mut existing, rollback) = previous_setup_record();
+        existing.current_release_id = Some("old-release".into());
+        existing.setup_fingerprint = Some("old-artifact".into());
+        existing.setup_target = Some("target".into());
+        existing.setup_fingerprint_version = Some(1);
+        let previous = existing
+            .runtime_metadata
+            .as_ref()
+            .unwrap()
+            .previous_setup
+            .as_ref()
+            .unwrap();
+        // The row's lane is the recorded previous setup itself, so the lane clause holds directly.
+        assert_eq!(
+            existing.setup_fingerprint.as_deref(),
+            Some(previous.setup_fingerprint.as_str())
+        );
+        assert_eq!(
+            previous_setup_restore_check(&existing, &rollback).map(|p| p.restore_release_id()),
+            Ok(Some("old-release"))
+        );
+    }
+
+    /// An unrelated setup change replaces the record. A later registration of the older setup is
+    /// then not a restore, even though the row still runs the installed release.
+    #[test]
+    fn a_rollback_after_an_unrelated_setup_change_does_not_restore() {
+        let (mut existing, rollback) = previous_setup_record();
+        existing.current_release_id = Some("old-release".into());
+        existing.setup_fingerprint = Some("old-artifact".into());
+        existing.setup_target = Some("target".into());
+        existing.setup_fingerprint_version = Some(1);
+        existing.status = "update-failed".into();
+        let installed_stack = stack("worker", "data");
+        let mut unrelated = request();
+        unrelated.setup_fingerprint = "unrelated-artifact".into();
+        let metadata = reimport_runtime_metadata(
+            &existing,
+            &installed_stack,
+            &StackState::new(Platform::Aws),
+            "unrelated-release",
+            &unrelated,
+            Default::default(),
+        )
+        .expect("the unrelated setup registers");
+        let mut after = existing.clone();
+        after.runtime_metadata = Some(metadata);
+        // The record now describes the unrelated step: the older setup is not what it returns to.
+        let result = previous_setup_restore_check(&after, &rollback);
+        assert!(
+            result.is_err(),
+            "restored to {:?}",
+            result.map(|p| p.restore_release_id())
+        );
     }
 
     /// The installed-setup rollback is accepted on main without a recorded previous setup. The
