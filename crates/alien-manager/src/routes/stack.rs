@@ -1774,7 +1774,15 @@ pub fn previous_setup_restore_check<'a>(
     if existing.setup_fingerprint_version != Some(version) {
         return Err("row_fingerprint_version_differs");
     }
-    if row_fingerprint != previous.setup_fingerprint
+    // While the row still runs the release from before the update, its setup lane has not moved
+    // to the update's. After a chained step (an update registered while an earlier failed update
+    // was pending) the record names that earlier update's setup, which the row never ran, so the
+    // row's lane is the one before it and cannot be compared. Any other setup change since
+    // replaces the record, so a record that is still here describes this step.
+    let row_runs_release_before_update = current_release != previous.update_release_id
+        && previous.release_id.as_deref() == Some(current_release);
+    if !row_runs_release_before_update
+        && row_fingerprint != previous.setup_fingerprint
         && row_fingerprint != previous.update_setup_fingerprint
     {
         return Err("row_fingerprint_is_neither_previous_nor_update_setup");
@@ -4186,6 +4194,67 @@ mod setup_update_authorization_tests {
         let restored = previous_setup_to_restore(&applied, &rollback)
             .expect("Bp's setup registering again is a restore");
         assert_eq!(restored.release_id.as_deref(), Some("old-release"));
+    }
+
+    /// Update Bp's setup registered and its release failed, then update B2's setup registered and
+    /// CloudFormation rolled B2's update back before B2's release was applied. The row still runs
+    /// the setup the installation had before Bp (its lane was never replaced), while the record B2
+    /// left names Bp's setup as the one to return to. Bp's setup registering again must restore.
+    #[test]
+    fn a_rollback_to_a_failed_updates_setup_restores_while_the_row_still_runs_the_installed_setup() {
+        let (mut existing, _) = previous_setup_record();
+        let bp_stack = stack("worker", "bp-data");
+        let metadata = existing.runtime_metadata.as_mut().unwrap();
+        metadata
+            .previous_setup
+            .as_mut()
+            .unwrap()
+            .update_prepared_stack = Some(Box::new(bp_stack.clone()));
+        metadata.setup_update_authorization = Some(SetupUpdateAuthorization {
+            nonce: "n".into(),
+            baseline_frozen_digest: "a".into(),
+            target_frozen_digest: "b".into(),
+            release_id: "update-release".into(),
+            setup_target: "target".into(),
+            setup_fingerprint: "new-artifact".into(),
+            setup_fingerprint_version: 1,
+        });
+        // The installed release and setup lane are still the row's: Bp's release failed.
+        existing.current_release_id = Some("old-release".into());
+        existing.setup_fingerprint = Some("old-artifact".into());
+        existing.setup_target = Some("target".into());
+        existing.setup_fingerprint_version = Some(1);
+        existing.status = "update-failed".into();
+        existing.stack_state = Some(state_with_frozen("bp-data"));
+
+        let mut b2 = request();
+        b2.setup_fingerprint = "b2-artifact".into();
+        let mut b2_stack = stack("worker", "data");
+        b2_stack.permissions.management = alien_core::permissions::ManagementPermissions::Extend(
+            alien_core::permissions::PermissionProfile::new()
+                .resource("data", ["storage/data-read"]),
+        );
+        let metadata = reimport_runtime_metadata(
+            &existing,
+            &b2_stack,
+            &StackState::new(Platform::Aws),
+            "b2-release",
+            &b2,
+            Default::default(),
+        )
+        .expect("the second update registers");
+        let mut after_b2 = existing.clone();
+        after_b2.runtime_metadata = Some(metadata);
+
+        let mut rollback = request();
+        rollback.setup_fingerprint = "new-artifact".into();
+        rollback.resources = vec![ImportedResource {
+            id: "bp-data".into(),
+            resource_type: Storage::RESOURCE_TYPE,
+            import_data: serde_json::json!({}),
+        }];
+        let result = previous_setup_restore_check(&after_b2, &rollback);
+        assert_eq!(result.map(|p| p.release_id.clone()), Ok(Some("old-release".into())));
     }
 
     /// The installed-setup rollback is accepted on main without a recorded previous setup. The
