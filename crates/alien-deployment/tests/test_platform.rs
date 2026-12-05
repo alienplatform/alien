@@ -1376,6 +1376,78 @@ async fn a_failed_update_of_the_current_target_waits_for_a_retry() {
     assert_eq!(images_sent(worker_id), vec!["test:latest", "test:v2"]);
 }
 
+fn authorize_pending_setup(state: &mut DeploymentState, release_id: &str) {
+    let metadata = state.runtime_metadata.as_mut().expect("runtime metadata");
+    assert_eq!(
+        metadata.pending_prepared_release_id.as_deref(),
+        Some(release_id)
+    );
+    metadata.setup_update_authorization = Some(alien_core::SetupUpdateAuthorization {
+        nonce: "n".to_string(),
+        baseline_frozen_digest: "a".to_string(),
+        target_frozen_digest: "b".to_string(),
+        release_id: release_id.to_string(),
+        setup_target: "t".to_string(),
+        setup_fingerprint: "f".to_string(),
+        setup_fingerprint_version: 1,
+    });
+}
+
+/// The setup update of the failing release was registered, and the rollout failed. Whether
+/// the cloud took that setup is not known: a rollback registration at the installed release
+/// may follow, and so may the same release registered again. The authorization stays until a
+/// registration settles it, so the installed baseline is not moved to the unconfirmed setup.
+#[tokio::test]
+async fn a_failed_update_keeps_the_setup_authorization_for_a_later_registration() {
+    let _vault = test_vault_env().await;
+    let worker_id = "failed-update-keeps-authorization-fn";
+    let config = create_test_config("hash_v1", false);
+    let mut state = updating_to_a_failing_release(&config, worker_id).await;
+    authorize_pending_setup(&mut state, "rel_v2");
+
+    let state = run_to_completion(state, config).await;
+
+    assert_eq!(state.status, DeploymentStatus::UpdateFailed);
+    let authorization = state
+        .runtime_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.setup_update_authorization.as_ref())
+        .expect("a failed rollout does not settle the setup update");
+    assert_eq!(authorization.release_id, "rel_v2");
+}
+
+/// The same, when a newer release supersedes the failing one.
+#[tokio::test]
+async fn a_superseded_failed_update_keeps_the_setup_authorization() {
+    let _vault = test_vault_env().await;
+    let worker_id = "superseded-keeps-authorization-fn";
+    let config = create_test_config("hash_v1", false);
+    let mut state = updating_to_a_failing_release(&config, worker_id).await;
+    authorize_pending_setup(&mut state, "rel_v2");
+    state.target_release = Some(superseding_worker_release(
+        worker_id, "test:v3", "rel_v3", false,
+    ));
+
+    let state = run_until_status(
+        state,
+        config,
+        &[
+            DeploymentStatus::UpdatePending,
+            DeploymentStatus::UpdateFailed,
+            DeploymentStatus::Running,
+        ],
+    )
+    .await;
+
+    assert_eq!(state.status, DeploymentStatus::UpdatePending);
+    let authorization = state
+        .runtime_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.setup_update_authorization.as_ref())
+        .expect("the superseded failure does not settle the setup update");
+    assert_eq!(authorization.release_id, "rel_v2");
+}
+
 /// A release that supersedes the newer target while that target is still being prepared
 /// is the one applied, and the deployment does not loop through the releases in between.
 #[tokio::test]

@@ -5142,3 +5142,48 @@ mod registration_parity_tests;
 
 #[cfg(test)]
 mod azure_first_setup_compute;
+
+#[cfg(test)]
+mod refused_reimport_log_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A refused registration answers 400 and the reason stays out of the manager log, so the
+    /// log names the site and the error variant instead, and never the message (it can carry
+    /// resource ids).
+    #[test]
+    fn a_refused_reimport_logs_its_site_and_variant_but_not_the_message() {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let error = tracing::subscriber::with_default(subscriber, || {
+            refused_reimport(
+                "resource_type_mismatch",
+                "Cannot re-import resource 'secret-resource-id'".to_string(),
+            )
+        });
+
+        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("resource_type_mismatch"), "{logs}");
+        assert!(logs.contains("BadRequest"), "{logs}");
+        assert!(!logs.contains("secret-resource-id"), "{logs}");
+        assert_eq!(error.code, "BAD_REQUEST");
+    }
+}
