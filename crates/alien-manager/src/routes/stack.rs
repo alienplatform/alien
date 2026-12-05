@@ -425,6 +425,9 @@ async fn stack_import_as(
         })
         .into_response();
     }
+    if let Some(existing) = existing_deployment.as_ref() {
+        log_previous_setup_not_restored(existing, &req);
+    }
     // Decided before the target release's gates are resolved: a rollback delivers the installed
     // setup's resources only, which a gate shared with an added resource would contradict.
     // A cloud stack that rolls back a setup update after its setup was imported registers the
@@ -1715,32 +1718,98 @@ pub fn previous_setup_to_restore<'a>(
     existing: &'a DeploymentRecord,
     req: &StackImportRequest,
 ) -> Option<&'a alien_core::PreviousSetup> {
+    previous_setup_restore_check(existing, req).ok()
+}
+
+/// Like [`previous_setup_to_restore`], but names the first condition that failed.
+///
+/// Callers log the name when a fresh, unrestored previous setup exists and no restore is taken,
+/// which is otherwise silent.
+pub fn previous_setup_restore_check<'a>(
+    existing: &'a DeploymentRecord,
+    req: &StackImportRequest,
+) -> Result<&'a alien_core::PreviousSetup, &'static str> {
     let previous = existing
         .runtime_metadata
-        .as_ref()?
-        .previous_setup
-        .as_ref()?;
+        .as_ref()
+        .and_then(|metadata| metadata.previous_setup.as_ref())
+        .ok_or("no_previous_setup")?;
     let version = req.setup_fingerprint_version;
-    let row_fingerprint = existing.setup_fingerprint.as_deref()?;
-    let current_release = existing.current_release_id.as_deref()?;
+    let row_fingerprint = existing
+        .setup_fingerprint
+        .as_deref()
+        .ok_or("row_has_no_setup_fingerprint")?;
+    let current_release = existing
+        .current_release_id
+        .as_deref()
+        .ok_or("row_has_no_current_release")?;
     // Without the release it ran, a restore would pair the previous stack with the update's
     // release, so it is refused. A stack rollback finishes within the control plane's registration
     // window; after that the record is stale.
-    previous.release_id.as_ref()?;
-    previous_setup_is_fresh(previous).then_some(())?;
-    (!previous.restored).then_some(())?;
-    (req.setup_target == previous.setup_target
-        && req.setup_fingerprint == previous.setup_fingerprint
-        && version == previous.setup_fingerprint_version
-        && req.setup_fingerprint != previous.update_setup_fingerprint
-        && existing.setup_target.as_deref() == Some(previous.setup_target.as_str())
-        && existing.setup_fingerprint_version == Some(version)
-        && (row_fingerprint == previous.setup_fingerprint
-            || row_fingerprint == previous.update_setup_fingerprint)
-        && (current_release == previous.update_release_id
-            || previous.release_id.as_deref() == Some(current_release))
-        && validate_import_handoff(req, &previous.prepared_stack).is_ok())
-    .then_some(previous)
+    previous
+        .release_id
+        .as_ref()
+        .ok_or("previous_setup_has_no_release_id")?;
+    previous_setup_is_fresh(previous)
+        .then_some(())
+        .ok_or("previous_setup_not_fresh")?;
+    (!previous.restored)
+        .then_some(())
+        .ok_or("previous_setup_already_restored")?;
+    if req.setup_target != previous.setup_target {
+        return Err("request_setup_target_differs");
+    }
+    if req.setup_fingerprint != previous.setup_fingerprint {
+        return Err("request_fingerprint_is_not_previous_setup");
+    }
+    if version != previous.setup_fingerprint_version {
+        return Err("request_fingerprint_version_differs");
+    }
+    if req.setup_fingerprint == previous.update_setup_fingerprint {
+        return Err("request_is_the_update_setup");
+    }
+    if existing.setup_target.as_deref() != Some(previous.setup_target.as_str()) {
+        return Err("row_setup_target_differs");
+    }
+    if existing.setup_fingerprint_version != Some(version) {
+        return Err("row_fingerprint_version_differs");
+    }
+    if row_fingerprint != previous.setup_fingerprint
+        && row_fingerprint != previous.update_setup_fingerprint
+    {
+        return Err("row_fingerprint_is_neither_previous_nor_update_setup");
+    }
+    if current_release != previous.update_release_id
+        && previous.release_id.as_deref() != Some(current_release)
+    {
+        return Err("current_release_is_neither_previous_nor_update_release");
+    }
+    if validate_import_handoff(req, &previous.prepared_stack).is_err() {
+        return Err("request_resources_differ_from_previous_prepared_stack");
+    }
+    Ok(previous)
+}
+
+/// Logs why a fresh, unrestored previous setup was not restored by `req`.
+pub fn log_previous_setup_not_restored(existing: &DeploymentRecord, req: &StackImportRequest) {
+    let Some(previous) = existing
+        .runtime_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.previous_setup.as_ref())
+    else {
+        return;
+    };
+    if !previous_setup_is_fresh(previous) || previous.restored {
+        return;
+    }
+    if let Err(clause) = previous_setup_restore_check(existing, req) {
+        tracing::info!(
+            clause,
+            previous_release_id = previous.release_id.as_deref(),
+            current_release_id = existing.current_release_id.as_deref(),
+            "A recorded previous setup exists but this registration does not restore it"
+        );
+    }
 }
 
 /// A registration of the setup this deployment replaced, which is not a valid rollback.
