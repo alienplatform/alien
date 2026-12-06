@@ -2076,7 +2076,8 @@ fn previous_setup_before_update(
         setup_fingerprint: existing.setup_fingerprint.clone()?,
         setup_fingerprint_version: existing.setup_fingerprint_version?,
         release_id: existing.current_release_id.clone(),
-        running_release_id: existing.current_release_id.clone(),
+        running_release_id: None,
+        setup_release_id: None,
         update_release_id: release_id.to_string(),
         update_setup_fingerprint: req.setup_fingerprint.clone(),
         update_prepared_stack: Some(Box::new(update_stack.clone())),
@@ -2668,9 +2669,10 @@ fn reimport_runtime_metadata(
                     .map(|mut replaced| {
                         replaced.setup_fingerprint = update_setup_fingerprint;
                         // The setup is the earlier update's, which never ran: its release is
-                        // the one that update registered with. The deployment still runs
-                        // `running_release_id`, which a rollback returns to.
-                        replaced.release_id = Some(previous.update_release_id.clone());
+                        // the one that update registered with. `release_id` stays the release
+                        // the deployment runs, which a rollback returns to (and which a manager
+                        // that predates `setup_release_id` reads).
+                        replaced.setup_release_id = Some(previous.update_release_id.clone());
                         replaced
                     })
                 } else {
@@ -4030,7 +4032,8 @@ mod setup_update_authorization_tests {
                 setup_fingerprint: "old-artifact".into(),
                 setup_fingerprint_version: 1,
                 release_id: Some("old-release".into()),
-                running_release_id: Some("old-release".into()),
+                running_release_id: None,
+                setup_release_id: None,
                 update_release_id: "update-release".into(),
                 update_setup_fingerprint: "new-artifact".into(),
                 update_prepared_stack: None,
@@ -4197,7 +4200,12 @@ mod setup_update_authorization_tests {
         assert_eq!(previous.update_setup_fingerprint, "b2-artifact");
         assert_eq!(previous.update_release_id, "b2-release");
         assert_eq!(previous.restore_release_id(), Some("old-release"));
-        assert_eq!(previous.running_release_id.as_deref(), Some("old-release"));
+        // A manager that knows only `releaseId` (its old meaning: the release that ran) reads
+        // the running release from the written record, never the failed update's release.
+        let written = serde_json::to_value(&previous).unwrap();
+        assert_eq!(written["releaseId"], "old-release");
+        assert!(written.get("runningReleaseId").is_none());
+        assert_eq!(written["setupReleaseId"], "update-release");
         assert_eq!(
             previous.prepared_stack, bp_stack,
             "Bp's prepared stack, not the baseline's"
@@ -4291,8 +4299,8 @@ mod setup_update_authorization_tests {
         // The deployment returns to the release it ran, not to the failed update's release that
         // the recorded setup belongs to.
         assert_eq!(previous.restore_release_id(), Some("old-release"));
-        assert_eq!(previous.running_release_id.as_deref(), Some("old-release"));
-        assert_eq!(previous.release_id.as_deref(), Some("update-release"));
+        assert_eq!(previous.release_id.as_deref(), Some("old-release"));
+        assert_eq!(previous.setup_release_id.as_deref(), Some("update-release"));
         assert_eq!(previous.setup_fingerprint, "new-artifact");
     }
 

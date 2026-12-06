@@ -58,12 +58,16 @@ pub struct PreviousSetup {
     pub setup_fingerprint: String,
     /// Fingerprint contract version of the previous setup.
     pub setup_fingerprint_version: u32,
-    /// Release the deployment ran with the previous setup, when it was recorded.
+    /// Release the deployment was running when the update registered, which a rollback returns
+    /// to, when it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_id: Option<String>,
-    /// Release the deployment was running when the update registered, which a rollback returns
-    /// to. It differs from `release_id` when the setup in the record is an earlier update's that
-    /// never ran. Absent in records written before it existed: they fall back to `release_id`.
+    /// Release the recorded setup belongs to, when that is not the running release: the setup
+    /// is an earlier update's that never ran. Absent when the setup is the one `release_id` ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_release_id: Option<String>,
+    /// Only read, never written: an interim record kept the running release here while
+    /// `release_id` named the setup's release. When present it wins over `release_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_release_id: Option<String>,
     /// Release the update was registered with.
@@ -102,8 +106,8 @@ pub struct PreviousSetup {
 }
 
 impl PreviousSetup {
-    /// The release a rollback returns the deployment to: the one it was running, or for a record
-    /// written before that was kept separately, the setup's release.
+    /// The release a rollback returns the deployment to: the running release recorded in
+    /// `release_id`, or the interim `running_release_id` when a record carries one.
     pub fn restore_release_id(&self) -> Option<&str> {
         self.running_release_id
             .as_deref()
@@ -969,6 +973,8 @@ mod tests {
         assert_eq!(old.restore_release_id(), Some("rel_setup"));
         assert_eq!(serde_json::to_value(&old).unwrap(), json);
 
+        // The interim shape: `releaseId` names the setup's release, `runningReleaseId` the one
+        // that ran. It still restores to the running release.
         json["runningReleaseId"] = serde_json::json!("rel_running");
         let new: PreviousSetup = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(new.restore_release_id(), Some("rel_running"));
