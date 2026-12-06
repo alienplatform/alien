@@ -425,6 +425,9 @@ async fn stack_import_as(
         })
         .into_response();
     }
+    if let Some(existing) = existing_deployment.as_ref() {
+        log_previous_setup_not_restored(existing, &req);
+    }
     // Decided before the target release's gates are resolved: a rollback delivers the installed
     // setup's resources only, which a gate shared with an added resource would contradict.
     // A cloud stack that rolls back a setup update after its setup was imported registers the
@@ -478,7 +481,7 @@ async fn stack_import_as(
         };
         tracing::info!(
             deployment_id = %existing.id,
-            release_id = ?previous.release_id,
+            release_id = ?previous.restore_release_id(),
             "Setup registration returns to the previous setup; deployment targets its release again"
         );
         let setup_metadata = merge_setup_metadata(&existing.setup_metadata, setup_metadata);
@@ -490,7 +493,7 @@ async fn stack_import_as(
             environment_info: existing.environment_info.clone(),
             runtime_metadata,
             setup_metadata,
-            current_release_id: previous.release_id.clone(),
+            current_release_id: previous.restore_release_id().map(str::to_string),
             setup_lane: Some(SetupLane {
                 target: previous.setup_target.clone(),
                 fingerprint: previous.setup_fingerprint.clone(),
@@ -1475,6 +1478,17 @@ fn migrate_legacy_remote_bindings_handoff(
     Ok(())
 }
 
+/// A refused re-import answers 400 without the reason in the manager log, so
+/// record a fixed site name and the error variant (never the message).
+fn refused_reimport(site: &'static str, reason: String) -> AlienError<ErrorData> {
+    tracing::info!(
+        site,
+        variant = "BadRequest",
+        "Re-import of the setup registration refused"
+    );
+    AlienError::new(ErrorData::BadRequest { reason })
+}
+
 fn merge_reimported_stack_state(
     importers: &alien_infra::ImporterRegistry,
     req: &StackImportRequest,
@@ -1488,40 +1502,38 @@ fn merge_reimported_stack_state(
             continue;
         };
         let imported_resource = imported.resources.remove(&resource.id).ok_or_else(|| {
-            AlienError::new(ErrorData::BadRequest {
-                reason: format!(
+            refused_reimport(
+                "generated_state_missing_resource",
+                format!(
                     "Imported resource '{}' is missing from generated state",
                     resource.id
                 ),
-            })
+            )
         })?;
         if existing_resource.resource_type != imported_resource.resource_type {
-            return Err(AlienError::new(ErrorData::BadRequest {
-                reason: format!(
+            return Err(refused_reimport("resource_type_mismatch", format!(
                     "Cannot re-import resource '{}': existing type '{}' does not match imported type '{}'",
                     resource.id, existing_resource.resource_type, imported_resource.resource_type
-                ),
-            }));
+                )));
         }
         let platform = import_platform_for_resource(importers, req, &resource.resource_type);
         if existing_resource
             .controller_platform
             .is_some_and(|existing_platform| existing_platform != platform)
         {
-            return Err(AlienError::new(ErrorData::BadRequest {
-                reason: format!(
+            return Err(refused_reimport("controller_platform_mismatch", format!(
                     "Cannot re-import resource '{}': existing controller platform does not match '{}'",
                     resource.id, platform
-                ),
-            }));
+                )));
         }
         let entry = stack.resources.get(&resource.id).ok_or_else(|| {
-            AlienError::new(ErrorData::BadRequest {
-                reason: format!(
+            refused_reimport(
+                "resource_absent_from_prepared_stack",
+                format!(
                     "Imported resource '{}' is absent from the prepared stack",
                     resource.id
                 ),
-            })
+            )
         })?;
         let mut merged = importers
             .merge_reimport(
@@ -1539,12 +1551,13 @@ fn merge_reimported_stack_state(
                 },
             )
             .map_err(|error| {
-                AlienError::new(ErrorData::BadRequest {
-                    reason: format!(
+                refused_reimport(
+                    "merge_reimport_failed",
+                    format!(
                         "Failed to merge re-imported resource '{}': {}",
                         resource.id, error.message
                     ),
-                })
+                )
             })?;
         merged.dependencies = entry.combined_dependencies();
         imported.resources.insert(resource.id.clone(), merged);
@@ -1715,32 +1728,116 @@ pub fn previous_setup_to_restore<'a>(
     existing: &'a DeploymentRecord,
     req: &StackImportRequest,
 ) -> Option<&'a alien_core::PreviousSetup> {
+    previous_setup_restore_check(existing, req).ok()
+}
+
+/// Like [`previous_setup_to_restore`], but names the first condition that failed.
+///
+/// Callers log the name when a fresh, unrestored previous setup exists and no restore is taken,
+/// which is otherwise silent.
+pub fn previous_setup_restore_check<'a>(
+    existing: &'a DeploymentRecord,
+    req: &StackImportRequest,
+) -> Result<&'a alien_core::PreviousSetup, &'static str> {
     let previous = existing
         .runtime_metadata
-        .as_ref()?
-        .previous_setup
-        .as_ref()?;
+        .as_ref()
+        .and_then(|metadata| metadata.previous_setup.as_ref())
+        .ok_or("no_previous_setup")?;
     let version = req.setup_fingerprint_version;
-    let row_fingerprint = existing.setup_fingerprint.as_deref()?;
-    let current_release = existing.current_release_id.as_deref()?;
+    let row_fingerprint = existing
+        .setup_fingerprint
+        .as_deref()
+        .ok_or("row_has_no_setup_fingerprint")?;
+    let current_release = existing
+        .current_release_id
+        .as_deref()
+        .ok_or("row_has_no_current_release")?;
     // Without the release it ran, a restore would pair the previous stack with the update's
     // release, so it is refused. A stack rollback finishes within the control plane's registration
     // window; after that the record is stale.
-    previous.release_id.as_ref()?;
-    previous_setup_is_fresh(previous).then_some(())?;
-    (!previous.restored).then_some(())?;
-    (req.setup_target == previous.setup_target
-        && req.setup_fingerprint == previous.setup_fingerprint
-        && version == previous.setup_fingerprint_version
-        && req.setup_fingerprint != previous.update_setup_fingerprint
-        && existing.setup_target.as_deref() == Some(previous.setup_target.as_str())
-        && existing.setup_fingerprint_version == Some(version)
-        && (row_fingerprint == previous.setup_fingerprint
-            || row_fingerprint == previous.update_setup_fingerprint)
-        && (current_release == previous.update_release_id
-            || previous.release_id.as_deref() == Some(current_release))
-        && validate_import_handoff(req, &previous.prepared_stack).is_ok())
-    .then_some(previous)
+    let restore_release = previous
+        .restore_release_id()
+        .ok_or("previous_setup_has_no_release_id")?;
+    previous_setup_is_fresh(previous)
+        .then_some(())
+        .ok_or("previous_setup_not_fresh")?;
+    (!previous.restored)
+        .then_some(())
+        .ok_or("previous_setup_already_restored")?;
+    if req.setup_target != previous.setup_target {
+        return Err("request_setup_target_differs");
+    }
+    if req.setup_fingerprint != previous.setup_fingerprint {
+        return Err("request_fingerprint_is_not_previous_setup");
+    }
+    if version != previous.setup_fingerprint_version {
+        return Err("request_fingerprint_version_differs");
+    }
+    if req.setup_fingerprint == previous.update_setup_fingerprint {
+        return Err("request_is_the_update_setup");
+    }
+    if existing.setup_target.as_deref() != Some(previous.setup_target.as_str()) {
+        return Err("row_setup_target_differs");
+    }
+    if existing.setup_fingerprint_version != Some(version) {
+        return Err("row_fingerprint_version_differs");
+    }
+    if row_fingerprint != previous.setup_fingerprint
+        && row_fingerprint != previous.update_setup_fingerprint
+    {
+        return Err("row_fingerprint_is_neither_previous_nor_update_setup");
+    }
+    if current_release != previous.update_release_id && restore_release != current_release {
+        return Err("current_release_is_neither_previous_nor_update_release");
+    }
+    if validate_import_handoff(req, &previous.prepared_stack).is_err() {
+        return Err("request_resources_differ_from_previous_prepared_stack");
+    }
+    Ok(previous)
+}
+
+/// Logs why a fresh, unrestored previous setup was not restored by `req`.
+pub fn log_previous_setup_not_restored(existing: &DeploymentRecord, req: &StackImportRequest) {
+    let Some(previous) = existing
+        .runtime_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.previous_setup.as_ref())
+    else {
+        tracing::info!(
+            deployment_id = %existing.id,
+            clause = "no_previous_setup",
+            "No previous setup is recorded for this registration to restore"
+        );
+        return;
+    };
+    let age_seconds = (chrono::Utc::now() - previous.recorded_at).num_seconds();
+    if !previous_setup_is_fresh(previous) || previous.restored {
+        tracing::info!(
+            deployment_id = %existing.id,
+            clause = if previous.restored { "previous_setup_already_restored" } else { "previous_setup_not_fresh" },
+            age_seconds,
+            window_seconds = PREVIOUS_SETUP_WINDOW.num_seconds(),
+            previous_release_id = previous.release_id.as_deref(),
+            "A recorded previous setup exists but cannot be restored"
+        );
+        return;
+    }
+    match previous_setup_restore_check(existing, req) {
+        Err(clause) => tracing::info!(
+            deployment_id = %existing.id,
+            clause,
+            age_seconds,
+            previous_release_id = previous.release_id.as_deref(),
+            current_release_id = existing.current_release_id.as_deref(),
+            "A recorded previous setup exists but this registration does not restore it"
+        ),
+        Ok(_) => tracing::info!(
+            deployment_id = %existing.id,
+            age_seconds,
+            "A recorded previous setup passes the restore check for this registration"
+        ),
+    }
 }
 
 /// A registration of the setup this deployment replaced, which is not a valid rollback.
@@ -1856,7 +1953,7 @@ fn restored_setup_registered_again(existing: &DeploymentRecord, req: &StackImpor
         && existing.setup_target.as_deref() == Some(previous.setup_target.as_str())
         && existing.setup_fingerprint.as_deref() == Some(previous.setup_fingerprint.as_str())
         && existing.setup_fingerprint_version == Some(previous.setup_fingerprint_version)
-        && existing.current_release_id.as_deref() == previous.release_id.as_deref()
+        && existing.current_release_id.as_deref() == previous.restore_release_id()
         && previous.restored_request_digest.as_deref()
             == Some(restore_request_digest(req, &previous.prepared_stack.inputs).as_str())
         && metadata
@@ -1979,6 +2076,8 @@ fn previous_setup_before_update(
         setup_fingerprint: existing.setup_fingerprint.clone()?,
         setup_fingerprint_version: existing.setup_fingerprint_version?,
         release_id: existing.current_release_id.clone(),
+        running_release_id: None,
+        setup_release_id: None,
         update_release_id: release_id.to_string(),
         update_setup_fingerprint: req.setup_fingerprint.clone(),
         update_prepared_stack: Some(Box::new(update_stack.clone())),
@@ -2548,10 +2647,14 @@ fn reimport_runtime_metadata(
                 // the one before it. The record names it, with the stack it registered and the
                 // release that is current now. The same artifact registering again (a resend) or
                 // a pending setup that never reached the stack state keeps the older step.
-                let chained = previous.update_prepared_stack.as_deref().cloned().filter(|_| {
-                    req.setup_fingerprint != previous.update_setup_fingerprint
-                        && update_setup_was_imported(existing, &previous)
-                });
+                let chained = previous
+                    .update_prepared_stack
+                    .as_deref()
+                    .cloned()
+                    .filter(|_| {
+                        req.setup_fingerprint != previous.update_setup_fingerprint
+                            && update_setup_was_imported(existing, &previous)
+                    });
                 if let Some(pending_stack) = chained {
                     let update_setup_fingerprint = previous.update_setup_fingerprint.clone();
                     previous_setup_before_update(
@@ -2565,6 +2668,11 @@ fn reimport_runtime_metadata(
                     )
                     .map(|mut replaced| {
                         replaced.setup_fingerprint = update_setup_fingerprint;
+                        // The setup is the earlier update's, which never ran: its release is
+                        // the one that update registered with. `release_id` stays the release
+                        // the deployment runs, which a rollback returns to (and which a manager
+                        // that predates `setup_release_id` reads).
+                        replaced.setup_release_id = Some(previous.update_release_id.clone());
                         replaced
                     })
                 } else {
@@ -3924,6 +4032,8 @@ mod setup_update_authorization_tests {
                 setup_fingerprint: "old-artifact".into(),
                 setup_fingerprint_version: 1,
                 release_id: Some("old-release".into()),
+                running_release_id: None,
+                setup_release_id: None,
                 update_release_id: "update-release".into(),
                 update_setup_fingerprint: "new-artifact".into(),
                 update_prepared_stack: None,
@@ -4089,7 +4199,13 @@ mod setup_update_authorization_tests {
         );
         assert_eq!(previous.update_setup_fingerprint, "b2-artifact");
         assert_eq!(previous.update_release_id, "b2-release");
-        assert_eq!(previous.release_id.as_deref(), Some("old-release"));
+        assert_eq!(previous.restore_release_id(), Some("old-release"));
+        // A manager that knows only `releaseId` (its old meaning: the release that ran) reads
+        // the running release from the written record, never the failed update's release.
+        let written = serde_json::to_value(&previous).unwrap();
+        assert_eq!(written["releaseId"], "old-release");
+        assert!(written.get("runningReleaseId").is_none());
+        assert_eq!(written["setupReleaseId"], "update-release");
         assert_eq!(
             previous.prepared_stack, bp_stack,
             "Bp's prepared stack, not the baseline's"
@@ -4116,7 +4232,137 @@ mod setup_update_authorization_tests {
         }];
         let restored = previous_setup_to_restore(&applied, &rollback)
             .expect("Bp's setup registering again is a restore");
-        assert_eq!(restored.release_id.as_deref(), Some("old-release"));
+        assert_eq!(restored.restore_release_id(), Some("old-release"));
+    }
+
+    /// Update Bp's setup registered and its release failed, and Bp's setup was adopted, so the row
+    /// carries Bp's setup lane while it still runs the installed release. Then update B2's setup
+    /// registered, recording Bp's setup as the one to return to, and CloudFormation rolled B2's
+    /// update back before B2's release was applied. Bp's setup registering again must restore,
+    /// with no allowance for a row lane that differs from the recorded one.
+    #[test]
+    fn a_rollback_to_a_failed_updates_setup_restores_when_the_row_carries_that_setup()
+    {
+        let (mut existing, _) = previous_setup_record();
+        let bp_stack = stack("worker", "bp-data");
+        let metadata = existing.runtime_metadata.as_mut().unwrap();
+        metadata
+            .previous_setup
+            .as_mut()
+            .unwrap()
+            .update_prepared_stack = Some(Box::new(bp_stack.clone()));
+        metadata.setup_update_authorization = Some(SetupUpdateAuthorization {
+            nonce: "n".into(),
+            baseline_frozen_digest: "a".into(),
+            target_frozen_digest: "b".into(),
+            release_id: "update-release".into(),
+            setup_target: "target".into(),
+            setup_fingerprint: "new-artifact".into(),
+            setup_fingerprint_version: 1,
+        });
+        // The installed release and setup lane are still the row's: Bp's release failed.
+        existing.current_release_id = Some("old-release".into());
+        existing.setup_fingerprint = Some("new-artifact".into());
+        existing.setup_target = Some("target".into());
+        existing.setup_fingerprint_version = Some(1);
+        existing.status = "update-failed".into();
+        existing.stack_state = Some(state_with_frozen("bp-data"));
+
+        let mut b2 = request();
+        b2.setup_fingerprint = "b2-artifact".into();
+        let mut b2_stack = stack("worker", "data");
+        b2_stack.permissions.management = alien_core::permissions::ManagementPermissions::Extend(
+            alien_core::permissions::PermissionProfile::new()
+                .resource("data", ["storage/data-read"]),
+        );
+        let metadata = reimport_runtime_metadata(
+            &existing,
+            &b2_stack,
+            &StackState::new(Platform::Aws),
+            "b2-release",
+            &b2,
+            Default::default(),
+        )
+        .expect("the second update registers");
+        let mut after_b2 = existing.clone();
+        after_b2.runtime_metadata = Some(metadata);
+
+        let mut rollback = request();
+        rollback.setup_fingerprint = "new-artifact".into();
+        rollback.resources = vec![ImportedResource {
+            id: "bp-data".into(),
+            resource_type: Storage::RESOURCE_TYPE,
+            import_data: serde_json::json!({}),
+        }];
+        let result = previous_setup_restore_check(&after_b2, &rollback);
+        let previous = result.expect("the rollback restores");
+        // The deployment returns to the release it ran, not to the failed update's release that
+        // the recorded setup belongs to.
+        assert_eq!(previous.restore_release_id(), Some("old-release"));
+        assert_eq!(previous.release_id.as_deref(), Some("old-release"));
+        assert_eq!(previous.setup_release_id.as_deref(), Some("update-release"));
+        assert_eq!(previous.setup_fingerprint, "new-artifact");
+    }
+
+    /// A rollback of an update whose release never reached the row (the first update's rollout
+    /// failed, its setup was adopted) leaves the row on the installed release and installed setup.
+    /// The restore passes the row-lane clause on its own, without the chained-step allowance.
+    #[test]
+    fn a_rollback_with_the_row_on_the_installed_setup_restores_without_the_chained_allowance() {
+        let (mut existing, rollback) = previous_setup_record();
+        existing.current_release_id = Some("old-release".into());
+        existing.setup_fingerprint = Some("old-artifact".into());
+        existing.setup_target = Some("target".into());
+        existing.setup_fingerprint_version = Some(1);
+        let previous = existing
+            .runtime_metadata
+            .as_ref()
+            .unwrap()
+            .previous_setup
+            .as_ref()
+            .unwrap();
+        // The row's lane is the recorded previous setup itself, so the lane clause holds directly.
+        assert_eq!(
+            existing.setup_fingerprint.as_deref(),
+            Some(previous.setup_fingerprint.as_str())
+        );
+        assert_eq!(
+            previous_setup_restore_check(&existing, &rollback).map(|p| p.restore_release_id()),
+            Ok(Some("old-release"))
+        );
+    }
+
+    /// An unrelated setup change replaces the record. A later registration of the older setup is
+    /// then not a restore, even though the row still runs the installed release.
+    #[test]
+    fn a_rollback_after_an_unrelated_setup_change_does_not_restore() {
+        let (mut existing, rollback) = previous_setup_record();
+        existing.current_release_id = Some("old-release".into());
+        existing.setup_fingerprint = Some("old-artifact".into());
+        existing.setup_target = Some("target".into());
+        existing.setup_fingerprint_version = Some(1);
+        existing.status = "update-failed".into();
+        let installed_stack = stack("worker", "data");
+        let mut unrelated = request();
+        unrelated.setup_fingerprint = "unrelated-artifact".into();
+        let metadata = reimport_runtime_metadata(
+            &existing,
+            &installed_stack,
+            &StackState::new(Platform::Aws),
+            "unrelated-release",
+            &unrelated,
+            Default::default(),
+        )
+        .expect("the unrelated setup registers");
+        let mut after = existing.clone();
+        after.runtime_metadata = Some(metadata);
+        // The record now describes the unrelated step: the older setup is not what it returns to.
+        let result = previous_setup_restore_check(&after, &rollback);
+        assert!(
+            result.is_err(),
+            "restored to {:?}",
+            result.map(|p| p.restore_release_id())
+        );
     }
 
     /// The installed-setup rollback is accepted on main without a recorded previous setup. The
@@ -4145,14 +4391,15 @@ mod setup_update_authorization_tests {
         assert!(is_rollback_to_installed_setup(&existing, &rollback));
 
         // A record that names no release cannot restore.
-        existing
+        let previous = existing
             .runtime_metadata
             .as_mut()
             .unwrap()
             .previous_setup
             .as_mut()
-            .unwrap()
-            .release_id = None;
+            .unwrap();
+        previous.release_id = None;
+        previous.running_release_id = None;
         assert!(previous_setup_to_restore(&existing, &rollback).is_none());
         assert!(registers_replaced_setup(&existing, &rollback));
         assert!(!refuses_replaced_setup(&existing, &rollback));

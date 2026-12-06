@@ -58,9 +58,18 @@ pub struct PreviousSetup {
     pub setup_fingerprint: String,
     /// Fingerprint contract version of the previous setup.
     pub setup_fingerprint_version: u32,
-    /// Release the deployment ran with the previous setup, when it was recorded.
+    /// Release the deployment was running when the update registered, which a rollback returns
+    /// to, when it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_id: Option<String>,
+    /// Release the recorded setup belongs to, when that is not the running release: the setup
+    /// is an earlier update's that never ran. Absent when the setup is the one `release_id` ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_release_id: Option<String>,
+    /// Only read, never written: an interim record kept the running release here while
+    /// `release_id` named the setup's release. When present it wins over `release_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_release_id: Option<String>,
     /// Release the update was registered with.
     pub update_release_id: String,
     /// Artifact revision of the update itself, which is not a rollback target.
@@ -94,6 +103,16 @@ pub struct PreviousSetup {
     /// resource's setup), so the stack state cannot show that it was imported.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub frozen_state_unchanged: bool,
+}
+
+impl PreviousSetup {
+    /// The release a rollback returns the deployment to: the running release recorded in
+    /// `release_id`, or the interim `running_release_id` when a record carries one.
+    pub fn restore_release_id(&self) -> Option<&str> {
+        self.running_release_id
+            .as_deref()
+            .or(self.release_id.as_deref())
+    }
 }
 
 /// A setup report the manager declined, for display next to the waiting update.
@@ -942,6 +961,24 @@ mod tests {
         let parsed: PreviousSetup = serde_json::from_value(old.clone()).unwrap();
         assert!(!parsed.frozen_state_unchanged);
         assert_eq!(serde_json::to_value(&parsed).unwrap(), old);
+    }
+
+    /// A record written before the running release was kept separately returns to the setup's
+    /// release; one that names the running release returns to that, and writes it back.
+    #[test]
+    fn previous_setup_returns_to_the_running_release_when_it_is_recorded() {
+        let mut json = previous_setup_json();
+        json["releaseId"] = serde_json::json!("rel_setup");
+        let old: PreviousSetup = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(old.restore_release_id(), Some("rel_setup"));
+        assert_eq!(serde_json::to_value(&old).unwrap(), json);
+
+        // The interim shape: `releaseId` names the setup's release, `runningReleaseId` the one
+        // that ran. It still restores to the running release.
+        json["runningReleaseId"] = serde_json::json!("rel_running");
+        let new: PreviousSetup = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(new.restore_release_id(), Some("rel_running"));
+        assert_eq!(serde_json::to_value(&new).unwrap(), json);
     }
 
     /// The previous release's `PreviousSetup`: the same fields without `frozen_state_unchanged`

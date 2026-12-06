@@ -179,6 +179,8 @@ fn fully_populated_previous_setup(at: chrono::DateTime<chrono::Utc>) -> alien_co
         setup_fingerprint: "previous-fingerprint".to_string(),
         setup_fingerprint_version: 2,
         release_id: Some("rel_ffffffffffffffffffffffffffff".to_string()),
+        running_release_id: Some("rel_hhhhhhhhhhhhhhhhhhhhhhhhhhhh".to_string()),
+        setup_release_id: Some("rel_iiiiiiiiiiiiiiiiiiiiiiiiiiii".to_string()),
         update_release_id: "rel_gggggggggggggggggggggggggggg".to_string(),
         update_setup_fingerprint: "update-fingerprint".to_string(),
         prepared_stack: prepared_stack.clone(),

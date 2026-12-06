@@ -2344,6 +2344,61 @@ async fn stored(fixture: &Fixture, deployment_id: &str) -> alien_manager::traits
         .unwrap()
 }
 
+/// The update's setup was imported and applied, then the update's rollout failed and the
+/// deployment adopted the applied setup as its baseline. CloudFormation then cancels the stack
+/// update and registers the installed setup again: that is the rollback to the setup before the
+/// update. It is accepted through the recorded previous setup, not merged into the adopted state.
+#[tokio::test]
+async fn a_rollback_after_a_failed_rollout_that_adopted_the_update_returns_to_the_previous_setup() {
+    let (fixture, deployment_id, installed, update) = install_then_register_update().await;
+    let previous = stored(&fixture, &deployment_id)
+        .await
+        .runtime_metadata
+        .and_then(|metadata| metadata.previous_setup)
+        .expect("the update records the setup before it");
+    let c_prepared = previous.prepared_stack.clone();
+    let update_release = update.release_id.clone().unwrap();
+    let d_prepared = stack_with_storage("assets").add_extra_storage("extras");
+
+    report_deployment(
+        &fixture,
+        &deployment_id,
+        DeploymentStatus::UpdateFailed,
+        fixture.release_id.as_deref().unwrap(),
+        |metadata| {
+            metadata.pending_prepared_stack = Some(d_prepared.clone());
+            metadata.pending_prepared_release_id = Some(update_release.clone());
+            alien_deployment::adopt_applied_setup(metadata);
+        },
+    )
+    .await;
+    let failed = stored(&fixture, &deployment_id).await;
+    let failed_metadata = failed.runtime_metadata.as_ref().unwrap();
+    assert!(failed_metadata.setup_update_authorization.is_none());
+    assert!(
+        failed_metadata.previous_setup.is_some(),
+        "adopting the applied setup keeps the way back"
+    );
+
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let after = stored(&fixture, &deployment_id).await;
+    assert_eq!(
+        after.current_release_id.as_deref(),
+        fixture.release_id.as_deref()
+    );
+    let metadata = after.runtime_metadata.as_ref().unwrap();
+    assert!(metadata.previous_setup.as_ref().is_some_and(|p| p.restored));
+    assert_eq!(metadata.prepared_stack.as_ref(), Some(&c_prepared));
+    assert!(metadata.setup_update_authorization.is_none());
+    assert!(!after
+        .stack_state
+        .as_ref()
+        .unwrap()
+        .resources
+        .contains_key("extras"));
+}
+
 /// D's setup was imported and applied (the deployment runs D), then a later resource of the same
 /// stack update fails and CloudFormation registers C's setup again. The deployment returns to
 /// C's setup and release, and D's own artifact registered again is still a no-op.
@@ -6456,6 +6511,7 @@ async fn a_rollback_is_not_accepted_late_or_without_the_previous_release() {
                     previous.recorded_at = chrono::Utc::now() - chrono::Duration::hours(3);
                 } else {
                     previous.release_id = None;
+                    previous.running_release_id = None;
                 }
             },
         )
