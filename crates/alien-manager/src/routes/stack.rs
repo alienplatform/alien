@@ -1783,15 +1783,7 @@ pub fn previous_setup_restore_check<'a>(
     if existing.setup_fingerprint_version != Some(version) {
         return Err("row_fingerprint_version_differs");
     }
-    // While the row still runs the release from before the update, its setup lane has not moved
-    // to the update's. After a chained step (an update registered while an earlier failed update
-    // was pending) the record names that earlier update's setup, which the row never ran, so the
-    // row's lane is the one before it and cannot be compared. Any other setup change since
-    // replaces the record, so a record that is still here describes this step.
-    let row_runs_release_before_update =
-        current_release != previous.update_release_id && restore_release == current_release;
-    if !row_runs_release_before_update
-        && row_fingerprint != previous.setup_fingerprint
+    if row_fingerprint != previous.setup_fingerprint
         && row_fingerprint != previous.update_setup_fingerprint
     {
         return Err("row_fingerprint_is_neither_previous_nor_update_setup");
@@ -4235,12 +4227,13 @@ mod setup_update_authorization_tests {
         assert_eq!(restored.restore_release_id(), Some("old-release"));
     }
 
-    /// Update Bp's setup registered and its release failed, then update B2's setup registered and
-    /// CloudFormation rolled B2's update back before B2's release was applied. The row still runs
-    /// the setup the installation had before Bp (its lane was never replaced), while the record B2
-    /// left names Bp's setup as the one to return to. Bp's setup registering again must restore.
+    /// Update Bp's setup registered and its release failed, and Bp's setup was adopted, so the row
+    /// carries Bp's setup lane while it still runs the installed release. Then update B2's setup
+    /// registered, recording Bp's setup as the one to return to, and CloudFormation rolled B2's
+    /// update back before B2's release was applied. Bp's setup registering again must restore,
+    /// with no allowance for a row lane that differs from the recorded one.
     #[test]
-    fn a_rollback_to_a_failed_updates_setup_restores_while_the_row_still_runs_the_installed_setup()
+    fn a_rollback_to_a_failed_updates_setup_restores_when_the_row_carries_that_setup()
     {
         let (mut existing, _) = previous_setup_record();
         let bp_stack = stack("worker", "bp-data");
@@ -4261,7 +4254,7 @@ mod setup_update_authorization_tests {
         });
         // The installed release and setup lane are still the row's: Bp's release failed.
         existing.current_release_id = Some("old-release".into());
-        existing.setup_fingerprint = Some("old-artifact".into());
+        existing.setup_fingerprint = Some("new-artifact".into());
         existing.setup_target = Some("target".into());
         existing.setup_fingerprint_version = Some(1);
         existing.status = "update-failed".into();
