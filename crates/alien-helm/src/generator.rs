@@ -2419,7 +2419,14 @@ pub fn render_manager_fetch_values(options: ManagerFetchHelmValuesOptions<'_>) -
     ));
 
     append_stack_settings(&mut yaml, options.stack_settings)?;
-    yaml.push_str("\ninfrastructure: null\ninfrastructureExistingSecret: \"\"\n\n");
+    yaml.push('\n');
+    append_registered_infrastructure(
+        &mut yaml,
+        options.stack,
+        options.stack_state,
+        options.base_platform,
+    );
+    yaml.push_str("infrastructureExistingSecret: \"\"\n\n");
 
     match options.base_platform {
         Some(platform) => yaml.push_str(&format!(
@@ -4909,6 +4916,55 @@ fn append_service_accounts(yaml: &mut String, analysis: &ChartAnalysis) {
             ));
             append_service_account_rbac(yaml, analysis.service_account_rbac.get(name));
         }
+    }
+}
+
+/// The `infrastructure` values for Frozen resources the setup already created: a Storage bucket
+/// in the registered state is bound by its real name, the same binding the Terraform module's
+/// `chart_infrastructure_json` carries. A resource with no created bucket is left out, so the
+/// preflight names it and the Helm value to set.
+fn append_registered_infrastructure(
+    yaml: &mut String,
+    stack: &Stack,
+    stack_state: &alien_core::StackState,
+    base_platform: Option<Platform>,
+) {
+    let service = match base_platform {
+        Some(Platform::Aws) => "s3",
+        Some(Platform::Gcp) => "gcs",
+        _ => {
+            yaml.push_str("infrastructure: null\n");
+            return;
+        }
+    };
+    let mut entries = String::new();
+    for (resource_id, entry) in stack.resources() {
+        if entry.lifecycle != ResourceLifecycle::Frozen
+            || entry.config.downcast_ref::<alien_core::Storage>().is_none()
+        {
+            continue;
+        }
+        let Some(bucket) = stack_state
+            .resources
+            .get(resource_id)
+            .and_then(|state| state.outputs.as_ref())
+            .and_then(|outputs| outputs.downcast_ref::<alien_core::StorageOutputs>())
+            .map(|outputs| outputs.bucket_name.as_str())
+            .filter(|bucket| !bucket.is_empty())
+        else {
+            continue;
+        };
+        entries.push_str(&format!(
+            "  {}:\n    type: storage\n    service: {service}\n    bucketName: {}\n",
+            yaml_key(resource_id),
+            yaml_string(bucket)
+        ));
+    }
+    if entries.is_empty() {
+        yaml.push_str("infrastructure: null\n");
+    } else {
+        yaml.push_str("infrastructure:\n");
+        yaml.push_str(&entries);
     }
 }
 
@@ -15554,6 +15610,49 @@ logCollector:
             values,
             setup_values_with_key(TEST_RUNTIME_ENCRYPTION_KEY).unwrap()
         );
+    }
+
+    #[test]
+    fn registered_setup_values_bind_the_bucket_the_setup_created() {
+        let mut stack_state =
+            alien_core::StackState::with_resource_prefix(Platform::Kubernetes, "e2e123".into());
+        stack_state.resources.insert(
+            "assets".to_string(),
+            StackResourceState::new_pending(
+                Storage::RESOURCE_TYPE.to_string(),
+                Resource::new(Storage::new("assets".to_string()).build()),
+                Some(ResourceLifecycle::Frozen),
+                Vec::new(),
+            )
+            .with_updates(|state| {
+                state.status = ResourceStatus::Running;
+                state.outputs = Some(ResourceOutputs::new(alien_core::StorageOutputs {
+                    bucket_name: "e2e123-assets".to_string(),
+                }));
+            }),
+        );
+        let values = render_manager_fetch_values(ManagerFetchHelmValuesOptions {
+            deployment_id: "dep_123",
+            deployment_name: "deployment",
+            manager_url: "https://management.example.com",
+            runtime_encryption_key: "",
+            credential: ManagementCredential::Token("token"),
+            stack: &sample_stack(),
+            stack_state: &stack_state,
+            stack_settings: &StackSettings::default(),
+            base_platform: Some(Platform::Aws),
+            region: Some("us-east-1"),
+            gcp_project_id: None,
+            azure_location: None,
+        })
+        .unwrap();
+        let values: YamlValue = serde_yaml::from_str(&values).unwrap();
+        let binding = yaml_path(&values, &["infrastructure", "assets"]).expect("assets binding");
+        assert_eq!(binding["type"].as_str(), Some("storage"));
+        assert_eq!(binding["service"].as_str(), Some("s3"));
+        assert_eq!(binding["bucketName"].as_str(), Some("e2e123-assets"));
+        // The queue has no created resource to bind: it stays unbound.
+        assert!(yaml_path(&values, &["infrastructure", "jobs"]).is_none());
     }
 
     #[test]
