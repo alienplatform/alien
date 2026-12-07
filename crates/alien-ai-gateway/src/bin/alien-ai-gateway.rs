@@ -79,6 +79,13 @@ fn main() {
 }
 
 fn serve_forever() -> ! {
+    // Warnings, such as a model provider refusing a request, go to stderr: stdout
+    // carries only the URL line below.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .init();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -73,6 +73,10 @@ pub struct CatalogModel {
     /// applications may use any [`ClientApi`] through the gateway adapter.
     pub client_apis: &'static [ClientApi],
     pub provider_api: ProviderApi,
+    /// Whether the model answers a request that offers function tools with a
+    /// structured tool call. Set per provider: Databricks lists Gemma 3 12B for function
+    /// calling, and on Bedrock it writes the call as plain text.
+    pub tool_calling: bool,
 }
 
 /// One model served directly by Anthropic. This is separate from `CatalogModel`:
@@ -81,6 +85,9 @@ pub struct CatalogModel {
 pub struct DirectAnthropicModel {
     pub public_id: &'static str,
     pub upstream_id: &'static str,
+    /// Whether the model answers a request that offers function tools with a
+    /// structured tool call. See [`CatalogModel::tool_calling`].
+    pub tool_calling: bool,
 }
 
 /// One OpenAI model qualified through the Gateway's direct-provider route.
@@ -93,6 +100,9 @@ pub struct DirectAnthropicModel {
 pub struct DirectOpenAiModel {
     pub public_id: &'static str,
     pub client_apis: &'static [ClientApi],
+    /// Whether the model answers a request that offers function tools with a
+    /// structured tool call. See [`CatalogModel::tool_calling`].
+    pub tool_calling: bool,
 }
 
 /// The one Databricks resource and protocol used for a direct model.
@@ -130,6 +140,9 @@ impl DirectDatabricksUpstream {
 pub struct DirectDatabricksModel {
     pub public_id: &'static str,
     pub upstream: DirectDatabricksUpstream,
+    /// Whether the model answers a request that offers function tools with a
+    /// structured tool call. See [`CatalogModel::tool_calling`].
+    pub tool_calling: bool,
 }
 
 impl DirectAnthropicModel {
@@ -296,6 +309,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "openai.gpt-5.6-sol",
         client_apis: &[ClientApi::OpenAiResponses],
         provider_api: ProviderApi::OpenAiResponses,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "gpt-5.6-terra",
@@ -303,6 +317,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "openai.gpt-5.6-terra",
         client_apis: &[ClientApi::OpenAiResponses],
         provider_api: ProviderApi::OpenAiResponses,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "gpt-5.6-luna",
@@ -310,6 +325,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "openai.gpt-5.6-luna",
         client_apis: &[ClientApi::OpenAiResponses],
         provider_api: ProviderApi::OpenAiResponses,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "gpt-5.5",
@@ -317,6 +333,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "openai.gpt-5.5",
         client_apis: &[ClientApi::OpenAiResponses],
         provider_api: ProviderApi::OpenAiResponses,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "gpt-5.4",
@@ -324,6 +341,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "openai.gpt-5.4",
         client_apis: &[ClientApi::OpenAiResponses],
         provider_api: ProviderApi::OpenAiResponses,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "gpt-oss-20b",
@@ -331,6 +349,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "openai.gpt-oss-20b-1:0",
         client_apis: &[ClientApi::OpenAiChatCompletions, ClientApi::OpenAiResponses],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "gpt-oss-120b",
@@ -338,6 +357,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "openai.gpt-oss-120b-1:0",
         client_apis: &[ClientApi::OpenAiChatCompletions, ClientApi::OpenAiResponses],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "gpt-oss-safeguard-20b",
@@ -345,6 +365,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "openai.gpt-oss-safeguard-20b",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "gpt-oss-safeguard-120b",
@@ -352,6 +373,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "openai.gpt-oss-safeguard-120b",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "deepseek-v3.2",
@@ -359,6 +381,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "deepseek.v3.2",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "qwen3-32b",
@@ -366,6 +389,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "qwen.qwen3-32b-v1:0",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "qwen3-coder-30b",
@@ -373,6 +397,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "qwen.qwen3-coder-30b-a3b-v1:0",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "qwen3-next-80b",
@@ -380,6 +405,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "qwen.qwen3-next-80b-a3b",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "qwen3-vl-235b",
@@ -387,6 +413,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "qwen.qwen3-vl-235b-a22b",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "mistral-large-3",
@@ -394,6 +421,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "mistral.mistral-large-3-675b-instruct",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "devstral-2",
@@ -401,6 +429,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "mistral.devstral-2-123b",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "magistral-small",
@@ -408,6 +437,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "mistral.magistral-small-2509",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: false,
     },
     CatalogModel {
         public_id: "ministral-3-14b",
@@ -415,6 +445,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "mistral.ministral-3-14b-instruct",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "ministral-3-8b",
@@ -422,6 +453,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "mistral.ministral-3-8b-instruct",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "ministral-3-3b",
@@ -429,6 +461,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "mistral.ministral-3-3b-instruct",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "minimax-m2",
@@ -436,6 +469,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "minimax.minimax-m2",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "minimax-m2.1",
@@ -443,6 +477,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "minimax.minimax-m2.1",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "minimax-m2.5",
@@ -450,6 +485,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "minimax.minimax-m2.5",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "kimi-k2.5",
@@ -457,6 +493,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "moonshotai.kimi-k2.5",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "nemotron-nano-9b",
@@ -464,6 +501,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "nvidia.nemotron-nano-9b-v2",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "nemotron-nano-12b",
@@ -471,6 +509,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "nvidia.nemotron-nano-12b-v2",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "nemotron-nano-3-30b",
@@ -478,6 +517,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "nvidia.nemotron-nano-3-30b",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "nemotron-super-3-120b",
@@ -485,6 +525,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "nvidia.nemotron-super-3-120b",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "gemma-3-4b",
@@ -492,6 +533,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "google.gemma-3-4b-it",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: false,
     },
     CatalogModel {
         public_id: "gemma-3-12b",
@@ -499,6 +541,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "google.gemma-3-12b-it",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: false,
     },
     CatalogModel {
         public_id: "gemma-3-27b",
@@ -506,6 +549,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "google.gemma-3-27b-it",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: false,
     },
     CatalogModel {
         public_id: "glm-4.7",
@@ -513,6 +557,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "zai.glm-4.7",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "glm-4.7-flash",
@@ -520,6 +565,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "zai.glm-4.7-flash",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "glm-5",
@@ -527,6 +573,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "zai.glm-5",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "palmyra-vision-7b",
@@ -534,6 +581,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "writer.palmyra-vision-7b",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: false,
     },
     // AWS Bedrock, Claude over classic InvokeModel (the Anthropic Messages body is
     // the InvokeModel body; the model travels in the URL). `upstream_id` is the plain
@@ -547,6 +595,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "anthropic.claude-opus-5",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-sonnet-5",
@@ -554,6 +603,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "anthropic.claude-sonnet-5",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-opus-4.8",
@@ -561,6 +611,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "anthropic.claude-opus-4-8",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-opus-4.7",
@@ -568,6 +619,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "anthropic.claude-opus-4-7",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-opus-4.6",
@@ -575,6 +627,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "anthropic.claude-opus-4-6-v1",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-opus-4.5",
@@ -582,6 +635,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "anthropic.claude-opus-4-5-20251101-v1:0",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-sonnet-4.6",
@@ -589,6 +643,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "anthropic.claude-sonnet-4-6",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-sonnet-4.5",
@@ -596,6 +651,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "anthropic.claude-sonnet-4-5-20250929-v1:0",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-haiku-4.5",
@@ -603,6 +659,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "anthropic.claude-haiku-4-5-20251001-v1:0",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-fable-5",
@@ -610,6 +667,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "anthropic.claude-fable-5",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     // GCP Vertex, Gemini. The OpenAI-compatible Vertex endpoint expects the `google/` prefix.
     // The 2.5 family serves in-region; the 3.x models serve on the `global` location.
@@ -619,6 +677,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "google/gemini-2.5-pro",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "gemini-2.5-flash",
@@ -626,6 +685,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "google/gemini-2.5-flash",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "gemini-2.5-flash-lite",
@@ -633,6 +693,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "google/gemini-2.5-flash-lite",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "gemini-3.5-flash",
@@ -640,6 +701,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "google/gemini-3.5-flash",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "gemini-3.1-flash-lite",
@@ -647,6 +709,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "google/gemini-3.1-flash-lite",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     // GCP Vertex, Claude. The upstream id is the Vertex Model Garden id that travels
     // in the `:rawPredict` URL path (`publishers/anthropic/models/<id>`); models past
@@ -658,6 +721,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "claude-opus-5",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-sonnet-5",
@@ -665,6 +729,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "claude-sonnet-5",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-opus-4.8",
@@ -672,6 +737,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "claude-opus-4-8",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-opus-4.7",
@@ -679,6 +745,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "claude-opus-4-7",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-opus-4.6",
@@ -686,6 +753,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "claude-opus-4-6",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-opus-4.5",
@@ -693,6 +761,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "claude-opus-4-5@20251101",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-sonnet-4.6",
@@ -700,6 +769,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "claude-sonnet-4-6",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-sonnet-4.5",
@@ -707,6 +777,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "claude-sonnet-4-5@20250929",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-haiku-4.5",
@@ -714,6 +785,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "claude-haiku-4-5@20251001",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-fable-5",
@@ -721,6 +793,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "claude-fable-5",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     // Azure, OpenAI-protocol. The upstream id is the deployment name the controller
     // creates (see AZURE_DEPLOYMENTS); the app requests it by the same id. Azure serves
@@ -731,6 +804,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "gpt-4.1",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "gpt-4o-mini",
@@ -738,6 +812,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "gpt-4o-mini",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "model-router",
@@ -745,6 +820,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "model-router",
         client_apis: &[ClientApi::OpenAiChatCompletions],
         provider_api: ProviderApi::OpenAi,
+        tool_calling: true,
     },
     // Azure, GPT-5 family. Foundry serves these on Responses (also Chat Completions,
     // but the gateway only advertises the Responses path, which carries `web_search`).
@@ -754,6 +830,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "gpt-5.5",
         client_apis: &[ClientApi::OpenAiResponses],
         provider_api: ProviderApi::OpenAiResponses,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "gpt-5.6-sol",
@@ -761,6 +838,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "gpt-5.6-sol",
         client_apis: &[ClientApi::OpenAiResponses],
         provider_api: ProviderApi::OpenAiResponses,
+        tool_calling: true,
     },
     // Azure, Claude over the Foundry Anthropic endpoint. The upstream id is the
     // Foundry deployment name (defaults to the model id). Unlike the OpenAI list,
@@ -775,6 +853,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "claude-opus-5",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-sonnet-5",
@@ -782,6 +861,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "claude-sonnet-5",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-opus-4.8",
@@ -789,6 +869,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "claude-opus-4-8",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-opus-4.7",
@@ -796,6 +877,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "claude-opus-4-7",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-opus-4.6",
@@ -803,6 +885,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "claude-opus-4-6",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-opus-4.5",
@@ -810,6 +893,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "claude-opus-4-5",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-sonnet-4.6",
@@ -817,6 +901,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "claude-sonnet-4-6",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-sonnet-4.5",
@@ -824,6 +909,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "claude-sonnet-4-5",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-haiku-4.5",
@@ -831,6 +917,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "claude-haiku-4-5",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
     CatalogModel {
         public_id: "claude-fable-5",
@@ -838,6 +925,7 @@ static CATALOG: &[CatalogModel] = &[
         upstream_id: "claude-fable-5",
         client_apis: &[ClientApi::AnthropicMessages],
         provider_api: ProviderApi::Anthropic,
+        tool_calling: true,
     },
 ];
 
@@ -902,42 +990,52 @@ static DIRECT_ANTHROPIC_MODELS: &[DirectAnthropicModel] = &[
     DirectAnthropicModel {
         public_id: "claude-opus-5",
         upstream_id: "claude-opus-5",
+        tool_calling: true,
     },
     DirectAnthropicModel {
         public_id: "claude-sonnet-5",
         upstream_id: "claude-sonnet-5",
+        tool_calling: true,
     },
     DirectAnthropicModel {
         public_id: "claude-opus-4.8",
         upstream_id: "claude-opus-4-8",
+        tool_calling: true,
     },
     DirectAnthropicModel {
         public_id: "claude-opus-4.7",
         upstream_id: "claude-opus-4-7",
+        tool_calling: true,
     },
     DirectAnthropicModel {
         public_id: "claude-opus-4.6",
         upstream_id: "claude-opus-4-6",
+        tool_calling: true,
     },
     DirectAnthropicModel {
         public_id: "claude-opus-4.5",
         upstream_id: "claude-opus-4-5",
+        tool_calling: true,
     },
     DirectAnthropicModel {
         public_id: "claude-sonnet-4.6",
         upstream_id: "claude-sonnet-4-6",
+        tool_calling: true,
     },
     DirectAnthropicModel {
         public_id: "claude-sonnet-4.5",
         upstream_id: "claude-sonnet-4-5-20250929",
+        tool_calling: true,
     },
     DirectAnthropicModel {
         public_id: "claude-haiku-4.5",
         upstream_id: "claude-haiku-4-5-20251001",
+        tool_calling: true,
     },
     DirectAnthropicModel {
         public_id: "claude-fable-5",
         upstream_id: "claude-fable-5",
+        tool_calling: true,
     },
 ];
 
@@ -954,34 +1052,42 @@ static DIRECT_OPENAI_MODELS: &[DirectOpenAiModel] = &[
     DirectOpenAiModel {
         public_id: "gpt-5.6-sol",
         client_apis: &[ClientApi::OpenAiChatCompletions, ClientApi::OpenAiResponses],
+        tool_calling: true,
     },
     DirectOpenAiModel {
         public_id: "gpt-5.6-terra",
         client_apis: &[ClientApi::OpenAiChatCompletions, ClientApi::OpenAiResponses],
+        tool_calling: true,
     },
     DirectOpenAiModel {
         public_id: "gpt-5.6-luna",
         client_apis: &[ClientApi::OpenAiChatCompletions, ClientApi::OpenAiResponses],
+        tool_calling: true,
     },
     DirectOpenAiModel {
         public_id: "gpt-5.5",
         client_apis: &[ClientApi::OpenAiChatCompletions, ClientApi::OpenAiResponses],
+        tool_calling: true,
     },
     DirectOpenAiModel {
         public_id: "gpt-5.4",
         client_apis: &[ClientApi::OpenAiChatCompletions, ClientApi::OpenAiResponses],
+        tool_calling: true,
     },
     DirectOpenAiModel {
         public_id: "gpt-4.1",
         client_apis: &[ClientApi::OpenAiChatCompletions, ClientApi::OpenAiResponses],
+        tool_calling: true,
     },
     DirectOpenAiModel {
         public_id: "gpt-4.1-mini",
         client_apis: &[ClientApi::OpenAiChatCompletions, ClientApi::OpenAiResponses],
+        tool_calling: true,
     },
     DirectOpenAiModel {
         public_id: "gpt-4o-mini",
         client_apis: &[ClientApi::OpenAiChatCompletions, ClientApi::OpenAiResponses],
+        tool_calling: true,
     },
 ];
 
@@ -997,120 +1103,140 @@ static DIRECT_DATABRICKS_MODELS: &[DirectDatabricksModel] = &[
         upstream: DirectDatabricksUpstream::ServingEndpointChat {
             endpoint: "databricks-gpt-5-6-sol",
         },
+        tool_calling: true,
     },
     DirectDatabricksModel {
         public_id: "gpt-5.6-terra",
         upstream: DirectDatabricksUpstream::ServingEndpointChat {
             endpoint: "databricks-gpt-5-6-terra",
         },
+        tool_calling: true,
     },
     DirectDatabricksModel {
         public_id: "gpt-5.6-luna",
         upstream: DirectDatabricksUpstream::ServingEndpointChat {
             endpoint: "databricks-gpt-5-6-luna",
         },
+        tool_calling: true,
     },
     DirectDatabricksModel {
         public_id: "gpt-5.5",
         upstream: DirectDatabricksUpstream::ServingEndpointChat {
             endpoint: "databricks-gpt-5-5",
         },
+        tool_calling: true,
     },
     DirectDatabricksModel {
         public_id: "gpt-5.4",
         upstream: DirectDatabricksUpstream::ServingEndpointChat {
             endpoint: "databricks-gpt-5-4",
         },
+        tool_calling: true,
     },
     DirectDatabricksModel {
         public_id: "claude-haiku-4.5",
         upstream: DirectDatabricksUpstream::ModelServiceMessages {
             service: "system.ai.claude-haiku-4-5",
         },
+        tool_calling: true,
     },
     DirectDatabricksModel {
         public_id: "claude-opus-5",
         upstream: DirectDatabricksUpstream::ModelServiceMessages {
             service: "system.ai.claude-opus-5",
         },
+        tool_calling: true,
     },
     DirectDatabricksModel {
         public_id: "claude-sonnet-5",
         upstream: DirectDatabricksUpstream::ModelServiceMessages {
             service: "system.ai.claude-sonnet-5",
         },
+        tool_calling: true,
     },
     DirectDatabricksModel {
         public_id: "claude-sonnet-4.6",
         upstream: DirectDatabricksUpstream::ModelServiceMessages {
             service: "system.ai.claude-sonnet-4-6",
         },
+        tool_calling: true,
     },
     DirectDatabricksModel {
         public_id: "claude-sonnet-4.5",
         upstream: DirectDatabricksUpstream::ModelServiceMessages {
             service: "system.ai.claude-sonnet-4-5",
         },
+        tool_calling: true,
     },
     DirectDatabricksModel {
         public_id: "claude-fable-5",
         upstream: DirectDatabricksUpstream::ModelServiceMessages {
             service: "system.ai.claude-fable-5",
         },
+        tool_calling: true,
     },
     DirectDatabricksModel {
         public_id: "claude-opus-4.8",
         upstream: DirectDatabricksUpstream::ModelServiceMessages {
             service: "system.ai.claude-opus-4-8",
         },
+        tool_calling: true,
     },
     DirectDatabricksModel {
         public_id: "claude-opus-4.7",
         upstream: DirectDatabricksUpstream::ModelServiceMessages {
             service: "system.ai.claude-opus-4-7",
         },
+        tool_calling: true,
     },
     DirectDatabricksModel {
         public_id: "claude-opus-4.6",
         upstream: DirectDatabricksUpstream::ModelServiceMessages {
             service: "system.ai.claude-opus-4-6",
         },
+        tool_calling: true,
     },
     DirectDatabricksModel {
         public_id: "claude-opus-4.5",
         upstream: DirectDatabricksUpstream::ModelServiceMessages {
             service: "system.ai.claude-opus-4-5",
         },
+        tool_calling: true,
     },
     DirectDatabricksModel {
         public_id: "gemini-3.5-flash",
         upstream: DirectDatabricksUpstream::ModelServiceChat {
             service: "system.ai.gemini-3-5-flash",
         },
+        tool_calling: true,
     },
     DirectDatabricksModel {
         public_id: "gemini-3.1-flash-lite",
         upstream: DirectDatabricksUpstream::ModelServiceChat {
             service: "system.ai.gemini-3-1-flash-lite",
         },
+        tool_calling: true,
     },
     DirectDatabricksModel {
         public_id: "gpt-oss-120b",
         upstream: DirectDatabricksUpstream::ServingEndpointChat {
             endpoint: "databricks-gpt-oss-120b",
         },
+        tool_calling: true,
     },
     DirectDatabricksModel {
         public_id: "gpt-oss-20b",
         upstream: DirectDatabricksUpstream::ServingEndpointChat {
             endpoint: "databricks-gpt-oss-20b",
         },
+        tool_calling: true,
     },
     DirectDatabricksModel {
         public_id: "gemma-3-12b",
         upstream: DirectDatabricksUpstream::ModelServiceChat {
             service: "system.ai.gemma-3-12b",
         },
+        tool_calling: true,
     },
 ];
 

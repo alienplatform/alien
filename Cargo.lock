@@ -196,6 +196,8 @@ dependencies = [
  "temp-env",
  "tokio",
  "tracing",
+ "tracing-subscriber",
+ "tracing-test",
  "uuid",
  "workspace-hack",
  "workspace_root",
