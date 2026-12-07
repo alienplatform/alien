@@ -797,6 +797,44 @@ pub fn check_config_for_release(
 
 #[cfg(test)]
 mod tests {
+    /// A new device on a list with no P-256 key gets a composite key before
+    /// anything is saved; asking for P-256 is refused up front.
+    #[test]
+    fn a_new_device_on_a_list_without_a_p256_key_makes_a_composite_key() {
+        let root = tempfile::tempdir().unwrap();
+        let home = SigningHome {
+            root: root.path().to_path_buf(),
+        };
+        let hybrid = SecretKey::generate_with(Algorithm::EcdsaP256MlDsa65)
+            .unwrap()
+            .public_key()
+            .as_str()
+            .to_string();
+        let list = SignerListBody {
+            previous: None,
+            admin_threshold: 1,
+            signers: vec![Signer {
+                id: "alice".to_string(),
+                key: hybrid,
+                kind: SignerKind::Device,
+                backend: None,
+                roles: vec![Role::Admin],
+                label: None,
+            }],
+            deny: Vec::new(),
+            keep: Vec::new(),
+            recovered: false,
+        };
+        assert_eq!(
+            release::algorithm_for_list(&home, &list, None).unwrap(),
+            Some(Algorithm::EcdsaP256MlDsa65)
+        );
+        let error = release::algorithm_for_list(&home, &list, Some(Algorithm::EcdsaP256))
+            .expect_err("P-256 on a list without one");
+        assert!(error.message.contains("--algorithm ecdsa-p256+mldsa65"));
+        assert!(!home.device_record_path().exists());
+    }
+
     #[test]
     fn a_device_key_keeps_its_type() {
         let root = tempfile::tempdir().unwrap();
