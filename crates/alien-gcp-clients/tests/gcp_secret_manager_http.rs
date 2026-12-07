@@ -17,6 +17,7 @@ fn client(server: &MockServer) -> SecretManagerClient {
             region: "us-central1".into(),
             credentials: GcpCredentials::AccessToken {
                 token: "test-token".into(),
+                quota_project_id: None,
             },
             service_overrides: Some(ServiceOverrides {
                 endpoints: HashMap::from([("secretmanager".into(), server.base_url())]),

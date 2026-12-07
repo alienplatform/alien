@@ -412,6 +412,7 @@ async fn a_gcp_client_runs_only_the_gcp_interceptors() {
         region: "us-central1".into(),
         credentials: alien_gcp_clients::GcpCredentials::AccessToken {
             token: "gcp-test-token".into(),
+            quota_project_id: None,
         },
         service_overrides: Some(alien_gcp_clients::gcp::ServiceOverrides {
             endpoints: HashMap::from([("cloudsql".to_string(), server.base_url.clone())]),

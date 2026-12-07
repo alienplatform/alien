@@ -643,6 +643,7 @@ mod tests {
             region: "us-central1".to_string(),
             credentials: GcpCredentials::AccessToken {
                 token: "test-token".to_string(),
+                quota_project_id: None,
             },
             service_overrides: Some(GcpServiceOverrides {
                 endpoints: HashMap::from([("pubsub".to_string(), pubsub_endpoint)]),
