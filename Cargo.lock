@@ -14307,6 +14307,8 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-subscriber",
+ "tracing-test",
+ "tracing-test-macro",
  "tungstenite",
  "typenum",
  "unicode-xid",
