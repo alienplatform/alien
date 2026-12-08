@@ -52,7 +52,7 @@ tokio = { workspace = true, features = ["sync", "macros", "io-util", "rt", "time
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "std", "json"] }
 opentelemetry = { version = "0.30", features = ["logs"], optional = true }
-opentelemetry_sdk = { version = "0.30", features = ["logs"], optional = true }
+opentelemetry_sdk = { version = "0.32", features = ["logs"], optional = true }
 opentelemetry-otlp = { version = "0.30", features = ["http-proto", "logs"], optional = true }
 opentelemetry-appender-tracing = { version = "0.30", optional = true }
 url = { workspace = true, features = ["serde"] }
@@ -78,7 +78,7 @@ port_check = { workspace = true }
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
 [dev-dependencies]
-opentelemetry_sdk = { version = "0.30", features = ["logs", "testing"] }
+opentelemetry_sdk = { version = "0.32", features = ["logs", "testing"] }
 port_check = { workspace = true }
 alien-bindings = { workspace = true, features = ["local"] }
 alien-core = { workspace = true }
