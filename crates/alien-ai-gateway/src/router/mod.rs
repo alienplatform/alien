@@ -27,7 +27,7 @@ use crate::error::{ErrorData, Result};
 use crate::protocol::{translate_request, translate_response, SseTranslator, WireProtocol};
 use crate::usage::{
     observe_gateway_error, observe_response, AiGatewayRequestTiming, AiUsageClientApi,
-    AiUsageContext, AiUsageObserver, AiUsageProvider, ProviderErrorBody,
+    AiUsageContext, AiUsageObserver, AiUsageProvider, ProviderErrorBody, StreamFailure,
 };
 
 mod bedrock;
@@ -440,7 +440,30 @@ async fn forward_response(mut upstream: reqwest::Response) -> Result<Response> {
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     if !provider_status.is_success() {
         let retry_after = upstream.headers().get(header::RETRY_AFTER).cloned();
+        let endpoint = upstream.url().path().to_string();
+        let request_id = ["x-amzn-requestid", "x-request-id", "request-id"]
+            .into_iter()
+            .find_map(|name| log_token(upstream.headers().get(name)?.to_str().ok()?));
+        let header_kind = upstream
+            .headers()
+            .get("x-amzn-errortype")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| log_token(value.split(':').next()?));
         let provider_error_body = capture_provider_error_body(&mut upstream).await;
+        // The provider's message stays out of the log: a validator can quote the request
+        // back (Bedrock's do), and the request holds the prompt.
+        let kind = header_kind.or_else(|| {
+            provider_error_body
+                .as_ref()
+                .and_then(|body| provider_error_kind(&body.body))
+        });
+        tracing::warn!(
+            status = provider_status.as_u16(),
+            endpoint,
+            kind,
+            request_id,
+            "the model provider refused the request"
+        );
         let (status, code, message, retryable) = match provider_status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -504,6 +527,38 @@ async fn forward_response(mut upstream: reqwest::Response) -> Result<Response> {
         })
 }
 
+/// The error code, type or status a provider's JSON error body names, such as
+/// `validation_error`.
+fn provider_error_kind(body: &str) -> Option<String> {
+    let body: Value = serde_json::from_str(body).ok()?;
+    // Vertex's OpenAI-compatible endpoint wraps its error object in a list.
+    let body = match body {
+        Value::Array(mut items) if !items.is_empty() => items.swap_remove(0),
+        body => body,
+    };
+    [
+        "/error/code",
+        "/error/type",
+        "/error/status",
+        "/code",
+        "/type",
+        "/__type",
+    ]
+    .into_iter()
+    .find_map(|pointer| log_token(body.pointer(pointer)?.as_str()?))
+}
+
+/// `value` when it is at most 64 ASCII letters, digits or `_-.:#`, as error codes and
+/// request ids are. Only code and id fields are passed in, never message text.
+fn log_token(value: &str) -> Option<String> {
+    let is_token = !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '#'));
+    is_token.then(|| value.to_string())
+}
+
 async fn capture_provider_error_body(
     upstream: &mut reqwest::Response,
 ) -> Option<ProviderErrorBody> {
@@ -552,43 +607,44 @@ async fn translate_success_response(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("text/event-stream"));
     if is_stream {
+        let failure = StreamFailure::default();
+        // The state is dropped with the step that yields the client's last chunk, so the
+        // provider's stream is not held until the client polls again.
         let stream = futures::stream::unfold(
-            (
+            Some((
                 Box::pin(response.into_body().into_data_stream()),
-                Some(SseTranslator::new(source, destination, requested_model)),
-            ),
-            |(mut body, mut translator)| async move {
-                if translator.is_none() {
-                    return None;
-                }
-                match body.next().await {
+                SseTranslator::new(source, destination, requested_model),
+                failure.clone(),
+            )),
+            |state| async move {
+                let (mut body, mut translator, failure) = state?;
+                let (result, done) = match body.next().await {
                     Some(Ok(bytes)) => {
-                        let result = translator
-                            .as_mut()
-                            .expect("translator exists while the body is open")
-                            .push(&bytes)
-                            .map(Bytes::from)
-                            .map_err(|error| std::io::Error::other(error.to_string()));
-                        Some((result, (body, translator)))
+                        let result = translator.push(&bytes);
+                        // After the client's last event, or an error that aborts its
+                        // body, stop reading the provider.
+                        let done = result.is_err() || translator.closed();
+                        (result.map_err(|error| error.to_string()), done)
                     }
-                    Some(Err(error)) => {
-                        Some((Err(std::io::Error::other(error.to_string())), (body, None)))
-                    }
-                    None => translator.take().map(|translator| {
-                        (
-                            translator
-                                .finish()
-                                .map(Bytes::from)
-                                .map_err(|error| std::io::Error::other(error.to_string())),
-                            (body, None),
-                        )
-                    }),
+                    // A body that aborts keeps the transport's own error text.
+                    Some(Err(error)) => (
+                        translator.fail_connection().map_err(|_| error.to_string()),
+                        true,
+                    ),
+                    None => (translator.finish().map_err(|error| error.to_string()), true),
+                };
+                if let Some(tokens) = translator.failure_tokens() {
+                    failure.record(tokens);
                 }
+                let result = result.map(Bytes::from).map_err(std::io::Error::other);
+                let next = (!done).then_some((body, translator, failure));
+                Some((result, next))
             },
         );
         return Response::builder()
             .status(status)
             .header(header::CONTENT_TYPE, "text/event-stream")
+            .extension(failure)
             .body(Body::from_stream(stream))
             .into_alien_error()
             .context(ErrorData::Other {
@@ -628,7 +684,12 @@ fn translate_for_provider(
     provider_api: WireProtocol,
 ) -> Result<Value> {
     let client_protocol = WireProtocol::from(client_api);
+    // Only the stream translation into Responses is built for tool calls. Streams into
+    // Messages, and from Responses into Chat, carry text alone, so a tool call would
+    // never arrive; a Messages stream into Chat numbers its calls by content block, so
+    // a call after text arrives at `tool_calls[1]` with no `[0]`.
     if client_protocol != provider_api
+        && client_protocol != WireProtocol::Responses
         && payload.get("stream").and_then(Value::as_bool) == Some(true)
         && payload
             .get("tools")
@@ -1201,6 +1262,7 @@ async fn proxy(
                     .upstream_base_override
                     .clone()
                     .unwrap_or_else(|| format!("https://bedrock-mantle.{region}.api.aws"));
+                join_assistant_output_text(&mut payload);
                 (
                     target.upstream_id,
                     format!("{}{}", base.trim_end_matches('/'), target.path),
@@ -1442,6 +1504,37 @@ async fn proxy_direct_openai(
     let url = format!("{}{}", base.trim_end_matches('/'), path);
     let upstream = sign_and_execute(client, route, &url, "", body, &[]).await?;
     forward_response(upstream).await
+}
+
+/// Bedrock mantle answers a Responses request that replays an assistant message
+/// whose content is a list of `output_text` parts with an in-stream
+/// `invalid_prompt` error, and accepts the same text as a string. Clients replay
+/// that list whenever the model wrote text before a tool call, so each such
+/// content list becomes the string of its joined texts.
+fn join_assistant_output_text(payload: &mut Value) {
+    let Some(items) = payload.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in items {
+        // Responses accepts a message item without a `type`.
+        let is_message = item["type"].as_str().unwrap_or("message") == "message";
+        if !is_message || item["role"] != "assistant" {
+            continue;
+        }
+        let Some(parts) = item["content"].as_array().filter(|parts| !parts.is_empty()) else {
+            continue;
+        };
+        let texts: Option<Vec<&str>> = parts
+            .iter()
+            .map(|part| match part["type"].as_str() {
+                Some("output_text") => part["text"].as_str(),
+                _ => None,
+            })
+            .collect();
+        if let Some(texts) = texts {
+            item["content"] = Value::String(texts.concat());
+        }
+    }
 }
 
 /// The error for a binding missing a field a handler needs.
@@ -2852,19 +2945,449 @@ mod tests {
     }
 
     #[test]
-    fn translated_streaming_tools_fail_before_the_provider() {
-        let error = translate_for_provider(
-            json!({
-                "model": "claude-opus-4.8",
-                "stream": true,
-                "messages": [{ "role": "user", "content": "hi" }],
-                "tools": [{ "type": "function", "function": { "name": "lookup", "parameters": {} } }]
-            }),
-            ClientApi::OpenAiChatCompletions,
-            WireProtocol::Messages,
+    fn streaming_tool_calls_translate_only_into_responses() {
+        let chat = json!({
+            "model": "model",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [{ "type": "function", "function": { "name": "lookup", "parameters": {} } }]
+        });
+        let messages = json!({
+            "model": "model",
+            "stream": true,
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [{ "name": "lookup", "input_schema": { "type": "object" } }]
+        });
+        let responses = json!({
+            "model": "model",
+            "stream": true,
+            "input": "hi",
+            "tools": [{ "type": "function", "name": "lookup", "parameters": {} }]
+        });
+        // Chat and Messages clients stream tool calls only from a model with their
+        // own native API.
+        for (payload, client_api, provider) in [
+            (
+                &chat,
+                ClientApi::OpenAiChatCompletions,
+                WireProtocol::Messages,
+            ),
+            (
+                &chat,
+                ClientApi::OpenAiChatCompletions,
+                WireProtocol::Responses,
+            ),
+            (
+                &messages,
+                ClientApi::AnthropicMessages,
+                WireProtocol::ChatCompletions,
+            ),
+            (
+                &messages,
+                ClientApi::AnthropicMessages,
+                WireProtocol::Responses,
+            ),
+        ] {
+            let error = translate_for_provider(payload.clone(), client_api, provider)
+                .expect_err("text-only stream translation must refuse tools");
+            assert!(error.to_string().contains("streaming tool calls"));
+        }
+        for provider in [WireProtocol::Messages, WireProtocol::ChatCompletions] {
+            translate_for_provider(responses.clone(), ClientApi::OpenAiResponses, provider)
+                .expect("a Responses stream carries tool calls");
+        }
+    }
+
+    /// Bedrock must receive a plain InvokeModel Messages body. It carries none of the
+    /// Responses client's hint fields, and has the tools and tool choice Claude needs.
+    fn is_bedrock_messages_body_with_tools(request: &HttpMockRequest) -> bool {
+        let Some(body) = request
+            .body
+            .as_deref()
+            .and_then(|body| serde_json::from_slice::<Value>(body).ok())
+        else {
+            return false;
+        };
+        let mut keys: Vec<&str> = body
+            .as_object()
+            .map(|obj| obj.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        keys.sort_unstable();
+        keys == [
+            "anthropic_version",
+            "max_tokens",
+            "messages",
+            "system",
+            "tool_choice",
+            "tools",
+        ] && body["tool_choice"] == json!({ "type": "auto" })
+            && body["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.len() == 3)
+    }
+
+    const HALF_TOOL_CALL_CHUNK: &str = "data: {\"id\":\"chatcmpl_1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"search_logs\",\"arguments\":\"{\\\"query\\\":\"}}]},\"finish_reason\":null}]}\n\n";
+
+    /// A provider stream in `source`, translated for a Responses client.
+    async fn translated_for_responses(
+        source: WireProtocol,
+        upstream: impl futures::Stream<Item = std::result::Result<Bytes, std::io::Error>>
+            + Send
+            + 'static,
+    ) -> Response {
+        let response = Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from_stream(upstream))
+            .unwrap();
+        translate_success_response(response, source, WireProtocol::Responses, "model")
+            .await
+            .unwrap()
+    }
+
+    fn responses_usage_context() -> AiUsageContext {
+        AiUsageContext::new(
+            "llm",
+            AiUsageProvider::AwsBedrock,
+            "model",
+            "model",
+            AiUsageClientApi::OpenAiResponses,
+            None,
         )
-        .unwrap_err();
-        assert!(error.to_string().contains("streaming tool calls"));
+    }
+
+    /// The events a Responses client reads from a provider stream in `source`, once its
+    /// body ends within five seconds.
+    async fn responses_events(
+        source: WireProtocol,
+        upstream: impl futures::Stream<Item = std::result::Result<Bytes, std::io::Error>>
+            + Send
+            + 'static,
+        observer: Option<&Arc<dyn AiUsageObserver>>,
+    ) -> std::result::Result<Vec<Value>, String> {
+        let translated = translated_for_responses(source, upstream).await;
+        let observed = observe_response(translated, observer, responses_usage_context());
+        let body = tokio::time::timeout(
+            Duration::from_secs(5),
+            to_bytes(observed.into_body(), usize::MAX),
+        )
+        .await
+        .map_err(|_| "the client body never ended".to_string())?
+        .map_err(|error| format!("the client body aborted: {error}"))?;
+        Ok(String::from_utf8(body.to_vec())
+            .unwrap()
+            .split("\n\n")
+            .filter_map(|frame| frame.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn a_completed_responses_stream_ends_without_waiting_for_the_provider() {
+        // The provider's last frames arrive in one read, with a broken event after
+        // `[DONE]`, and the connection then stays open.
+        let upstream = futures::stream::iter([Ok(Bytes::from(concat!(
+            "data: {\"id\":\"chatcmpl_1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl_1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"chatcmpl_1\",\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":7,\"total_tokens\":19}}\n\n",
+            "data: [DONE]\n\n",
+            "data: {\n\n",
+        )))])
+        .chain(futures::stream::pending());
+        let (sender, receiver) = mpsc::channel();
+        let observer: Arc<dyn AiUsageObserver> = Arc::new(TestUsageObserver(sender));
+        let events = responses_events(WireProtocol::ChatCompletions, upstream, Some(&observer))
+            .await
+            .unwrap();
+        let ends: Vec<&Value> = events
+            .iter()
+            .map(|event| &event["type"])
+            .filter(|kind| {
+                matches!(
+                    kind.as_str(),
+                    Some("response.completed" | "response.incomplete" | "response.failed")
+                )
+            })
+            .collect();
+        assert_eq!(ends, [&json!("response.completed")], "{events:?}");
+        let usage = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("usage observation");
+        assert_eq!(usage.outcome, AiUsageOutcome::Success);
+        assert_eq!(usage.tokens.input_tokens, Some(12));
+        assert_eq!(usage.tokens.output_tokens, Some(7));
+    }
+
+    const CLAUDE_TEXT_STREAM_START: &str = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Checking.\"}}\n\n",
+    );
+
+    /// The usage recorded for a Messages provider stream translated for a Responses
+    /// client, with the last event that client read.
+    async fn usage_of_a_claude_stream(rest: &'static str) -> (Value, AiUsageEvent) {
+        let upstream =
+            futures::stream::iter([Ok(Bytes::from(format!("{CLAUDE_TEXT_STREAM_START}{rest}")))])
+                .chain(futures::stream::pending());
+        let (sender, receiver) = mpsc::channel();
+        let observer: Arc<dyn AiUsageObserver> = Arc::new(TestUsageObserver(sender));
+        let events = responses_events(WireProtocol::Messages, upstream, Some(&observer))
+            .await
+            .unwrap();
+        let usage = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("usage observation");
+        (events.last().unwrap().clone(), usage)
+    }
+
+    #[tokio::test]
+    async fn a_responses_stream_that_fails_is_recorded_as_a_provider_error() {
+        let (last, usage) = usage_of_a_claude_stream(
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+        )
+        .await;
+        assert_eq!(last["type"], "response.failed");
+        assert_eq!(usage.outcome, AiUsageOutcome::ProviderError);
+        assert_eq!(usage.status, 502);
+        assert_eq!(usage.tokens.input_tokens, Some(12));
+
+        let (last, usage) = usage_of_a_claude_stream(concat!(
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        ))
+        .await;
+        assert_eq!(last["type"], "response.completed");
+        assert_eq!(usage.outcome, AiUsageOutcome::Success);
+        assert_eq!(usage.tokens.input_tokens, Some(12));
+        assert_eq!(usage.tokens.output_tokens, Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_failed_responses_stream_ends_without_waiting_for_the_provider() {
+        let upstream = futures::stream::iter([
+            Ok(Bytes::from(HALF_TOOL_CALL_CHUNK)),
+            Ok(Bytes::from("data: {\"id\":\"chatcmpl_1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":5,\"function\":{\"arguments\":\"1}\"}}]},\"finish_reason\":null}]}\n\n")),
+        ])
+        .chain(futures::stream::pending());
+        let events = responses_events(WireProtocol::ChatCompletions, upstream, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            events.last().unwrap()["type"],
+            "response.failed",
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_connection_that_breaks_fails_the_responses_stream() {
+        let upstream = futures::stream::iter([
+            Ok(Bytes::from(HALF_TOOL_CALL_CHUNK)),
+            Err(std::io::Error::other("connection reset by peer")),
+        ]);
+        let (sender, receiver) = mpsc::channel();
+        let observer: Arc<dyn AiUsageObserver> = Arc::new(TestUsageObserver(sender));
+        let events = responses_events(WireProtocol::ChatCompletions, upstream, Some(&observer))
+            .await
+            .unwrap();
+        let usage = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("usage observation");
+        assert_eq!(usage.outcome, AiUsageOutcome::ProviderError);
+        assert_eq!(usage.status, 502);
+        let failed = events.last().unwrap();
+        assert_eq!(failed["type"], "response.failed");
+        assert_eq!(failed["response"]["error"]["code"], "server_error");
+        let message = failed["response"]["error"]["message"].as_str().unwrap();
+        assert!(!message.contains("reset"), "{message}");
+        assert!(
+            message.contains("Upstream AI endpoint request failed"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_breaks_before_the_response_opens_aborts_with_nothing_sent() {
+        let upstream = futures::stream::iter([
+            Ok(Bytes::from(": ping\n\n")),
+            Err(std::io::Error::other("connection reset by peer")),
+        ]);
+        let mut body = translated_for_responses(WireProtocol::ChatCompletions, upstream)
+            .await
+            .into_body()
+            .into_data_stream();
+        let mut sent = Vec::new();
+        loop {
+            match body.next().await {
+                Some(Ok(bytes)) => sent.extend_from_slice(&bytes),
+                Some(Err(_)) => break,
+                None => panic!("the client body must abort"),
+            }
+        }
+        assert!(sent.is_empty(), "{}", String::from_utf8_lossy(&sent));
+    }
+
+    /// Sets its flag when dropped, to show when the gateway lets go of a provider stream.
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_provider_stream_is_dropped_with_the_clients_last_event() {
+        let refused = "data: {\"id\":\"chatcmpl_1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":5,\"function\":{\"arguments\":\"1}\"}}]},\"finish_reason\":null}]}\n\n";
+        let answered = concat!(
+            "data: {\"id\":\"chatcmpl_1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        for (rest, last) in [
+            (refused, "response.failed"),
+            (answered, "response.completed"),
+        ] {
+            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let guard = DropFlag(Arc::clone(&dropped));
+            let upstream = futures::stream::iter([
+                Ok(Bytes::from(HALF_TOOL_CALL_CHUNK)),
+                Ok(Bytes::from(rest)),
+            ])
+            .chain(futures::stream::pending())
+            .map(move |frame| {
+                let _guard = &guard;
+                frame
+            });
+            let mut body = translated_for_responses(WireProtocol::ChatCompletions, upstream)
+                .await
+                .into_body()
+                .into_data_stream();
+            loop {
+                let chunk = body.next().await.unwrap().unwrap();
+                if String::from_utf8_lossy(&chunk).contains(last) {
+                    break;
+                }
+                assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+            }
+            assert!(dropped.load(std::sync::atomic::Ordering::SeqCst), "{last}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_drops_the_body_after_response_failed_records_a_provider_error() {
+        let upstream = futures::stream::iter(
+            CLAUDE_TEXT_STREAM_START
+                .split_inclusive("\n\n")
+                .chain(["event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"])
+                .map(|frame| Ok(Bytes::from(frame))),
+        )
+        .chain(futures::stream::pending());
+        let (sender, receiver) = mpsc::channel();
+        let observer: Arc<dyn AiUsageObserver> = Arc::new(TestUsageObserver(sender));
+        let translated = translated_for_responses(WireProtocol::Messages, upstream).await;
+        let mut body = observe_response(translated, Some(&observer), responses_usage_context())
+            .into_body()
+            .into_data_stream();
+        while let Some(chunk) = body.next().await {
+            if String::from_utf8_lossy(&chunk.unwrap()).contains("response.failed") {
+                break;
+            }
+        }
+        drop(body);
+        let usage = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("usage observation");
+        assert_eq!(usage.outcome, AiUsageOutcome::ProviderError);
+        assert_eq!(usage.status, 502);
+        assert_eq!(usage.tokens.input_tokens, Some(12));
+    }
+
+    #[tokio::test]
+    async fn a_provider_connection_that_breaks_still_aborts_a_chat_client() {
+        let upstream = futures::stream::iter([
+            Ok(Bytes::from("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n")),
+            Err(std::io::Error::other("connection reset by peer")),
+        ]);
+        let response = Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from_stream(upstream))
+            .unwrap();
+        let translated = translate_success_response(
+            response,
+            WireProtocol::Messages,
+            WireProtocol::ChatCompletions,
+            "model",
+        )
+        .await
+        .unwrap();
+        assert!(to_bytes(translated.into_body(), usize::MAX).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn codex_streaming_tool_call_reaches_claude_on_bedrock_and_comes_back_as_responses_items()
+    {
+        let claude_stream = include_str!("../../tests/fixtures/claude-tool-use-stream.sse");
+        let frames: Vec<u8> = claude_stream
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .flat_map(eventstream_frame)
+            .collect();
+        let server = MockServer::start_async().await;
+        let mock = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/model/us.anthropic.claude-sonnet-4-6/invoke-with-response-stream")
+                    .matches(is_bedrock_messages_body_with_tools);
+                then.status(200)
+                    .header("content-type", "application/vnd.amazon.eventstream")
+                    .body(frames);
+            })
+            .await;
+        let url = serve(build_router(vec![aws_route(&server.base_url())])).await;
+
+        for request in [
+            include_str!("../../tests/fixtures/codex-responses-turn-1.json"),
+            include_str!("../../tests/fixtures/codex-responses-turn-2.json"),
+        ] {
+            let resp = reqwest::Client::new()
+                .post(format!("{url}/llm/v1/responses"))
+                .header("content-type", "application/json")
+                .body(request)
+                .send()
+                .await
+                .expect("proxy request");
+            let status = resp.status();
+            let content_type = resp.headers().get("content-type").cloned();
+            let body = resp.text().await.unwrap();
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(content_type.unwrap(), "text/event-stream");
+            let events: Vec<Value> = body
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|data| serde_json::from_str(data).unwrap())
+                .collect();
+            let calls: Vec<&Value> = events
+                .iter()
+                .filter(|event| {
+                    event["type"] == "response.output_item.done"
+                        && event["item"]["type"] == "function_call"
+                })
+                .map(|event| &event["item"])
+                .collect();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0]["name"], "search_logs");
+            assert_eq!(
+                calls[0]["arguments"],
+                "{\"query\": \"error failure failed\"}"
+            );
+            assert_eq!(calls[1]["name"], "read_deployment");
+            let completed = events.last().unwrap();
+            assert_eq!(completed["type"], "response.completed");
+            assert_eq!(completed["response"]["output"].as_array().unwrap().len(), 3);
+        }
+        mock.assert_hits_async(2).await;
     }
 
     #[tokio::test]
@@ -3620,6 +4143,134 @@ mod tests {
         mock.assert_async().await;
     }
 
+    /// A Codex request, captured as Codex sent it, that replays an assistant message
+    /// written before a tool call. Its content is a list of `output_text` parts.
+    const CODEX_ASSISTANT_TEXT: &str =
+        include_str!("../../tests/fixtures/codex-responses-assistant-text.json");
+
+    #[tokio::test]
+    async fn mantle_receives_replayed_assistant_text_as_a_string() {
+        // Only the replayed assistant content changes on the way to mantle.
+        let request: Value = serde_json::from_str(CODEX_ASSISTANT_TEXT).unwrap();
+        let mut expected = request.clone();
+        expected["model"] = json!("openai.gpt-oss-120b");
+        assert_eq!(
+            expected["input"][7]["content"],
+            json!([{"type": "output_text", "text": "Calling search_logs with query `two`."}])
+        );
+        expected["input"][7]["content"] = json!("Calling search_logs with query `two`.");
+        let server = MockServer::start_async().await;
+        let mock = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/v1/responses")
+                    .body(String::from_utf8(serde_json::to_vec(&expected).unwrap()).unwrap());
+                then.status(200)
+                    .header("content-type", "text/event-stream")
+                    .body("data: {\"type\":\"response.completed\"}\n\n");
+            })
+            .await;
+
+        let url = serve(build_router(vec![aws_route(&server.base_url())])).await;
+        let resp = reqwest::Client::new()
+            .post(format!("{url}/llm/v1/responses"))
+            .header("content-type", "application/json")
+            .body(CODEX_ASSISTANT_TEXT)
+            .send()
+            .await
+            .expect("proxy request");
+
+        assert_eq!(resp.status(), 200);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn other_responses_providers_receive_replayed_assistant_text_unchanged() {
+        let mut request: Value = serde_json::from_str(CODEX_ASSISTANT_TEXT).unwrap();
+        request["model"] = json!("gpt-5.5");
+        let body = String::from_utf8(serde_json::to_vec(&request).unwrap()).unwrap();
+        let server = MockServer::start_async().await;
+        let mock = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/openai/v1/responses")
+                    .body(body.clone());
+                then.status(200)
+                    .header("content-type", "text/event-stream")
+                    .body("data: {\"type\":\"response.completed\"}\n\n");
+            })
+            .await;
+
+        let url = serve(build_router(vec![azure_route(&server.base_url())])).await;
+        let resp = reqwest::Client::new()
+            .post(format!("{url}/llm/v1/responses"))
+            .header("content-type", "application/json")
+            .body(body.clone())
+            .send()
+            .await
+            .expect("proxy request");
+
+        assert_eq!(resp.status(), 200);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_chat_client_reaches_mantle_with_its_prior_assistant_turn_as_a_string() {
+        let server = MockServer::start_async().await;
+        let mock = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/openai/v1/responses")
+                    .matches(|req: &HttpMockRequest| {
+                        let body: Value =
+                            serde_json::from_slice(req.body.as_deref().unwrap_or_default())
+                                .unwrap_or_default();
+                        body["input"][1]
+                            == json!({ "type": "message", "role": "assistant", "content": "Hello." })
+                    });
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(r#"{"id":"resp_1","output":[],"usage":{"input_tokens":3,"output_tokens":1}}"#);
+            })
+            .await;
+
+        let url = serve(build_router(vec![aws_route(&server.base_url())])).await;
+        let resp = reqwest::Client::new()
+            .post(format!("{url}/llm/v1/chat/completions"))
+            .json(&json!({ "model": "gpt-5.6-sol", "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": "Hello." },
+                { "role": "user", "content": "again" }
+            ] }))
+            .send()
+            .await
+            .expect("proxy request");
+
+        assert_eq!(resp.status(), 200);
+        mock.assert_async().await;
+    }
+
+    #[test]
+    fn an_assistant_item_without_a_type_is_joined_like_a_message() {
+        let mut payload = json!({ "input": [
+            { "role": "assistant", "content": [
+                { "type": "output_text", "text": "One, " },
+                { "type": "output_text", "text": "two." }
+            ] },
+            { "role": "assistant", "content": [{ "type": "refusal", "refusal": "No." }] },
+            { "type": null, "role": "assistant", "content": [{ "type": "output_text", "text": "Null." }] },
+            { "type": 7, "role": "assistant", "content": [{ "type": "output_text", "text": "Seven." }] }
+        ] });
+        join_assistant_output_text(&mut payload);
+        assert_eq!(payload["input"][0]["content"], "One, two.");
+        assert_eq!(
+            payload["input"][1]["content"],
+            json!([{ "type": "refusal", "refusal": "No." }])
+        );
+        assert_eq!(payload["input"][2]["content"], "Null.");
+        assert_eq!(payload["input"][3]["content"], "Seven.");
+    }
+
     #[tokio::test]
     async fn gpt5_responses_use_the_openai_prefixed_path() {
         // The GPT-5 family serves on `/openai/v1/responses`, not the `/v1/responses`
@@ -3837,6 +4488,62 @@ mod tests {
         let unknown_body = unknown.text().await.unwrap();
         assert!(unknown_body.contains("GATEWAY_MODEL_AVAILABILITY_UNKNOWN"));
         assert!(unknown_body.contains("\"retryable\":true"));
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_provider_refusal_is_logged_without_its_message() {
+        const PAYLOAD_CANARY: &str = "seeded-prompt-canary-5b20e4";
+
+        let server = MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.method(POST).path("/openai/v1/chat/completions");
+                then.status(400)
+                    .header("content-type", "application/json")
+                    .header("x-amzn-requestid", "req-0b8f2c")
+                    .body(
+                        json!({ "error": {
+                            "code": "validation_error",
+                            "type": "invalid_request_error",
+                            "message": format!("Unknown message role in {PAYLOAD_CANARY}")
+                        } })
+                        .to_string(),
+                    );
+            })
+            .await;
+        let url = serve(build_router(vec![aws_route(&server.base_url())])).await;
+        let response = reqwest::Client::new()
+            .post(format!("{url}/llm/v1/chat/completions"))
+            .json(&json!({
+                "model": "gpt-oss-20b",
+                "messages": [{ "role": "user", "content": PAYLOAD_CANARY }]
+            }))
+            .send()
+            .await
+            .expect("proxy request");
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(logs_contain("status=400"));
+        assert!(logs_contain("validation_error"));
+        assert!(logs_contain("req-0b8f2c"));
+        assert!(logs_contain("/openai/v1/chat/completions"));
+        assert!(!logs_contain(PAYLOAD_CANARY));
+        assert!(!logs_contain("Unknown message role"));
+    }
+
+    #[test]
+    fn vertex_error_bodies_name_their_status_as_the_kind() {
+        // Vertex's two error bodies, message replaced by a canary: the OpenAI-compatible
+        // endpoint (Gemini) wraps the error in a list, rawPredict (Claude) does not.
+        let error =
+            json!({ "error": { "code": 404, "message": "seeded-canary", "status": "NOT_FOUND" } });
+        for body in [json!([error.clone()]), error] {
+            assert_eq!(
+                provider_error_kind(&body.to_string()).as_deref(),
+                Some("NOT_FOUND")
+            );
+        }
     }
 
     #[tokio::test]

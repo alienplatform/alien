@@ -154,6 +154,7 @@ tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = { version = "0.1", features = ["log"] }
 tracing-core = { version = "0.1" }
 tracing-subscriber = { version = "0.3", features = ["chrono", "env-filter", "json"] }
+tracing-test = { version = "0.2", default-features = false, features = ["no-env-filter"] }
 tungstenite = { version = "0.30", default-features = false, features = ["__rustls-tls", "handshake"] }
 typenum = { version = "1", default-features = false, features = ["const-generics"] }
 url = { version = "2", features = ["serde"] }
@@ -319,6 +320,8 @@ tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = { version = "0.1", features = ["log"] }
 tracing-core = { version = "0.1" }
 tracing-subscriber = { version = "0.3", features = ["chrono", "env-filter", "json"] }
+tracing-test = { version = "0.2", default-features = false, features = ["no-env-filter"] }
+tracing-test-macro = { version = "0.2", default-features = false, features = ["no-env-filter"] }
 tungstenite = { version = "0.30", default-features = false, features = ["__rustls-tls", "handshake"] }
 typenum = { version = "1", default-features = false, features = ["const-generics"] }
 unicode-xid = { version = "0.2" }

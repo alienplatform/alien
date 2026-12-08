@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::{Body, Bytes};
@@ -97,6 +97,18 @@ pub struct AiUsageEvent {
 /// failure.
 #[derive(Clone, Debug)]
 pub(crate) struct SpentBeforeFailure(pub(crate) AiTokenUsage);
+
+/// Holds the tokens spent before a translated stream failed, once it fails. A Responses
+/// client is sent `response.failed` and a body that ends cleanly, so without this the
+/// stream would be recorded as a success. The router fills it in while the body streams.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StreamFailure(Arc<OnceLock<AiTokenUsage>>);
+
+impl StreamFailure {
+    pub(crate) fn record(&self, tokens: AiTokenUsage) {
+        let _ = self.0.set(tokens);
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ProviderErrorBody {
@@ -234,6 +246,7 @@ struct ObservedBody {
     status: u16,
     provider_error_body: Option<ProviderErrorBody>,
     spent_before_failure: AiTokenUsage,
+    stream_failure: Option<StreamFailure>,
     complete: bool,
 }
 
@@ -290,6 +303,20 @@ impl ObservedBody {
             return;
         }
         self.complete = true;
+        // A translated stream that ended with `response.failed` closes its body cleanly,
+        // and the client may then drop it before it ends. Either way it is recorded like
+        // a stream the provider broke off.
+        let failed = self
+            .stream_failure
+            .as_ref()
+            .and_then(|failure| failure.0.get());
+        let (outcome, status) = match failed.cloned() {
+            Some(tokens) => {
+                merge_usage(&mut self.spent_before_failure, tokens);
+                (AiUsageOutcome::ProviderError, 502)
+            }
+            None => (outcome, status),
+        };
         let context = self
             .context
             .take()
@@ -342,6 +369,7 @@ pub(crate) fn observe_response(
         .remove::<SpentBeforeFailure>()
         .map(|spent| spent.0)
         .unwrap_or_default();
+    let stream_failure = parts.extensions.remove::<StreamFailure>();
     let state = ObservedBody {
         inner: Box::pin(body.into_data_stream()),
         observer: Arc::clone(observer),
@@ -353,6 +381,7 @@ pub(crate) fn observe_response(
         status,
         provider_error_body,
         spent_before_failure,
+        stream_failure,
         complete: false,
     };
     let stream = futures::stream::unfold(state, |mut state| async move {
@@ -587,6 +616,7 @@ mod tests {
             status: 200,
             provider_error_body: None,
             spent_before_failure: AiTokenUsage::default(),
+            stream_failure: None,
             complete: false,
         };
         drop(state);
