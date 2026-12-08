@@ -135,6 +135,24 @@ pub(crate) fn translate_response(
         .and_then(Value::as_str)
         .and_then(messages_stop_for_responses)
         .filter(|_| source == WireProtocol::Messages && destination == WireProtocol::Responses);
+    // A Messages answer is cut in its last content block, which may be text after a
+    // complete tool call; the Chat message it becomes keeps text and calls apart.
+    let text_cut_last = (source == WireProtocol::Messages).then(|| {
+        payload
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|blocks| {
+                blocks.iter().rev().find(|block| {
+                    !matches!(
+                        block.get("type").and_then(Value::as_str),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                })
+            })
+            .and_then(|block| block.get("type"))
+            .and_then(Value::as_str)
+            == Some("text")
+    });
     let mut chat = match source {
         WireProtocol::ChatCompletions => payload,
         WireProtocol::Responses => responses_response_to_chat(payload, requested_model)?,
@@ -145,7 +163,7 @@ pub(crate) fn translate_response(
     }
     match destination {
         WireProtocol::ChatCompletions => Ok(chat),
-        WireProtocol::Responses => chat_response_to_responses(chat, requested_model),
+        WireProtocol::Responses => chat_response_to_responses(chat, requested_model, text_cut_last),
         WireProtocol::Messages => chat_response_to_messages(chat, requested_model),
     }
 }
@@ -742,6 +760,10 @@ impl SseTranslator {
         let incomplete = incomplete_reason(&finish_reason);
         let cut_short = incomplete.is_some();
         let cut_item = self.last_item.filter(|_| cut_short);
+        // A Chat provider may interleave the argument fragments of parallel calls, so a
+        // stop that cuts the answer can leave more than the newest call unfinished. A
+        // Messages provider streams one block after another, so only the newest one is.
+        let interleaved = self.source == WireProtocol::ChatCompletions;
         let mut items = Vec::with_capacity(self.output_items.len());
         for (output_index, item) in std::mem::take(&mut self.output_items)
             .into_iter()
@@ -762,6 +784,13 @@ impl SseTranslator {
                 // The model was stopped inside it, so its arguments may stop mid-JSON, and
                 // a client runs every call it is handed.
                 OutputItem::FunctionCall { .. } if cut => continue,
+                OutputItem::FunctionCall { ref arguments, .. }
+                    if cut_short
+                        && interleaved
+                        && serde_json::from_str::<Value>(arguments).is_err() =>
+                {
+                    continue
+                }
                 OutputItem::FunctionCall {
                     call_id,
                     name,
@@ -1869,7 +1898,13 @@ fn chat_response_to_messages(payload: Value, requested_model: &str) -> Result<Va
     )
 }
 
-fn chat_response_to_responses(payload: Value, requested_model: &str) -> Result<Value> {
+/// `text_cut_last` says whether the answer's last item is its text, when the provider
+/// kept that order (Messages). A Chat message carries its calls after its text.
+fn chat_response_to_responses(
+    payload: Value,
+    requested_model: &str,
+    text_cut_last: Option<bool>,
+) -> Result<Value> {
     let obj = object(payload, "Chat Completions response")?;
     let choice = Value::Object(obj.clone())
         .pointer("/choices/0")
@@ -1908,7 +1943,8 @@ fn chat_response_to_responses(payload: Value, requested_model: &str) -> Result<V
     // An output limit, content filter or refusal cuts the last item. A cut call's
     // arguments may stop mid-JSON, and a client runs every call it is handed, so that
     // call is left out.
-    let message_cut = cut_short && calls.pop().is_none();
+    let text_last = text_cut_last.unwrap_or(calls.is_empty());
+    let message_cut = cut_short && (text_last || calls.pop().is_none());
     // As in the stream, a message item exists only for real text. Claude refuses
     // an empty `output_text` when a client sends it back in the next turn.
     let has_text = content.as_array().into_iter().flatten().any(|part| {
@@ -2886,6 +2922,56 @@ mod tests {
         assert_eq!(output[0]["status"], "completed");
         assert_eq!(output[1]["call_id"], "toolu_1");
         assert_eq!(translated["usage"]["total_tokens"], 665);
+    }
+
+    #[test]
+    fn claude_max_tokens_in_text_after_a_call_keeps_the_call() {
+        let response = json!({
+            "id": "msg_1", "type": "message", "role": "assistant",
+            "content": [
+                { "type": "tool_use", "id": "toolu_1", "name": "read_deployment", "input": { "id": "dep_1" } },
+                { "type": "text", "text": "While that runs, the deploy" }
+            ],
+            "stop_reason": "max_tokens",
+            "usage": { "input_tokens": 615, "output_tokens": 50 }
+        });
+        let translated = translate_response(
+            response,
+            WireProtocol::Messages,
+            WireProtocol::Responses,
+            "model",
+        )
+        .unwrap();
+        assert_eq!(translated["status"], "incomplete");
+        let output = translated["output"].as_array().unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0]["type"], "message");
+        assert_eq!(output[0]["status"], "incomplete");
+        assert_eq!(output[1]["call_id"], "toolu_1");
+        assert_eq!(output[1]["arguments"], "{\"id\":\"dep_1\"}");
+    }
+
+    #[test]
+    fn chat_length_stop_leaves_out_every_interleaved_call_it_cut() {
+        let events = translate_stream(
+            WireProtocol::ChatCompletions,
+            concat!(
+                "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"search_logs\",\"arguments\":\"{\\\"query\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"read_deployment\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"call_c\",\"type\":\"function\",\"function\":{\"name\":\"search_logs\",\"arguments\":\"{\\\"q\"}}]},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        );
+        let done: Vec<&Value> = events
+            .iter()
+            .filter(|event| event["type"] == "response.output_item.done")
+            .collect();
+        assert_eq!(done.len(), 1, "{events:#?}");
+        assert_eq!(done[0]["item"]["call_id"], "call_b");
+        let last = events.last().unwrap();
+        assert_eq!(last["type"], "response.incomplete");
+        assert_eq!(last["response"]["output"], json!([done[0]["item"]]));
     }
 
     #[test]
