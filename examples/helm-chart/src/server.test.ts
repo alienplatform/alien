@@ -76,6 +76,56 @@ async function logLine(api: Api, pattern: RegExp): Promise<string> {
   }
 }
 
+/** A TCP proxy to the test Postgres that can open late and can stop answering, like a hung server. */
+async function pgProxy() {
+  const target = new URL(ADMIN_URL as string)
+  const port = await freePort()
+  let hung = false
+  const sockets = new Set<import("node:net").Socket>()
+  const server = createServer(socket => {
+    const upstream = connect(Number(target.port), target.hostname)
+    for (const s of [socket, upstream]) {
+      sockets.add(s)
+      s.on("close", () => sockets.delete(s))
+      s.on("error", () => {
+        socket.destroy()
+        upstream.destroy()
+      })
+    }
+    socket.on("data", chunk => hung || upstream.write(chunk))
+    upstream.on("data", chunk => hung || socket.write(chunk))
+  })
+  const url = new URL(apiUrl)
+  url.hostname = "127.0.0.1"
+  url.port = String(port)
+  return {
+    url: url.toString(),
+    open: async () => {
+      server.listen(port, "127.0.0.1")
+      await once(server, "listening")
+    },
+    hang: () => {
+      hung = true
+    },
+    close: () => {
+      for (const s of sockets) s.destroy()
+      server.close()
+    },
+  }
+}
+
+async function waitHealthy(api: Api, deadlineMs: number) {
+  const deadline = Date.now() + deadlineMs
+  for (;;) {
+    assert.ok(Date.now() < deadline, `api never became healthy: ${api.lines.join("\n")}`)
+    // Refused until the api listens.
+    const res = await fetch(`${api.url}/healthz`).catch(() => undefined)
+    if (res?.status === 200) return
+    if (res) assert.equal(res.status, 503)
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+}
+
 const admin = new pg.Client({ connectionString: ADMIN_URL })
 const apiRole = `api_${process.pid}`
 const apiUrl = new URL(ADMIN_URL)
@@ -195,57 +245,95 @@ describe("api", () => {
 
 describe("start", () => {
   test("waits for Postgres with /healthz 503, then serves 200 without exiting", async () => {
-    // The api points at a port where nothing listens yet; later a proxy to the real Postgres
-    // opens there, the way Postgres comes up after the api on a fresh install.
-    const pgPort = await freePort()
-    const lateUrl = new URL(apiUrl)
-    lateUrl.hostname = "127.0.0.1"
-    lateUrl.port = String(pgPort)
-    const { url, lines, process: child } = await spawnApi({ DATABASE_URL: lateUrl.toString() })
+    // Nothing listens on the proxy's port until it opens, the way Postgres comes up after the
+    // api on a fresh install.
+    const proxy = await pgProxy()
+    const api = await spawnApi({ DATABASE_URL: proxy.url })
     const exits: (number | null)[] = []
-    child.on("exit", code => exits.push(code))
-    const target = new URL(ADMIN_URL)
-    const proxy = createServer(socket => {
-      const upstream = connect(Number(target.port), target.hostname)
-      socket.pipe(upstream).pipe(socket)
-      socket.on("error", () => upstream.destroy())
-      upstream.on("error", () => socket.destroy())
-    })
+    api.process.on("exit", code => exits.push(code))
     try {
       const statuses: number[] = []
       const deadline = Date.now() + 10_000
       while (statuses.filter(s => s === 503).length < 3) {
-        assert.ok(Date.now() < deadline, `no 503 from a starting api: ${lines.join("\n")}`)
-        const res = await fetch(`${url}/healthz`).catch(() => undefined)
+        assert.ok(Date.now() < deadline, `no 503 from a starting api: ${api.lines.join("\n")}`)
+        const res = await fetch(`${api.url}/healthz`).catch(() => undefined)
         if (res) statuses.push(res.status)
         await new Promise(resolve => setTimeout(resolve, 200))
       }
       assert.deepEqual(new Set(statuses), new Set([503]))
-      assert.equal((await fetch(`${url}/items`)).status, 503)
+      assert.equal((await fetch(`${api.url}/items`)).status, 503)
 
-      proxy.listen(pgPort, "127.0.0.1")
-      await once(proxy, "listening")
-      for (;;) {
-        assert.ok(Date.now() < deadline + 20_000, `api never became healthy: ${lines.join("\n")}`)
-        const res = await fetch(`${url}/healthz`)
-        if (res.status === 200) break
-        assert.equal(res.status, 503)
-        await new Promise(resolve => setTimeout(resolve, 200))
-      }
-      assert.equal((await fetch(`${url}/items`)).status, 200)
+      await proxy.open()
+      await waitHealthy(api, 20_000)
+      assert.equal((await fetch(`${api.url}/items`)).status, 200)
+      const output = api.lines.join("\n")
       assert.ok(
-        lines.some(l => /^postgres not ready attempt=1: /.test(l)),
-        lines.join("\n"),
+        api.lines.some(l => /^postgres not ready attempt=1: /.test(l)),
+        output,
       )
       assert.ok(
-        lines.some(l => /^postgres ready attempt=\d+$/.test(l)),
-        lines.join("\n"),
+        api.lines.some(l => /^postgres ready attempt=\d+$/.test(l)),
+        output,
       )
       assert.deepEqual(exits, [], "the api never exits while it waits")
     } finally {
-      child.kill("SIGTERM")
-      if (exits.length === 0) await once(child, "exit")
+      await stopApi(api)
       proxy.close()
+    }
+  })
+
+  test("replicas starting together all create the table without a failed attempt", async () => {
+    await admin.query("drop table if exists items")
+    const apis = await Promise.all(
+      Array.from({ length: 6 }, () => spawnApi({ DATABASE_URL: apiUrl.toString() })),
+    )
+    try {
+      await Promise.all(apis.map(api => waitHealthy(api, 20_000)))
+      for (const api of apis) {
+        assert.deepEqual(
+          api.lines.filter(l => l.startsWith("postgres ")),
+          ["postgres ready attempt=1"],
+        )
+      }
+    } finally {
+      await Promise.all(apis.map(stopApi))
+    }
+  })
+})
+
+describe("hung Postgres", () => {
+  test("GET /healthz answers 503 within the 2s timeout", async () => {
+    const proxy = await pgProxy()
+    await proxy.open()
+    const api = await startApi({ DATABASE_URL: proxy.url })
+    try {
+      proxy.hang()
+      const started = Date.now()
+      const res = await fetch(`${api.url}/healthz`, { signal: AbortSignal.timeout(6_000) })
+      assert.equal(res.status, 503)
+      assert.ok(Date.now() - started < 4_000, `took ${Date.now() - started}ms`)
+    } finally {
+      proxy.close()
+      await stopApi(api)
+    }
+  })
+})
+
+describe("bad request targets", () => {
+  test("GET // is 400 and the api keeps serving", async () => {
+    const api = await startApi({ DATABASE_URL: apiUrl.toString() })
+    try {
+      for (const target of ["//", "//x:99999/", "/\\"]) {
+        const socket = connect(Number(new URL(api.url).port), "127.0.0.1")
+        socket.end(`GET ${target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`)
+        let response = ""
+        for await (const chunk of socket) response += chunk
+        assert.match(response, /^HTTP\/1\.1 400 /, `${target}: ${response}`)
+      }
+      assert.equal((await fetch(`${api.url}/healthz`)).status, 200)
+      assert.equal(api.process.exitCode, null)
+    } finally {
+      await stopApi(api)
     }
   })
 })

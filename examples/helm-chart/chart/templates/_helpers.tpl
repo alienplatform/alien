@@ -13,3 +13,12 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{ .Release.Name }}-postgres
 {{- end }}
 
+{{- define "acme.postgresSecretName" -}}
+{{ .Values.postgres.existingSecret | default (include "acme.postgresName" .) }}
+{{- end }}
+
+{{- define "acme.containerSecurityContext" -}}
+allowPrivilegeEscalation: false
+capabilities:
+  drop: ["ALL"]
+{{- end }}

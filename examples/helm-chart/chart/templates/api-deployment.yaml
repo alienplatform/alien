@@ -24,9 +24,14 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: api
           image: {{ required "images.api must be set to the api's image reference" .Values.images.api }}
+          securityContext:
+            {{- include "acme.containerSecurityContext" . | nindent 12 }}
           ports:
             - name: http
               containerPort: 8080
@@ -38,7 +43,7 @@ spec:
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "acme.postgresName" . }}
+                  name: {{ include "acme.postgresSecretName" . }}
                   key: password
             - name: DATABASE_URL
               value: postgres://acme:$(POSTGRES_PASSWORD)@{{ include "acme.postgresName" . }}:5432/acme

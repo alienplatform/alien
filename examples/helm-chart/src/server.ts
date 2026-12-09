@@ -39,7 +39,12 @@ function log(level: Level, line: string) {
   }
 }
 
-const pool = new pg.Pool({ connectionString: config.databaseUrl, connectionTimeoutMillis: 2000 })
+// A hung Postgres must fail requests and /healthz within 2s, not pile them up on the pool.
+const pool = new pg.Pool({
+  connectionString: config.databaseUrl,
+  connectionTimeoutMillis: 2000,
+  query_timeout: 2000,
+})
 // An idle client that loses its connection must not crash the process; the next query reconnects.
 pool.on("error", error => log("warn", `postgres idle client error: ${error.message}`))
 
@@ -48,15 +53,30 @@ pool.on("error", error => log("warn", `postgres idle client error: ${error.messa
 const START_DEADLINE_MS = 120_000
 let schemaReady = false
 
+// Replicas starting together would race on `create table if not exists`; the lock serializes them.
+async function createTable() {
+  const client = await pool.connect()
+  try {
+    await client.query("begin")
+    await client.query("select pg_advisory_xact_lock(hashtext('acme.items'))")
+    await client.query(`create table if not exists items (
+      id integer generated always as identity primary key,
+      name text not null,
+      created_at timestamptz not null default now()
+    )`)
+    await client.query("commit")
+    client.release()
+  } catch (error) {
+    client.release(error as Error)
+    throw error
+  }
+}
+
 async function createSchema() {
   const deadline = Date.now() + START_DEADLINE_MS
   for (let attempt = 1, delay = 500; ; attempt++, delay = Math.min(delay * 2, 5000)) {
     try {
-      await pool.query(`create table if not exists items (
-        id integer generated always as identity primary key,
-        name text not null,
-        created_at timestamptz not null default now()
-      )`)
+      await createTable()
       schemaReady = true
       log("info", `postgres ready attempt=${attempt}`)
       return
@@ -102,7 +122,13 @@ function send(res: ServerResponse, status: number, body: unknown) {
   }
 }
 
-async function route(req: IncomingMessage, res: ServerResponse, path: string) {
+async function route(req: IncomingMessage, res: ServerResponse, target: string) {
+  let path: string
+  try {
+    path = new URL(target, "http://localhost").pathname
+  } catch {
+    throw new HttpError(400, "bad request target")
+  }
   const key = `${req.method} ${path}`
   if (!schemaReady && key !== "GET /healthz") {
     throw new HttpError(503, "starting")
@@ -160,12 +186,11 @@ async function route(req: IncomingMessage, res: ServerResponse, path: string) {
 const server = createServer((req, res) => {
   const started = performance.now()
   const target = req.url ?? "/"
-  const path = new URL(target, "http://localhost").pathname
   res.on("finish", () => {
     const ms = Math.round(performance.now() - started)
     log("info", `method=${req.method} path=${target} status=${res.statusCode} duration_ms=${ms}`)
   })
-  route(req, res, path).catch((error: unknown) => {
+  route(req, res, target).catch((error: unknown) => {
     if (error instanceof HttpError) {
       send(res, error.status, error.message)
     } else {

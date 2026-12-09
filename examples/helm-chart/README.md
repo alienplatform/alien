@@ -33,6 +33,12 @@ Run its tests against a real Postgres in Docker:
 cd src && npm ci && npm test
 ```
 
+Check that the chart lints and renders as described here (needs `helm`):
+
+```sh
+./test-chart.sh
+```
+
 ## Install
 
 Build the image and push it where the cluster can pull it, then install the chart:
@@ -72,11 +78,27 @@ kubectl -n acme rollout status deployment/acme-api
 helm uninstall acme --namespace acme
 ```
 
-Uninstalling keeps Postgres's volume, so its data survives a mistaken uninstall. The password
-Secret is removed with the chart, so a new install cannot read the old volume. To remove the data
-too:
+Uninstalling keeps Postgres's volume and the Secret holding its password, so a mistaken
+uninstall loses nothing: installing again with the same release name finds both. To remove the
+data too:
 
 ```sh
+kubectl -n acme delete secret acme-postgres
 kubectl -n acme delete pvc -l app.kubernetes.io/instance=acme,app.kubernetes.io/component=postgres
 kubectl delete namespace acme
 ```
+
+## Argo CD and other renderers
+
+The chart generates Postgres's password once and reads it back from the cluster on every
+`helm upgrade`. A tool that renders with `helm template`, such as Argo CD, cannot read it back and
+would generate a new password on every sync. There, create the Secret once and point the chart at
+it:
+
+```sh
+kubectl -n acme create secret generic acme-postgres-password \
+  --from-literal=password="$(openssl rand -hex 24)"
+```
+
+and set the value `postgres.existingSecret=acme-postgres-password`. The chart then generates no
+Secret.

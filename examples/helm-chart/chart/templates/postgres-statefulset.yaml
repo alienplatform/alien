@@ -22,9 +22,19 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      # The postgres user of the alpine image; fsGroup lets it own the volume.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: postgres
           image: {{ .Values.postgres.image }}
+          securityContext:
+            {{- include "acme.containerSecurityContext" . | nindent 12 }}
           ports:
             - name: postgres
               containerPort: 5432
@@ -36,7 +46,7 @@ spec:
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "acme.postgresName" . }}
+                  name: {{ include "acme.postgresSecretName" . }}
                   key: password
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata

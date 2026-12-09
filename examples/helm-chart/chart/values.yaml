@@ -17,6 +17,9 @@ api:
 
 postgres:
   image: postgres:16-alpine
+  # A Secret with a `password` key to use instead of the generated one. Set it where the chart is
+  # rendered without a cluster (Argo CD, `helm template`), which cannot keep a generated password.
+  existingSecret: ""
   storage:
     size: 1Gi
     # Empty uses the cluster's default StorageClass.
