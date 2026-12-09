@@ -74,7 +74,10 @@ const server = serve("api", {
     if (first === "documents" && second !== undefined && extra === undefined) {
       const id = documentId(second)
       if (method === "GET") {
-        const { rows } = await pool.query(`select ${DOCUMENT_COLUMNS} from documents where id = $1`, [id])
+        const { rows } = await pool.query(
+          `select ${DOCUMENT_COLUMNS} from documents where id = $1`,
+          [id],
+        )
         if (rows.length === 0) throw new HttpError(404, "not found")
         send(res, 200, rows[0])
         return
@@ -105,7 +108,7 @@ const server = serve("api", {
       const context = sources.map(s => `- ${s.text}`).join("\n")
       const answer = await chat(
         model,
-        "Answer the question in one or two sentences, using only these documents:\n" + context,
+        `Answer the question in one or two sentences, using only these documents:\n${context}`,
         question,
       )
       send(res, 200, { answer, sources: sources.map(s => s.id) })

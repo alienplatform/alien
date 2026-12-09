@@ -31,7 +31,9 @@ async function call(config: ModelConfig, url: string, body: unknown): Promise<un
     signal: AbortSignal.timeout(TIMEOUT_MS),
   })
   if (!res.ok) {
-    throw new Error(`model ${new URL(url).pathname} answered ${res.status}: ${(await res.text()).slice(0, 200)}`)
+    throw new Error(
+      `model ${new URL(url).pathname} answered ${res.status}: ${(await res.text()).slice(0, 200)}`,
+    )
   }
   return res.json()
 }

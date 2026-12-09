@@ -97,7 +97,10 @@ async function waitHealthy(service: Service, deadlineMs = 30_000) {
   const deadline = Date.now() + deadlineMs
   for (;;) {
     assert.deepEqual(service.exits, [], `${service.name} exited: ${service.lines.join("\n")}`)
-    assert.ok(Date.now() < deadline, `${service.name} never became healthy: ${service.lines.join("\n")}`)
+    assert.ok(
+      Date.now() < deadline,
+      `${service.name} never became healthy: ${service.lines.join("\n")}`,
+    )
     // Refused until the service listens.
     const res = await fetch(`${service.url}/healthz`).catch(() => undefined)
     if (res?.status === 200) return
@@ -158,7 +161,12 @@ function stubEmbedding(text: string) {
 }
 
 async function startModel(): Promise<ModelStub> {
-  const stub: ModelStub = { url: "", server: undefined as unknown as Server, requests: [], failNext: 0 }
+  const stub: ModelStub = {
+    url: "",
+    server: undefined as unknown as Server,
+    requests: [],
+    failNext: 0,
+  }
   stub.server = createHttpServer(async (req, res) => {
     const chunks: Buffer[] = []
     for await (const chunk of req) chunks.push(chunk as Buffer)
@@ -177,7 +185,9 @@ async function startModel(): Promise<ModelStub> {
       const documents = system.content.split("\n").filter(l => l.startsWith("- ")).length
       res.end(
         JSON.stringify({
-          choices: [{ message: { content: `answer to "${user.content}" from ${documents} documents` } }],
+          choices: [
+            { message: { content: `answer to "${user.content}" from ${documents} documents` } },
+          ],
         }),
       )
     } else {
@@ -255,7 +265,10 @@ async function documentRow(id: number) {
 }
 
 async function postDocument(api: Service, text: string) {
-  const res = await fetch(`${api.url}/documents`, { method: "POST", body: JSON.stringify({ text }) })
+  const res = await fetch(`${api.url}/documents`, {
+    method: "POST",
+    body: JSON.stringify({ text }),
+  })
   assert.equal(res.status, 201)
   const document = await res.json()
   assert.equal(document.status, "queued")
@@ -353,7 +366,10 @@ describe("documents through the queue", () => {
   test("a model that is down delays the document; the worker retries and does not exit", async () => {
     model.failNext = 2
     const { id } = await postDocument(api, "patience is a virtue")
-    await logLine(worker, new RegExp(`^acme.worker: key=document.created failed, retrying in 5s: model /v1/embeddings answered 503`))
+    await logLine(
+      worker,
+      /^acme.worker: key=document.created failed, retrying in 5s: model \/v1\/embeddings answered 503/,
+    )
     const document = await ready(api, id)
     assert.match(document.answer, /patience/)
     assert.deepEqual(worker.exits, [])
@@ -361,7 +377,12 @@ describe("documents through the queue", () => {
 
   test("bad input is refused and nothing is stored", async () => {
     const before = (await db.query("select count(*)::int as n from documents")).rows[0].n
-    for (const body of ["{}", '{"text": ""}', "text=x", JSON.stringify({ text: "x".repeat(4001) })]) {
+    for (const body of [
+      "{}",
+      '{"text": ""}',
+      "text=x",
+      JSON.stringify({ text: "x".repeat(4001) }),
+    ]) {
       const res = await fetch(`${api.url}/documents`, { method: "POST", body })
       assert.equal(res.status, 400, body.slice(0, 20))
     }
@@ -395,7 +416,10 @@ describe("scheduler", () => {
 
     const started = Date.now()
     const env = { SCHEDULER_INTERVAL_SECONDS: "2" }
-    const schedulers = await Promise.all([startService("scheduler", env), startService("scheduler", env)])
+    const schedulers = await Promise.all([
+      startService("scheduler", env),
+      startService("scheduler", env),
+    ])
     try {
       await eventually("stale row re-embedded", async () => {
         const row = await documentRow(id)
@@ -404,12 +428,20 @@ describe("scheduler", () => {
       await sleep(5_000)
       const elapsed = (Date.now() - started) / 1000
       const runs = (await db.query("select requeued from scheduler_runs order by id")).rows
-      const lines = schedulers.flatMap(s => s.lines.filter(l => /^scheduler run=\d+ requeued=\d+$/.test(l)))
+      const lines = schedulers.flatMap(s =>
+        s.lines.filter(l => /^scheduler run=\d+ requeued=\d+$/.test(l)),
+      )
       assert.ok(runs.length >= 3, `${runs.length} runs in ${elapsed}s`)
-      assert.ok(runs.length <= Math.floor(elapsed / 2) + 1, `${runs.length} runs in ${elapsed}s: two ran at once`)
+      assert.ok(
+        runs.length <= Math.floor(elapsed / 2) + 1,
+        `${runs.length} runs in ${elapsed}s: two ran at once`,
+      )
       assert.equal(lines.length, runs.length, "every run logs one line")
       assert.equal(runs[0].requeued, 1, "the first run requeued the stale row")
-      assert.ok(runs.slice(1).every(r => r.requeued === 0), "later runs find nothing stale")
+      assert.ok(
+        runs.slice(1).every(r => r.requeued === 0),
+        "later runs find nothing stale",
+      )
       for (const s of schedulers) assert.ok(s.lines.includes("scheduler interval_seconds=2"))
     } finally {
       await Promise.all([...schedulers, worker, indexer, api].map(stopService))
@@ -445,7 +477,7 @@ describe("start", () => {
       mqProxy.close()
       await eventually("api reports rabbitmq down", async () => {
         const res = await fetch(`${api.url}/healthz`)
-        return res.status === 503 ? (await res.text()) : undefined
+        return res.status === 503 ? await res.text() : undefined
       })
       await mqProxy.open()
       await waitHealthy(api)
@@ -504,7 +536,11 @@ describe("web", () => {
     let init: RequestInit = {}
     for (let hop = 0; hop < 15; hop++) {
       assert.ok(url.startsWith(publicUrl), `the browser left the web's address: ${url}`)
-      const res = await fetch(url, { ...init, redirect: "manual", headers: { ...init.headers, cookie } })
+      const res = await fetch(url, {
+        ...init,
+        redirect: "manual",
+        headers: { ...init.headers, cookie },
+      })
       const set = res.headers.get("set-cookie")
       if (set) cookie = set.split(";")[0]
       if (res.status >= 300 && res.status < 400) {
@@ -549,7 +585,11 @@ describe("web", () => {
     const page = await (await fetch(`${publicUrl}/`, { headers: { cookie } })).text()
     assert.match(page, /added through the web/)
 
-    const out = await fetch(`${publicUrl}/logout`, { method: "POST", redirect: "manual", headers: { cookie } })
+    const out = await fetch(`${publicUrl}/logout`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { cookie },
+    })
     assert.equal(out.status, 302)
     const afterLogout = await fetch(`${publicUrl}/`, { redirect: "manual", headers: { cookie } })
     assert.equal(afterLogout.status, 302, "the session is gone after sign-out")

@@ -1,10 +1,26 @@
 // The web: a small page behind sign-in. Sign-in is OpenID Connect against Dex, which the web also
 // serves under /dex, so the browser only ever talks to PUBLIC_URL (a port-forward or the Ingress)
 // while the web talks to Dex inside the cluster.
-import { createHash, createPublicKey, type JsonWebKey, type KeyObject, randomBytes, verify } from "node:crypto"
+import {
+  createHash,
+  createPublicKey,
+  type JsonWebKey,
+  type KeyObject,
+  randomBytes,
+  verify,
+} from "node:crypto"
 import { request as httpRequest } from "node:http"
 import { connectRedis } from "./lib/cache.ts"
-import { env, HttpError, log, onShutdown, readBody, type Request, serve, start } from "./lib/service.ts"
+import {
+  env,
+  HttpError,
+  log,
+  onShutdown,
+  type Request,
+  readBody,
+  serve,
+  start,
+} from "./lib/service.ts"
 
 const PUBLIC_URL = env("PUBLIC_URL").replace(/\/+$/, "")
 const API_URL = env("API_URL").replace(/\/+$/, "")
@@ -28,7 +44,7 @@ function base64url(data: Buffer) {
   return data.toString("base64url")
 }
 
-function escape(text: unknown) {
+function escapeHtml(text: unknown) {
   return String(text ?? "").replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`)
 }
 
@@ -60,7 +76,9 @@ const keys = new Map<string, KeyObject>()
 
 async function signingKey(kid: string) {
   if (!keys.has(kid)) {
-    const res = await fetch(new URL("/dex/keys", IDENTITY_URL), { signal: AbortSignal.timeout(5000) })
+    const res = await fetch(new URL("/dex/keys", IDENTITY_URL), {
+      signal: AbortSignal.timeout(5000),
+    })
     if (!res.ok) throw new Error(`dex keys answered ${res.status}`)
     const { keys: jwks } = (await res.json()) as { keys: JsonWebKey[] }
     for (const jwk of jwks) keys.set(String(jwk.kid), createPublicKey({ key: jwk, format: "jwk" }))
@@ -175,11 +193,11 @@ async function page(user: string, extra: string, query = "") {
   const documents = (await api("/documents")) as DocumentRow[]
   const rows = documents
     .map(
-      d => `<tr id="document-${d.id}"><td>${d.id}</td><td>${escape(d.text.slice(0, 120))}</td>
-<td class="status">${escape(d.status)}</td><td class="answer">${escape(d.answer ?? "")}</td></tr>`,
+      d => `<tr id="document-${d.id}"><td>${d.id}</td><td>${escapeHtml(d.text.slice(0, 120))}</td>
+<td class="status">${escapeHtml(d.status)}</td><td class="answer">${escapeHtml(d.answer ?? "")}</td></tr>`,
     )
     .join("\n")
-  const body = `<p>Signed in as <b id="user">${escape(user)}</b>.
+  const body = `<p>Signed in as <b id="user">${escapeHtml(user)}</b>.
 <form method="post" action="/logout" style="display:inline"><button>Sign out</button></form></p>
 <h1>Acme documents</h1>
 <form method="post" action="/documents"><textarea name="text" rows="3" required></textarea>
@@ -187,7 +205,7 @@ async function page(user: string, extra: string, query = "") {
 <table><tr><th>#</th><th>Text</th><th>Status</th><th>The model's answer</th></tr>
 ${rows}</table>
 <h2>Search</h2>
-<form method="get" action="/"><input type="text" name="q" value="${escape(query)}"><button>Search</button></form>
+<form method="get" action="/"><input type="text" name="q" value="${escapeHtml(query)}"><button>Search</button></form>
 <h2>Ask</h2>
 <form method="post" action="/ask"><input type="text" name="question" required><button>Ask</button></form>
 ${extra}`
@@ -241,8 +259,8 @@ async function handle(request: Request) {
     let extra = ""
     if (q) {
       const matches = (await api(`/search?q=${encodeURIComponent(q)}`)) as DocumentRow[]
-      extra = `<h2>Results for “${escape(q)}”</h2><ol id="results">${matches
-        .map(m => `<li>#${m.id}: ${escape(m.text.slice(0, 120))}</li>`)
+      extra = `<h2>Results for “${escapeHtml(q)}”</h2><ol id="results">${matches
+        .map(m => `<li>#${m.id}: ${escapeHtml(m.text.slice(0, 120))}</li>`)
         .join("")}</ol>`
     }
     const { body, refresh } = await page(user, extra, q)
@@ -261,7 +279,7 @@ async function handle(request: Request) {
     }
     const { body } = await page(
       user,
-      `<h2>${escape(question)}</h2><p id="answer">${escape(answer)}</p><p>From documents ${escape(sources.join(", "))}</p>`,
+      `<h2>${escapeHtml(question)}</h2><p id="answer">${escapeHtml(answer)}</p><p>From documents ${escapeHtml(sources.join(", "))}</p>`,
     )
     return html(res, 200, body)
   }

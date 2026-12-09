@@ -147,7 +147,12 @@ export function serve(name: string, options: ServiceOptions) {
   return server
 }
 
-async function route(req: IncomingMessage, res: ServerResponse, target: string, options: ServiceOptions) {
+async function route(
+  req: IncomingMessage,
+  res: ServerResponse,
+  target: string,
+  options: ServiceOptions,
+) {
   let url: URL
   try {
     url = new URL(target, "http://localhost")

@@ -24,7 +24,12 @@ start(async () => {
     const started = performance.now()
     const embedding = await embed(model, text)
     const answer = await chat(model, "Say in one short sentence what this document is about.", text)
-    await broker.publish("document.embedded", { id, embedding, model: model.embeddingModel, answer })
+    await broker.publish("document.embedded", {
+      id,
+      embedding,
+      model: model.embeddingModel,
+      answer,
+    })
     const ms = Math.round(performance.now() - started)
     log("info", `worker document=${id} embedded dims=${embedding.length} duration_ms=${ms}`)
   })
