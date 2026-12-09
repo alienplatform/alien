@@ -1,0 +1,54 @@
+name: Example helm-chart
+
+# The helm-chart example's own checks: the api's type check and its tests against Postgres in
+# Docker, and the chart's lint and render checks. Runs only when the example or this file changes.
+# Node is the lowest the example's package.json accepts.
+on:
+  pull_request:
+    paths:
+      - 'examples/helm-chart/**'
+      - '.github/workflows/example-helm-chart.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: example-helm-chart-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  example-helm-chart:
+    name: Example helm-chart
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: examples/helm-chart
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.18.0
+          cache: npm
+          cache-dependency-path: examples/helm-chart/src/package-lock.json
+
+      - uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+
+      - name: Install the api's dependencies
+        run: npm ci
+        working-directory: examples/helm-chart/src
+
+      - name: Type check
+        run: npm run typecheck
+        working-directory: examples/helm-chart/src
+
+      - name: API tests against Postgres
+        run: npm test
+        working-directory: examples/helm-chart/src
+
+      - name: Chart checks
+        run: ./test-chart.sh

@@ -1,0 +1,4 @@
+runs_on: [kubernetes]
+where: [aws, gcp, azure, on_prem]
+packaging: [helm]
+alien_files: [alien.yaml, chart/Chart.yaml, chart/values.yaml]

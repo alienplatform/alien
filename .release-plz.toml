@@ -52,12 +52,3 @@ release = false
 [[package]]
 name = "alien-test-server"
 release = false
-
-[[package]]
-name = "byocdb"
-release = false
-
-[[package]]
-name = "endpoint-agent"
-release = false
-

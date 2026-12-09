@@ -25,17 +25,13 @@ Each example is a self-contained template you can initialize with `alien init`.
 | [extensions/budget-alert](./extensions/budget-alert) | An extension that adds an AWS budget alert, a custom resource with no controller. | Rust |
 | [extensions/dns-zone](./extensions/dns-zone) | An extension that adds a DNS zone, a custom resource with its own controllers. | Rust |
 
-Python workloads use the `alienplatform` SDK (`pip install alienplatform`). See [python-container](./python-container) for a Container built from a `uv` project, and [python-bindings](./python-bindings) for every resource call.
+[helm-chart](./helm-chart) is an API and its Postgres database, shipped as the vendor's own Helm
+chart into a Kubernetes cluster the customer already runs. `alien init` does not list it yet.
 
 Some repository directories are supporting projects or advanced source examples. `alien init`
 only lists directories with a valid `template.toml`, so every option it shows can be scaffolded.
 
-The [custom operations example](./custom-operations) demonstrates a Rust Remote Operator
-plugin with typed diagnostics, export throttling, and generated metadata.
-
-[extensions/](./extensions) explains what each extension example shows, and
-[dataplane-with-extension](./dataplane-with-extension) is a project whose `alien.ts` uses an
-extension that lives beside it.
+[extensions/](./extensions) explains what each extension example shows.
 
 ## Getting started
 

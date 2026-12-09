@@ -245,7 +245,6 @@ jobs:
               - 'crates/alien-bindings-python/**'
               - 'crates/alien-local/**'
               - 'scripts/queue-test-server.py'
-              - 'examples/python-bindings/**'
               - '.github/workflows/python-bindings.yml'
             tpm:
               - 'crates/alien-cli/src/signing/**'

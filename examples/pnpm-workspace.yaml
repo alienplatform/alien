@@ -11,10 +11,7 @@ packages:
   - event-pipeline-ts
   - webhook-api-ts
   - nextjs-app
-  - byoc-database
   - customer-kubernetes
-  - slatedb-trace-store
-  - endpoint-agent
   - full-stack-microservices
   - full-stack-microservices/services/*
   - command-routing-ts
@@ -23,7 +20,6 @@ packages:
   - agent-sandboxes/data-plane/*
   - agent-sandboxes/control-plane
   - github-agent/packages/remote-agent
-  - dataplane-with-extension
 
 overrides:
   '@alienplatform/platform-api': file:../client-sdks/platform/typescript
