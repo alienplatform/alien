@@ -43,11 +43,32 @@ const pool = new pg.Pool({ connectionString: config.databaseUrl, connectionTimeo
 // An idle client that loses its connection must not crash the process; the next query reconnects.
 pool.on("error", error => log("warn", `postgres idle client error: ${error.message}`))
 
-await pool.query(`create table if not exists items (
-  id integer generated always as identity primary key,
-  name text not null,
-  created_at timestamptz not null default now()
-)`)
+// Postgres often starts after the api on a fresh install. The api waits for it instead of
+// exiting, so Kubernetes never sees a restart; /healthz answers 503 until the table exists.
+const START_DEADLINE_MS = 120_000
+let schemaReady = false
+
+async function createSchema() {
+  const deadline = Date.now() + START_DEADLINE_MS
+  for (let attempt = 1, delay = 500; ; attempt++, delay = Math.min(delay * 2, 5000)) {
+    try {
+      await pool.query(`create table if not exists items (
+        id integer generated always as identity primary key,
+        name text not null,
+        created_at timestamptz not null default now()
+      )`)
+      schemaReady = true
+      log("info", `postgres ready attempt=${attempt}`)
+      return
+    } catch (error) {
+      log("warn", `postgres not ready attempt=${attempt}: ${(error as Error).message}`)
+      if (Date.now() + delay > deadline) {
+        throw new Error(`postgres not ready after ${START_DEADLINE_MS / 1000}s`)
+      }
+      await new Promise(resolve => setTimeout(resolve, delay))
+    }
+  }
+}
 
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
   let size = 0
@@ -83,8 +104,15 @@ function send(res: ServerResponse, status: number, body: unknown) {
 
 async function route(req: IncomingMessage, res: ServerResponse, path: string) {
   const key = `${req.method} ${path}`
+  if (!schemaReady && key !== "GET /healthz") {
+    throw new HttpError(503, "starting")
+  }
   switch (key) {
     case "GET /healthz": {
+      if (!schemaReady) {
+        send(res, 503, "starting")
+        return
+      }
       try {
         await pool.query("select 1")
         send(res, 200, "ok")
@@ -151,6 +179,11 @@ server.listen(config.port, () => {
   const address = server.address()
   const port = typeof address === "object" && address ? address.port : config.port
   log("info", `listening port=${port}`)
+})
+
+createSchema().catch((error: unknown) => {
+  log("error", (error as Error).message)
+  process.exit(1)
 })
 
 for (const signal of ["SIGTERM", "SIGINT"] as const) {

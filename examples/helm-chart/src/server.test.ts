@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { type ChildProcess, spawn } from "node:child_process"
 import { once } from "node:events"
-import { createServer } from "node:net"
+import { connect, createServer } from "node:net"
 import { after, before, describe, test } from "node:test"
 import pg from "pg"
 
@@ -25,7 +25,7 @@ async function freePort(): Promise<number> {
   return address.port
 }
 
-async function startApi(env: Record<string, string>): Promise<Api> {
+async function spawnApi(env: Record<string, string>): Promise<Api> {
   const port = await freePort()
   const child = spawn(process.execPath, ["server.ts"], {
     env: { PATH: process.env.PATH ?? "", PORT: String(port), ...env },
@@ -38,7 +38,12 @@ async function startApi(env: Record<string, string>): Promise<Api> {
     partial = parts.pop() ?? ""
     lines.push(...parts)
   })
-  const url = `http://127.0.0.1:${port}`
+  return { url: `http://127.0.0.1:${port}`, lines, process: child }
+}
+
+async function startApi(env: Record<string, string>): Promise<Api> {
+  const api = await spawnApi(env)
+  const { url, lines, process: child } = api
   const deadline = Date.now() + 10_000
   for (;;) {
     if (child.exitCode !== null) throw new Error(`api exited with ${child.exitCode}`)
@@ -50,7 +55,7 @@ async function startApi(env: Record<string, string>): Promise<Api> {
     }
     await new Promise(resolve => setTimeout(resolve, 50))
   }
-  return { url, lines, process: child }
+  return api
 }
 
 async function stopApi(api: Api) {
@@ -185,6 +190,63 @@ describe("api", () => {
     const wrongMethod = await fetch(`${api.url}/healthz`, { method: "DELETE" })
     assert.equal(wrongMethod.status, 405)
     await logLine(api, /^method=DELETE path=\/healthz status=405 duration_ms=\d+$/)
+  })
+})
+
+describe("start", () => {
+  test("waits for Postgres with /healthz 503, then serves 200 without exiting", async () => {
+    // The api points at a port where nothing listens yet; later a proxy to the real Postgres
+    // opens there, the way Postgres comes up after the api on a fresh install.
+    const pgPort = await freePort()
+    const lateUrl = new URL(apiUrl)
+    lateUrl.hostname = "127.0.0.1"
+    lateUrl.port = String(pgPort)
+    const { url, lines, process: child } = await spawnApi({ DATABASE_URL: lateUrl.toString() })
+    const exits: (number | null)[] = []
+    child.on("exit", code => exits.push(code))
+    const target = new URL(ADMIN_URL)
+    const proxy = createServer(socket => {
+      const upstream = connect(Number(target.port), target.hostname)
+      socket.pipe(upstream).pipe(socket)
+      socket.on("error", () => upstream.destroy())
+      upstream.on("error", () => socket.destroy())
+    })
+    try {
+      const statuses: number[] = []
+      const deadline = Date.now() + 10_000
+      while (statuses.filter(s => s === 503).length < 3) {
+        assert.ok(Date.now() < deadline, `no 503 from a starting api: ${lines.join("\n")}`)
+        const res = await fetch(`${url}/healthz`).catch(() => undefined)
+        if (res) statuses.push(res.status)
+        await new Promise(resolve => setTimeout(resolve, 200))
+      }
+      assert.deepEqual(new Set(statuses), new Set([503]))
+      assert.equal((await fetch(`${url}/items`)).status, 503)
+
+      proxy.listen(pgPort, "127.0.0.1")
+      await once(proxy, "listening")
+      for (;;) {
+        assert.ok(Date.now() < deadline + 20_000, `api never became healthy: ${lines.join("\n")}`)
+        const res = await fetch(`${url}/healthz`)
+        if (res.status === 200) break
+        assert.equal(res.status, 503)
+        await new Promise(resolve => setTimeout(resolve, 200))
+      }
+      assert.equal((await fetch(`${url}/items`)).status, 200)
+      assert.ok(
+        lines.some(l => /^postgres not ready attempt=1: /.test(l)),
+        lines.join("\n"),
+      )
+      assert.ok(
+        lines.some(l => /^postgres ready attempt=\d+$/.test(l)),
+        lines.join("\n"),
+      )
+      assert.deepEqual(exits, [], "the api never exits while it waits")
+    } finally {
+      child.kill("SIGTERM")
+      if (exits.length === 0) await once(child, "exit")
+      proxy.close()
+    }
   })
 })
 

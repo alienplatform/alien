@@ -15,14 +15,17 @@ API and its Postgres database.
 
 | Route | What it does |
 | --- | --- |
-| `GET /healthz` | `200 ok` when Postgres answers `select 1`, `503` otherwise |
+| `GET /healthz` | `200 ok` when Postgres answers `select 1`, `503` otherwise and while it starts |
 | `GET /items` | The stored items, oldest first |
 | `POST /items` `{"name": "..."}` | Stores an item and returns it with `201` |
 | `POST /internal/reindex` `{"repoId": "..."}` | Logs `reindex repo=<repoId>` once and returns `202` |
 
 It writes one line per request to stdout: `method=GET path=/items?x=1 status=200 duration_ms=3`.
 It reads its configuration from the environment: `DATABASE_URL`, `PORT` (default `8080`) and
-`LOG_LEVEL` (`debug`, `info`, `warn` or `error`; default `info`). It creates its table at start.
+`LOG_LEVEL` (`debug`, `info`, `warn` or `error`; default `info`). At start it waits up to two
+minutes for Postgres and creates its table, logging one line per attempt; meanwhile every route
+answers `503`, so the readiness probe holds traffic back. It exits only if Postgres is still not
+there after two minutes.
 
 Run its tests against a real Postgres in Docker:
 
