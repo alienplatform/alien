@@ -79,8 +79,8 @@ jobs:
           done
       - name: Check Python sources
         run: |
-          ruff check crates/alien-bindings-python/python crates/alien-bindings-python/tests examples/python-bindings
-          mypy crates/alien-bindings-python/python examples/python-bindings
+          ruff check crates/alien-bindings-python/python crates/alien-bindings-python/tests
+          mypy crates/alien-bindings-python/python
           cargo fmt -p alien-bindings-python --check
           cargo clippy -p alien-bindings-python --no-default-features --features local --no-deps -- -D warnings
       - name: Test Python bindings

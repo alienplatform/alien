@@ -3,7 +3,6 @@
 exclude = [
   "vendor/oci-client",
   "examples/extensions",
-  "examples/dataplane-with-extension",
 ]
 members = [
   "crates/alien-commands",
@@ -67,11 +66,7 @@ members = [
   "client-sdks/platform/rust",
   "crates/workspace-hack",
   "examples/basic-worker-rs",
-  "examples/custom-operations",
-  "examples/endpoint-agent",
-  "examples/byoc-database",
   "examples/customer-kubernetes",
-  "examples/slatedb-trace-store",
   "crates/alien-test",
   "tests/e2e/test-apps/comprehensive-rust",
   "tests/e2e/test-apps/container-rust",

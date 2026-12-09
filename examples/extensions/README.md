@@ -29,8 +29,6 @@ Read them in this order:
 
 An extension that implements less gets less. A resource with no controller can't be updated after setup, and a resource with only a CloudFormation emitter turns the Terraform package off for the stacks that use it.
 
-[dataplane-with-extension](../dataplane-with-extension) is a project that uses one of these: its `alien.ts` adds the budget alert from an extension in the same folder.
-
 ## Test and build
 
 Each example is its own Cargo workspace. You need the Rust target the hooks build for:
