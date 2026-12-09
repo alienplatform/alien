@@ -1,0 +1,3 @@
+{{- $interval := printf "- name: SCHEDULER_INTERVAL_SECONDS\n  value: %s" (.Values.scheduler.intervalSeconds | toString | quote) }}
+{{- $env := printf "%s\n%s\n%s\n%s" (include "acme.postgresEnv" .) (include "acme.rabbitmqEnv" .) (include "acme.redisEnv" .) (include "acme.modelEnv" .) }}
+{{ include "acme.service" (dict "ctx" . "component" "scheduler" "replicas" 1 "env" (printf "%s\n%s" $env $interval)) }}

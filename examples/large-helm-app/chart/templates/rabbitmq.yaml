@@ -1,0 +1,99 @@
+{{- if not .Values.rabbitmq.external.host }}
+{{- $c := dict "ctx" . "component" "rabbitmq" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-rabbitmq
+  labels:
+    {{- include "acme.componentLabels" $c | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "acme.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: rabbitmq
+  ports:
+    - name: amqp
+      port: 5672
+      targetPort: amqp
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .Release.Name }}-rabbitmq
+  labels:
+    {{- include "acme.componentLabels" $c | nindent 4 }}
+spec:
+  serviceName: {{ .Release.Name }}-rabbitmq
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "acme.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: rabbitmq
+  template:
+    metadata:
+      labels:
+        {{- include "acme.componentLabels" $c | nindent 8 }}
+      {{- include "acme.podAnnotations" $c | nindent 6 }}
+    spec:
+      # The image's rabbitmq user; fsGroup lets it own the volume. On OpenShift the cluster picks both.
+      {{- include "acme.podSpec" (dict "ctx" . "user" (dict "runAsUser" 100 "runAsGroup" 101 "fsGroup" 101)) | nindent 6 }}
+      containers:
+        - name: rabbitmq
+          image: {{ include "acme.image" (dict "ctx" . "image" .Values.images.rabbitmq) }}
+          securityContext:
+            {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}
+          ports:
+            - name: amqp
+              containerPort: 5672
+          env:
+            # Logs to stdout, not to files.
+            - name: RABBITMQ_LOGS
+              value: "-"
+            - name: RABBITMQ_DEFAULT_USER
+              value: {{ .Values.rabbitmq.external.user | quote }}
+            - name: RABBITMQ_DEFAULT_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "acme.secretName" $c }}
+                  key: password
+            {{- include "acme.globalEnv" . | nindent 12 }}
+          readinessProbe:
+            tcpSocket:
+              port: amqp
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.rabbitmq.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/rabbitmq
+            - name: etc
+              mountPath: /etc/rabbitmq
+            - name: tmp
+              mountPath: /tmp
+            # The Erlang crash dump, if any.
+            - name: log
+              mountPath: /var/log/rabbitmq
+            {{- include "acme.caVolumeMount" . | nindent 12 }}
+      volumes:
+        - name: etc
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        - name: log
+          emptyDir: {}
+        {{- include "acme.caVolume" . | nindent 8 }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "acme.selectorLabels" . | nindent 10 }}
+          app.kubernetes.io/component: rabbitmq
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.rabbitmq.storage.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.rabbitmq.storage.size }}
+{{- end }}

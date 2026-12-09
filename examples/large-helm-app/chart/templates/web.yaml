@@ -1,0 +1,30 @@
+{{- $web := printf `- name: PUBLIC_URL
+  value: %s
+- name: API_URL
+  value: http://%s-api
+- name: IDENTITY_URL
+  value: http://%s-identity:5556
+- name: OIDC_CLIENT_ID
+  value: acme-web
+- name: OIDC_CLIENT_SECRET
+  valueFrom:
+    secretKeyRef:
+      name: %s
+      key: clientSecret` (.Values.publicUrl | quote) .Release.Name .Release.Name (include "acme.secretName" (dict "ctx" . "component" "identity")) }}
+{{- $env := printf "%s\n%s" (include "acme.redisEnv" .) $web }}
+{{ include "acme.service" (dict "ctx" . "component" "web" "replicas" .Values.web.replicas "env" $env) }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-web
+  labels:
+    {{- include "acme.componentLabels" (dict "ctx" . "component" "web") | nindent 4 }}
+spec:
+  selector:
+    {{- include "acme.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: web
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

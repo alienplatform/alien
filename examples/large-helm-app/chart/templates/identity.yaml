@@ -1,0 +1,127 @@
+{{- $c := dict "ctx" . "component" "identity" }}
+{{- $config := dict
+  "issuer" (printf "%s/dex" (trimSuffix "/" .Values.publicUrl))
+  "storage" (dict "type" "memory")
+  "web" (dict "http" "0.0.0.0:5556")
+  "telemetry" (dict "http" "0.0.0.0:5558")
+  "oauth2" (dict "skipApprovalScreen" true)
+  "enablePasswordDB" .Values.identity.testUser.enabled
+  "staticClients" (list (dict
+    "id" "acme-web"
+    "name" "Acme"
+    "secretEnv" "OIDC_CLIENT_SECRET"
+    "redirectURIs" (list (printf "%s/callback" (trimSuffix "/" .Values.publicUrl)))))
+}}
+{{- if .Values.identity.testUser.enabled }}
+{{- $_ := set $config "staticPasswords" (list (dict
+  "email" .Values.identity.testUser.email
+  "username" "test"
+  "userID" "00000000-0000-4000-8000-000000000001"
+  "hashFromEnv" "TEST_USER_HASH")) }}
+{{- end }}
+{{- with .Values.identity.connectors }}
+{{- $_ := set $config "connectors" . }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ .Release.Name }}-identity-config
+  labels:
+    {{- include "acme.componentLabels" $c | nindent 4 }}
+type: Opaque
+stringData:
+  config.yaml: |
+    {{- toYaml $config | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-identity
+  labels:
+    {{- include "acme.componentLabels" $c | nindent 4 }}
+spec:
+  selector:
+    {{- include "acme.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: identity
+  ports:
+    - name: http
+      port: 5556
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-identity
+  labels:
+    {{- include "acme.componentLabels" $c | nindent 4 }}
+spec:
+  # Dex keeps its state in memory: one replica. A restart ends only sign-ins in progress; the web's
+  # sessions are in Redis.
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "acme.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: identity
+  template:
+    metadata:
+      labels:
+        {{- include "acme.componentLabels" $c | nindent 8 }}
+      {{- include "acme.podAnnotations" (dict "ctx" . "extra" (dict "checksum/config" (toYaml $config | sha256sum))) | nindent 6 }}
+    spec:
+      # The image's dex user is not numeric, so Kubernetes needs it here to check runAsNonRoot.
+      {{- include "acme.podSpec" (dict "ctx" . "user" (dict "runAsUser" 1001 "runAsGroup" 1001)) | nindent 6 }}
+      containers:
+        - name: dex
+          image: {{ include "acme.image" (dict "ctx" . "image" .Values.images.dex) }}
+          args: ["dex", "serve", "/etc/dex/config.yaml"]
+          securityContext:
+            {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: 5556
+            - name: telemetry
+              containerPort: 5558
+          env:
+            - name: OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "acme.secretName" $c }}
+                  key: clientSecret
+            {{- if .Values.identity.testUser.enabled }}
+            - name: TEST_USER_HASH
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "acme.secretName" $c }}
+                  key: hash
+            {{- end }}
+            {{- include "acme.globalEnv" . | nindent 12 }}
+            {{- with .Values.identity.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /healthz/ready
+              port: telemetry
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.identity.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/dex
+              readOnly: true
+            # Dex writes the expanded config here.
+            - name: tmp
+              mountPath: /tmp
+            {{- include "acme.caVolumeMount" . | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: config
+          secret:
+            secretName: {{ .Release.Name }}-identity-config
+        {{- include "acme.caVolume" . | nindent 8 }}

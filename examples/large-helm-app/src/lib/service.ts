@@ -45,12 +45,10 @@ export function sleep(ms: number) {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
-// A dependency often starts after the service on a fresh install. The service waits for it instead
-// of exiting, so Kubernetes never sees a restart; readiness stays 503 until every dependency is up.
-const STARTUP_DEADLINE_MS = envInt("STARTUP_DEADLINE_SECONDS", 300) * 1000
-
+// A dependency often starts after the service on a fresh install, or goes away for a while. The
+// service waits for it instead of exiting: readiness stays 503 meanwhile, and a restart would not
+// bring the dependency any sooner.
 export async function waitFor<T>(name: string, attempt: () => Promise<T>): Promise<T> {
-  const deadline = Date.now() + STARTUP_DEADLINE_MS
   for (let n = 1, delay = 500; ; n++, delay = Math.min(delay * 2, 5000)) {
     try {
       const value = await attempt()
@@ -58,9 +56,6 @@ export async function waitFor<T>(name: string, attempt: () => Promise<T>): Promi
       return value
     } catch (error) {
       log("warn", `${name} not ready attempt=${n}: ${(error as Error).message}`)
-      if (Date.now() + delay > deadline) {
-        throw new Error(`${name} not ready after ${STARTUP_DEADLINE_MS / 1000}s`)
-      }
       await sleep(delay)
     }
   }
@@ -191,7 +186,7 @@ export function onShutdown(server: ReturnType<typeof serve>, close: () => Promis
   }
 }
 
-/** Runs the service's start; a dependency still missing after the deadline stops the process. */
+/** Runs the service's start; an error there (a bug, not a missing dependency) stops the process. */
 export function start(run: () => Promise<void>) {
   run().catch((error: unknown) => {
     log("error", (error as Error).message)
