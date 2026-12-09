@@ -1,0 +1,29 @@
+# Image references by id. The api's template reads `.Values.images.api`.
+images:
+  api: ""
+
+# Secrets for pulling the images from a private registry, used by every pod.
+imagePullSecrets: []
+
+api:
+  replicas: 1
+  logLevel: info
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      memory: 128Mi
+
+postgres:
+  image: postgres:16-alpine
+  storage:
+    size: 1Gi
+    # Empty uses the cluster's default StorageClass.
+    storageClassName: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
