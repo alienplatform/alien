@@ -1,0 +1,55 @@
+name: Example large-helm-app
+
+# The large-helm-app example's own checks: the services' type check and their tests against
+# Postgres with pgvector, RabbitMQ, Redis and Dex in Docker, and the chart's lint and render checks.
+# Runs only when the example or this file changes.
+# Node is the lowest the example's package.json accepts.
+on:
+  pull_request:
+    paths:
+      - 'examples/large-helm-app/**'
+      - '.github/workflows/example-large-helm-app.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: example-large-helm-app-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  example-large-helm-app:
+    name: Example large-helm-app
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: examples/large-helm-app
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.21.0
+          cache: npm
+          cache-dependency-path: examples/large-helm-app/src/package-lock.json
+
+      - uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+
+      - name: Install the services' dependencies
+        run: npm ci
+        working-directory: examples/large-helm-app/src
+
+      - name: Type check
+        run: npm run typecheck
+        working-directory: examples/large-helm-app/src
+
+      - name: Services' tests against Postgres, RabbitMQ, Redis and Dex
+        run: npm test
+        working-directory: examples/large-helm-app/src
+
+      - name: Chart checks
+        run: ./test-chart.sh
