@@ -40,13 +40,14 @@ spec:
               value: "8080"
             - name: LOG_LEVEL
               value: {{ .Values.api.logLevel | quote }}
-            - name: POSTGRES_PASSWORD
+            - name: DATABASE_URL
+              value: postgres://acme@{{ include "acme.postgresName" . }}:5432/acme
+            # Not in DATABASE_URL: a password with URL characters (@ / # %) would break it.
+            - name: PGPASSWORD
               valueFrom:
                 secretKeyRef:
                   name: {{ include "acme.postgresSecretName" . }}
                   key: password
-            - name: DATABASE_URL
-              value: postgres://acme:$(POSTGRES_PASSWORD)@{{ include "acme.postgresName" . }}:5432/acme
           readinessProbe:
             httpGet:
               path: /healthz

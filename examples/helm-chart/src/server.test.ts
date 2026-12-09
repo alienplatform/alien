@@ -28,7 +28,7 @@ async function freePort(): Promise<number> {
 async function spawnApi(env: Record<string, string>): Promise<Api> {
   const port = await freePort()
   const child = spawn(process.execPath, ["server.ts"], {
-    env: { PATH: process.env.PATH ?? "", PORT: String(port), ...env },
+    env: { PATH: process.env.PATH ?? "", PORT: String(port), PGPASSWORD: API_PASSWORD, ...env },
     stdio: ["ignore", "pipe", "inherit"],
   })
   const lines: string[] = []
@@ -128,14 +128,17 @@ async function waitHealthy(api: Api, deadlineMs: number) {
 
 const admin = new pg.Client({ connectionString: ADMIN_URL })
 const apiRole = `api_${process.pid}`
+// The api reads its password from PGPASSWORD, as the chart sets it; DATABASE_URL carries none.
+// It holds the characters that break a URL.
+const API_PASSWORD = "p@ss/w#rd%25:?&"
 const apiUrl = new URL(ADMIN_URL)
 apiUrl.username = apiRole
-apiUrl.password = "api-password"
+apiUrl.password = ""
 
 before(async () => {
   await admin.connect()
   await admin.query("drop table if exists items")
-  await admin.query(`create role ${apiRole} login password 'api-password'`)
+  await admin.query(`create role ${apiRole} login password '${API_PASSWORD}'`)
   await admin.query(`grant create on schema public to ${apiRole}`)
 })
 

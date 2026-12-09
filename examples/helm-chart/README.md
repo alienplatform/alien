@@ -21,8 +21,9 @@ API and its Postgres database.
 | `POST /internal/reindex` `{"repoId": "..."}` | Logs `reindex repo=<repoId>` once and returns `202` |
 
 It writes one line per request to stdout: `method=GET path=/items?x=1 status=200 duration_ms=3`.
-It reads its configuration from the environment: `DATABASE_URL`, `PORT` (default `8080`) and
-`LOG_LEVEL` (`debug`, `info`, `warn` or `error`; default `info`). At start it waits up to two
+It reads its configuration from the environment: `DATABASE_URL`, `PGPASSWORD` (the database
+password, kept out of the URL so any characters work), `PORT` (default `8080`) and `LOG_LEVEL`
+(`debug`, `info`, `warn` or `error`; default `info`). At start it waits up to two
 minutes for Postgres and creates its table, logging one line per attempt; meanwhile every route
 answers `503`, so the readiness probe holds traffic back. It exits only if Postgres is still not
 there after two minutes.
@@ -100,5 +101,5 @@ kubectl -n acme create secret generic acme-postgres-password \
   --from-literal=password="$(openssl rand -hex 24)"
 ```
 
-and set the value `postgres.existingSecret=acme-postgres-password`. The chart then generates no
-Secret.
+and set the value `postgres.existingSecret=acme-postgres-password`. The password may hold any
+characters. The chart then generates no Secret.
