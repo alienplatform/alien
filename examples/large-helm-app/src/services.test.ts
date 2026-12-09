@@ -1,0 +1,574 @@
+import assert from "node:assert/strict"
+import { type ChildProcess, spawn } from "node:child_process"
+import { once } from "node:events"
+import { createServer as createHttpServer, type Server } from "node:http"
+import { connect, createServer, type Socket } from "node:net"
+import { after, before, describe, test } from "node:test"
+import pg from "pg"
+
+function required(name: string) {
+  const value = process.env[name]
+  if (!value) throw new Error(`${name} is required: run ./test.sh, which starts the containers`)
+  return value
+}
+
+const ADMIN_URL = required("TEST_POSTGRES")
+const RABBITMQ_PORT = required("TEST_RABBITMQ_PORT")
+const REDIS_PORT = required("TEST_REDIS_PORT")
+const DEX_URL = required("TEST_DEX_URL")
+const WEB_PORT = required("TEST_WEB_PORT")
+
+// The services read their passwords from the environment, as the chart sets them. This one holds
+// the characters that break a URL.
+const PG_PASSWORD = "p@ss/w#rd%25:?&"
+const pgRole = `acme_${process.pid}`
+const pgDatabase = `acme_${process.pid}`
+const MODEL_KEY = "model-test-key"
+
+interface Service {
+  name: string
+  url: string
+  lines: string[]
+  process: ChildProcess
+  exits: (number | null)[]
+}
+
+async function freePort(): Promise<number> {
+  const server = createServer().listen(0)
+  await once(server, "listening")
+  const address = server.address()
+  assert.ok(address && typeof address === "object")
+  server.close()
+  return address.port
+}
+
+function sleep(ms: number) {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+let model: ModelStub
+
+function baseEnv(): Record<string, string> {
+  return {
+    PATH: process.env.PATH ?? "",
+    PGHOST: "127.0.0.1",
+    PGPORT: new URL(ADMIN_URL).port,
+    PGDATABASE: pgDatabase,
+    PGUSER: pgRole,
+    PGPASSWORD: PG_PASSWORD,
+    RABBITMQ_HOST: "127.0.0.1",
+    RABBITMQ_PORT,
+    RABBITMQ_USER: "acme",
+    RABBITMQ_PASSWORD: "rabbit-test",
+    REDIS_HOST: "127.0.0.1",
+    REDIS_PORT,
+    REDIS_PASSWORD: "redis-test",
+    MODEL_URL: `${model.url}/v1`,
+    MODEL_CHAT_MODEL: "stub-chat",
+    MODEL_EMBEDDING_MODEL: "stub-embeddings",
+    MODEL_API_KEY: MODEL_KEY,
+  }
+}
+
+async function spawnService(name: string, env: Record<string, string> = {}, port?: number) {
+  const listen = port ?? (await freePort())
+  const child = spawn(process.execPath, [`${name}.ts`], {
+    env: { ...baseEnv(), PORT: String(listen), ...env },
+    stdio: ["ignore", "pipe", "inherit"],
+  })
+  const service: Service = {
+    name,
+    url: `http://127.0.0.1:${listen}`,
+    lines: [],
+    process: child,
+    exits: [],
+  }
+  let partial = ""
+  child.stdout?.on("data", (chunk: Buffer) => {
+    const parts = (partial + chunk.toString("utf8")).split("\n")
+    partial = parts.pop() ?? ""
+    service.lines.push(...parts)
+  })
+  child.on("exit", code => service.exits.push(code))
+  return service
+}
+
+async function waitHealthy(service: Service, deadlineMs = 30_000) {
+  const deadline = Date.now() + deadlineMs
+  for (;;) {
+    assert.deepEqual(service.exits, [], `${service.name} exited: ${service.lines.join("\n")}`)
+    assert.ok(Date.now() < deadline, `${service.name} never became healthy: ${service.lines.join("\n")}`)
+    // Refused until the service listens.
+    const res = await fetch(`${service.url}/healthz`).catch(() => undefined)
+    if (res?.status === 200) return
+    if (res) assert.equal(res.status, 503)
+    await sleep(100)
+  }
+}
+
+async function startService(name: string, env: Record<string, string> = {}, port?: number) {
+  const service = await spawnService(name, env, port)
+  await waitHealthy(service)
+  return service
+}
+
+async function stopService(service: Service) {
+  if (service.exits.length > 0) return
+  service.process.kill("SIGTERM")
+  const [code] = await once(service.process, "exit")
+  assert.equal(code, 0, `${service.name} exits cleanly on SIGTERM`)
+}
+
+async function eventually<T>(what: string, check: () => Promise<T | undefined>, ms = 20_000) {
+  const deadline = Date.now() + ms
+  for (;;) {
+    const value = await check()
+    if (value !== undefined) return value
+    assert.ok(Date.now() < deadline, `timed out waiting for ${what}`)
+    await sleep(100)
+  }
+}
+
+function logLine(service: Service, pattern: RegExp) {
+  return eventually(`${service.name} log ${pattern}`, async () =>
+    service.lines.find(l => pattern.test(l)),
+  )
+}
+
+/**
+ * An OpenAI-compatible model in the test process. Its embedding counts words in 16 buckets, so
+ * texts that share words are close; its chat answer names the system prompt's documents.
+ */
+interface ModelStub {
+  url: string
+  server: Server
+  requests: { path: string; authorization: string | undefined; body: Record<string, unknown> }[]
+  failNext: number
+}
+
+function stubEmbedding(text: string) {
+  const vector = new Array(16).fill(0)
+  for (const word of text.toLowerCase().match(/[a-z]+/g) ?? []) {
+    let h = 0
+    for (const c of word) h = (h * 31 + c.charCodeAt(0)) % 16
+    vector[h] += 1
+  }
+  vector[15] += 0.01
+  return vector
+}
+
+async function startModel(): Promise<ModelStub> {
+  const stub: ModelStub = { url: "", server: undefined as unknown as Server, requests: [], failNext: 0 }
+  stub.server = createHttpServer(async (req, res) => {
+    const chunks: Buffer[] = []
+    for await (const chunk of req) chunks.push(chunk as Buffer)
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}")
+    stub.requests.push({ path: req.url ?? "", authorization: req.headers.authorization, body })
+    if (stub.failNext > 0) {
+      stub.failNext--
+      res.writeHead(503).end("model loading")
+      return
+    }
+    res.setHeader("content-type", "application/json")
+    if (req.url === "/v1/embeddings") {
+      res.end(JSON.stringify({ data: [{ embedding: stubEmbedding(String(body.input)) }] }))
+    } else if (req.url === "/v1/chat/completions") {
+      const [system, user] = body.messages as { content: string }[]
+      const documents = system.content.split("\n").filter(l => l.startsWith("- ")).length
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content: `answer to "${user.content}" from ${documents} documents` } }],
+        }),
+      )
+    } else {
+      res.writeHead(404).end()
+    }
+  })
+  stub.server.listen(0, "127.0.0.1")
+  await once(stub.server, "listening")
+  const address = stub.server.address()
+  assert.ok(address && typeof address === "object")
+  stub.url = `http://127.0.0.1:${address.port}`
+  return stub
+}
+
+/** A TCP proxy that opens late, the way a dependency comes up after the service. */
+async function tcpProxy(targetPort: number) {
+  const port = await freePort()
+  const sockets = new Set<Socket>()
+  const server = createServer(socket => {
+    const upstream = connect(targetPort, "127.0.0.1")
+    for (const s of [socket, upstream]) {
+      sockets.add(s)
+      s.on("close", () => sockets.delete(s))
+      s.on("error", () => {
+        socket.destroy()
+        upstream.destroy()
+      })
+    }
+    socket.pipe(upstream).pipe(socket)
+  })
+  return {
+    port: String(port),
+    open: async () => {
+      server.listen(port, "127.0.0.1")
+      await once(server, "listening")
+    },
+    close: () => {
+      for (const s of sockets) s.destroy()
+      server.close()
+    },
+  }
+}
+
+const admin = new pg.Client({ connectionString: ADMIN_URL })
+let db: pg.Client
+
+before(async () => {
+  model = await startModel()
+  await admin.connect()
+  // An ordinary role that owns its database, as with an external Postgres, where an admin creates
+  // the vector extension once: it is not a trusted extension.
+  await admin.query(`create role ${pgRole} login password '${PG_PASSWORD}'`)
+  await admin.query(`create database ${pgDatabase} owner ${pgRole}`)
+  const url = new URL(ADMIN_URL)
+  url.pathname = `/${pgDatabase}`
+  db = new pg.Client({ connectionString: url.toString() })
+  await db.connect()
+  await db.query("create extension vector")
+})
+
+after(async () => {
+  await db.end()
+  await admin.query(`drop database ${pgDatabase} with (force)`)
+  await admin.query(`drop role ${pgRole}`)
+  await admin.end()
+  model.server.close()
+})
+
+async function documentRow(id: number) {
+  const { rows } = await db.query(
+    `select status, answer, embedding_model, vector_dims(embedding) as dims from documents where id = $1`,
+    [id],
+  )
+  return rows[0]
+}
+
+async function postDocument(api: Service, text: string) {
+  const res = await fetch(`${api.url}/documents`, { method: "POST", body: JSON.stringify({ text }) })
+  assert.equal(res.status, 201)
+  const document = await res.json()
+  assert.equal(document.status, "queued")
+  assert.equal(document.text, text)
+  return document as { id: number }
+}
+
+async function ready(api: Service, id: number) {
+  return eventually(`document ${id} ready`, async () => {
+    const res = await fetch(`${api.url}/documents/${id}`)
+    assert.equal(res.status, 200)
+    const document = await res.json()
+    return document.status === "ready" ? document : undefined
+  })
+}
+
+describe("documents through the queue", () => {
+  let api: Service
+  let worker: Service
+  let indexer: Service
+
+  before(async () => {
+    ;[api, worker, indexer] = await Promise.all(
+      ["api", "worker", "indexer"].map(name => startService(name)),
+    )
+  })
+
+  after(async () => {
+    await Promise.all([api, worker, indexer].map(stopService))
+  })
+
+  test("a document goes api, worker, model, indexer, and comes back with the model's answer", async () => {
+    model.requests.length = 0
+    const { id } = await postDocument(api, "The cat sat on the mat")
+    const document = await ready(api, id)
+    assert.equal(document.answer, 'answer to "The cat sat on the mat" from 0 documents')
+    assert.ok(!Number.isNaN(Date.parse(document.embeddedAt)))
+
+    assert.deepEqual(await documentRow(id), {
+      status: "ready",
+      answer: document.answer,
+      embedding_model: "stub-embeddings",
+      dims: 16,
+    })
+    await logLine(worker, new RegExp(`^worker document=${id} calling the model$`))
+    await logLine(worker, new RegExp(`^worker document=${id} embedded dims=16 duration_ms=\\d+$`))
+    await logLine(indexer, new RegExp(`^indexer document=${id} stored=true dims=16$`))
+    assert.deepEqual(
+      model.requests.map(r => [r.path, r.authorization, r.body.model]),
+      [
+        ["/v1/embeddings", `Bearer ${MODEL_KEY}`, "stub-embeddings"],
+        ["/v1/chat/completions", `Bearer ${MODEL_KEY}`, "stub-chat"],
+      ],
+    )
+  })
+
+  test("GET /search ranks the closest document first; POST /ask answers from the closest", async () => {
+    const rockets = await postDocument(api, "Rockets launch satellites into orbit")
+    const cats = await postDocument(api, "A cat naps on a warm mat")
+    await ready(api, rockets.id)
+    await ready(api, cats.id)
+
+    const search = await fetch(`${api.url}/search?q=${encodeURIComponent("cat mat")}`)
+    assert.equal(search.status, 200)
+    const matches = (await search.json()) as { id: number; distance: number }[]
+    assert.ok(matches.length >= 3)
+    assert.notEqual(matches[0].id, rockets.id)
+    assert.equal(matches.at(-1)?.id, rockets.id, "the unrelated document ranks last")
+
+    model.requests.length = 0
+    const ask = await fetch(`${api.url}/ask`, {
+      method: "POST",
+      body: JSON.stringify({ question: "where does the cat sit?" }),
+    })
+    assert.equal(ask.status, 200)
+    const { answer, sources } = await ask.json()
+    assert.equal(answer, 'answer to "where does the cat sit?" from 3 documents')
+    assert.equal(sources.length, 3)
+    assert.ok(!sources.slice(0, 2).includes(rockets.id))
+    const system = (model.requests[1].body.messages as { content: string }[])[0].content
+    assert.match(system, /cat/)
+  })
+
+  test("DELETE /documents/:id removes the row through the indexer", async () => {
+    const { id } = await postDocument(api, "short lived")
+    await ready(api, id)
+    const res = await fetch(`${api.url}/documents/${id}`, { method: "DELETE" })
+    assert.equal(res.status, 202)
+    await logLine(indexer, new RegExp(`^indexer document=${id} deleted=true$`))
+    assert.equal(await documentRow(id), undefined)
+    assert.equal((await fetch(`${api.url}/documents/${id}`)).status, 404)
+    assert.equal((await fetch(`${api.url}/documents/${id}`, { method: "DELETE" })).status, 404)
+  })
+
+  test("a model that is down delays the document; the worker retries and does not exit", async () => {
+    model.failNext = 2
+    const { id } = await postDocument(api, "patience is a virtue")
+    await logLine(worker, new RegExp(`^acme.worker: key=document.created failed, retrying in 5s: model /v1/embeddings answered 503`))
+    const document = await ready(api, id)
+    assert.match(document.answer, /patience/)
+    assert.deepEqual(worker.exits, [])
+  })
+
+  test("bad input is refused and nothing is stored", async () => {
+    const before = (await db.query("select count(*)::int as n from documents")).rows[0].n
+    for (const body of ["{}", '{"text": ""}', "text=x", JSON.stringify({ text: "x".repeat(4001) })]) {
+      const res = await fetch(`${api.url}/documents`, { method: "POST", body })
+      assert.equal(res.status, 400, body.slice(0, 20))
+    }
+    assert.equal((await fetch(`${api.url}/search`)).status, 400)
+    assert.equal((await fetch(`${api.url}/documents/abc`)).status, 404)
+    assert.equal((await fetch(`${api.url}/nope`)).status, 404)
+    assert.equal((await fetch(`${api.url}/search?q=x`, { method: "POST" })).status, 405)
+    const after = (await db.query("select count(*)::int as n from documents")).rows[0].n
+    assert.equal(after, before)
+  })
+
+  test("each request logs method, path with query string, status and duration", async () => {
+    await fetch(`${api.url}/documents?limit=5&x=y`)
+    await logLine(api, /^method=GET path=\/documents\?limit=5&x=y status=200 duration_ms=\d+$/)
+    await fetch(`${api.url}/nope?q=1`)
+    await logLine(api, /^method=GET path=\/nope\?q=1 status=404 duration_ms=\d+$/)
+    await fetch(`${worker.url}/healthz`)
+    await logLine(worker, /^method=GET path=\/healthz status=200 duration_ms=\d+$/)
+  })
+})
+
+describe("scheduler", () => {
+  test("one run per interval across two replicas, logged and recorded, re-embedding stale rows", async () => {
+    const [worker, indexer, api] = await Promise.all(
+      ["worker", "indexer", "api"].map(name => startService(name)),
+    )
+    const { id } = await postDocument(api, "an old embedding")
+    await ready(api, id)
+    await db.query("update documents set embedding_model = 'old-model' where id = $1", [id])
+    await db.query("delete from scheduler_runs")
+
+    const started = Date.now()
+    const env = { SCHEDULER_INTERVAL_SECONDS: "2" }
+    const schedulers = await Promise.all([startService("scheduler", env), startService("scheduler", env)])
+    try {
+      await eventually("stale row re-embedded", async () => {
+        const row = await documentRow(id)
+        return row.embedding_model === "stub-embeddings" ? row : undefined
+      })
+      await sleep(5_000)
+      const elapsed = (Date.now() - started) / 1000
+      const runs = (await db.query("select requeued from scheduler_runs order by id")).rows
+      const lines = schedulers.flatMap(s => s.lines.filter(l => /^scheduler run=\d+ requeued=\d+$/.test(l)))
+      assert.ok(runs.length >= 3, `${runs.length} runs in ${elapsed}s`)
+      assert.ok(runs.length <= Math.floor(elapsed / 2) + 1, `${runs.length} runs in ${elapsed}s: two ran at once`)
+      assert.equal(lines.length, runs.length, "every run logs one line")
+      assert.equal(runs[0].requeued, 1, "the first run requeued the stale row")
+      assert.ok(runs.slice(1).every(r => r.requeued === 0), "later runs find nothing stale")
+      for (const s of schedulers) assert.ok(s.lines.includes("scheduler interval_seconds=2"))
+    } finally {
+      await Promise.all([...schedulers, worker, indexer, api].map(stopService))
+    }
+  })
+})
+
+describe("start", () => {
+  test("the api waits for Postgres and RabbitMQ with /healthz 503, then serves without exiting", async () => {
+    const pgProxy = await tcpProxy(Number(new URL(ADMIN_URL).port))
+    const mqProxy = await tcpProxy(Number(RABBITMQ_PORT))
+    const api = await spawnService("api", { PGPORT: pgProxy.port, RABBITMQ_PORT: mqProxy.port })
+    try {
+      const statuses: number[] = []
+      while (statuses.length < 3) {
+        const res = await fetch(`${api.url}/healthz`).catch(() => undefined)
+        if (res) statuses.push(res.status)
+        await sleep(200)
+      }
+      assert.deepEqual(new Set(statuses), new Set([503]))
+      assert.equal((await fetch(`${api.url}/documents`)).status, 503)
+
+      await pgProxy.open()
+      await logLine(api, /^postgres ready attempt=\d+$/)
+      assert.equal((await fetch(`${api.url}/healthz`)).status, 503, "still waiting for RabbitMQ")
+      await mqProxy.open()
+      await waitHealthy(api)
+      assert.ok(api.lines.some(l => /^postgres not ready attempt=1: /.test(l)))
+      assert.ok(api.lines.some(l => /^rabbitmq not ready attempt=1: /.test(l)))
+      assert.ok(api.lines.some(l => /^rabbitmq ready attempt=\d+$/.test(l)))
+
+      // RabbitMQ goes away and comes back: the api reports it and reconnects by itself.
+      mqProxy.close()
+      await eventually("api reports rabbitmq down", async () => {
+        const res = await fetch(`${api.url}/healthz`)
+        return res.status === 503 ? (await res.text()) : undefined
+      })
+      await mqProxy.open()
+      await waitHealthy(api)
+      assert.deepEqual(api.exits, [])
+    } finally {
+      await stopService(api)
+      pgProxy.close()
+      mqProxy.close()
+    }
+  })
+
+  test("a missing setting or an unknown LOG_LEVEL stops a service at start", async () => {
+    for (const [name, env] of [
+      ["api", { MODEL_URL: "" }],
+      ["web", { PUBLIC_URL: "" }],
+      ["worker", { LOG_LEVEL: "loud" }],
+    ] as const) {
+      const service = await spawnService(name, env)
+      const [code] = await once(service.process, "exit")
+      assert.notEqual(code, 0, name)
+    }
+  })
+})
+
+describe("web", () => {
+  let web: Service
+  let api: Service
+  const publicUrl = `http://127.0.0.1:${WEB_PORT}`
+
+  before(async () => {
+    api = await startService("api")
+    web = await startService(
+      "web",
+      {
+        PUBLIC_URL: publicUrl,
+        API_URL: api.url,
+        IDENTITY_URL: DEX_URL,
+        OIDC_CLIENT_ID: "acme-web",
+        OIDC_CLIENT_SECRET: "client-test",
+      },
+      Number(WEB_PORT),
+    )
+  })
+
+  after(async () => {
+    await Promise.all([web, api].map(stopService))
+  })
+
+  /**
+   * A browser without JavaScript: follows redirects, keeps the web's cookie, and fills Dex's login
+   * form. Every URL it opens is on the web's address.
+   */
+  async function signIn(password: string) {
+    let cookie = ""
+    let url = `${publicUrl}/`
+    let init: RequestInit = {}
+    for (let hop = 0; hop < 15; hop++) {
+      assert.ok(url.startsWith(publicUrl), `the browser left the web's address: ${url}`)
+      const res = await fetch(url, { ...init, redirect: "manual", headers: { ...init.headers, cookie } })
+      const set = res.headers.get("set-cookie")
+      if (set) cookie = set.split(";")[0]
+      if (res.status >= 300 && res.status < 400) {
+        url = new URL(res.headers.get("location") ?? "", url).toString()
+        init = {}
+        continue
+      }
+      const body = await res.text()
+      const form = body.match(/<form[^>]*method="post"[^>]*action="([^"]+)"/)
+      if (res.status === 200 && form && /name="password"/.test(body) && init.method === undefined) {
+        url = new URL(form[1].replace(/&amp;/g, "&"), url).toString()
+        init = {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ login: "test@acme.example", password }).toString(),
+        }
+        continue
+      }
+      return { status: res.status, body, cookie, url }
+    }
+    throw new Error("too many redirects")
+  }
+
+  test("signs in through Dex, then adds a document and sees the page", async () => {
+    const first = await fetch(`${publicUrl}/`, { redirect: "manual" })
+    assert.equal(first.status, 302)
+    assert.equal(first.headers.get("location"), "/login")
+
+    const { status, body, cookie } = await signIn("test-password")
+    assert.equal(status, 200, body)
+    assert.match(body, /Signed in as <b id="user">test@acme.example<\/b>/)
+    assert.match(cookie, /^acme_session=[A-Za-z0-9_-]{43}$/)
+    await logLine(web, /^web signed in user="test@acme.example"$/)
+
+    const added = await fetch(`${publicUrl}/documents`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { cookie, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ text: "added through the web" }).toString(),
+    })
+    assert.equal(added.status, 302)
+    const page = await (await fetch(`${publicUrl}/`, { headers: { cookie } })).text()
+    assert.match(page, /added through the web/)
+
+    const out = await fetch(`${publicUrl}/logout`, { method: "POST", redirect: "manual", headers: { cookie } })
+    assert.equal(out.status, 302)
+    const afterLogout = await fetch(`${publicUrl}/`, { redirect: "manual", headers: { cookie } })
+    assert.equal(afterLogout.status, 302, "the session is gone after sign-out")
+  })
+
+  test("a wrong password stays on Dex's login page and gets no session", async () => {
+    const { body, cookie } = await signIn("wrong")
+    assert.match(body, /Invalid Email Address and password/i)
+    assert.equal(cookie, "")
+  })
+
+  test("a callback with an unknown state or a forged session is refused", async () => {
+    const res = await fetch(`${publicUrl}/callback?code=x&state=forged`)
+    assert.equal(res.status, 400)
+    const forged = await fetch(`${publicUrl}/documents`, {
+      method: "POST",
+      headers: { cookie: `acme_session=${"a".repeat(43)}` },
+      body: "text=x",
+    })
+    assert.equal(forged.status, 401)
+  })
+})
