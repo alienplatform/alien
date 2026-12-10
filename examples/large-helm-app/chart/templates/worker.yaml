@@ -1,0 +1,2 @@
+{{- $env := printf "%s\n%s" (include "acme.rabbitmqEnv" .) (include "acme.modelEnv" .) }}
+{{ include "acme.service" (dict "ctx" . "component" "worker" "replicas" .Values.worker.replicas "env" $env) }}

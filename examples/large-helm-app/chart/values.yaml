@@ -1,0 +1,205 @@
+# Settings every workload takes, so one change reaches them all.
+global:
+  # A registry that replaces the registry of every image, Acme's and third party (a mirror).
+  # The repository path, tag and digest stay as they are.
+  imageRegistry: ""
+  # Outbound HTTP(S) proxy, as HTTP_PROXY, HTTPS_PROXY and NO_PROXY in every workload. The
+  # chart's own services, .svc, .cluster.local and localhost are always added to NO_PROXY.
+  proxy:
+    http: ""
+    https: ""
+    noProxy: ""
+  # PEM certificates of a private certificate authority, trusted by every workload in addition
+  # to the public ones (Node reads it through NODE_EXTRA_CA_CERTS, Dex through SSL_CERT_DIR).
+  caBundle: ""
+  # Added to every object and every pod.
+  labels: {}
+  # Added to every pod and to the volumes' claims.
+  annotations: {}
+  # Merged over each pod's own securityContext, in every pod (for example fsGroupChangePolicy or
+  # supplementalGroups). Every pod already runs as non-root with the RuntimeDefault seccomp profile.
+  podSecurityContext: {}
+
+# Secrets for pulling the images from a private registry, used by every pod.
+imagePullSecrets: []
+
+# The address users open: the web, with Dex under /dex. Sign-in only works from this address.
+# The default fits `kubectl port-forward service/acme-web 8080:80`.
+publicUrl: http://localhost:8080
+
+images:
+  # Acme's own images: <registry>/acme/<name>:<tag>, built from src/ (one target per service)
+  # and model/. Add a digest per image to pin it: digests.api: sha256:...
+  registry: ""
+  tag: ""
+  digests: {}
+  # Third party, by tag and digest.
+  postgres:
+    registry: docker.io
+    repository: pgvector/pgvector
+    tag: pg16
+    digest: sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
+  rabbitmq:
+    registry: docker.io
+    repository: library/rabbitmq
+    tag: 4-alpine
+    digest: sha256:c71e1fed771e837b535e8dc6f54f09b6048190b71e85003d02afc07e6542f0df
+  valkey:
+    registry: docker.io
+    repository: valkey/valkey
+    tag: 8-alpine
+    digest: sha256:bed06242130285d540e3ab29a3a4128b72a05aeef0753d89320d5c1bd9a3998f
+  dex:
+    registry: ghcr.io
+    repository: dexidp/dex
+    tag: v2.46.0
+    digest: sha256:933fcd3f523338c847b88ef84a7145fb2fcb7b9917f08418612afeaaa2001777
+
+logLevel: info
+
+# Resources of Acme's five services. Small, so the whole product fits a kind or k3s cluster.
+resources:
+  requests:
+    cpu: 25m
+    memory: 64Mi
+  limits:
+    memory: 192Mi
+
+api:
+  replicas: 1
+web:
+  replicas: 1
+worker:
+  replicas: 1
+indexer:
+  replicas: 1
+scheduler:
+  # Every interval (at least 10 seconds) one scheduler run, across replicas (a lock in Valkey),
+  # sends documents that the current embedding model has not embedded back to the worker, each at
+  # most once every two minutes, and records the run.
+  intervalSeconds: 60
+
+# Any OpenAI-compatible endpoint. Leave url empty to use localModel.
+model:
+  # The base address, ending in /v1, for example https://api.openai.com/v1.
+  url: ""
+  # Where embeddings are served, when another address than url.
+  embeddingsUrl: ""
+  chatModel: gpt-4o-mini
+  embeddingModel: text-embedding-3-small
+  # A Secret with an `apiKey` key, sent as a bearer token. Empty sends none.
+  existingSecret: ""
+
+# A small CPU-only model in the chart (acme/model: llama.cpp with Qwen2.5-0.5B-Instruct and
+# bge-small-en-v1.5), for a try-out with no account and for sites with no internet. When enabled it
+# replaces model.url.
+localModel:
+  enabled: false
+  threads: 2
+  resources:
+    requests:
+      cpu: 500m
+      memory: 768Mi
+    limits:
+      memory: 1536Mi
+
+identity:
+  # A user in Dex itself, for a try-out: its password is generated into the Secret
+  # <release>-identity (key `password`).
+  testUser:
+    enabled: true
+    email: test@acme.example
+  # Dex connectors for a real identity provider, as in Dex's documentation
+  # (https://dexidp.io/docs/connectors/oidc/). Values may name environment variables ($VAR) set
+  # from extraEnv.
+  connectors: []
+  # Environment variables for Dex, such as a connector's client secret from a Secret.
+  extraEnv: []
+  # A Secret to use instead of the generated one: `clientSecret` (between the web and Dex) and
+  # `hash` (bcrypt of the test user's password, when testUser is enabled).
+  existingSecret: ""
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      memory: 128Mi
+
+postgres:
+  # An external Postgres 13 or later with the vector extension created in its database
+  # (`create extension vector`, by an admin). Empty host runs Postgres in the chart.
+  external:
+    host: ""
+    port: 5432
+    database: acme
+    user: acme
+    # Passed as PGSSLMODE, for example require or verify-full.
+    sslmode: ""
+  # A Secret with a `password` key to use instead of the generated one. Required with an external
+  # Postgres; set it too where the chart renders without a cluster (Argo CD, `helm template`).
+  existingSecret: ""
+  storage:
+    size: 2Gi
+    # Empty uses the cluster's default StorageClass.
+    storageClassName: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
+rabbitmq:
+  external:
+    host: ""
+    port: 5672
+    user: acme
+    vhost: /
+  # A Secret with a `password` key, as for postgres.
+  existingSecret: ""
+  storage:
+    size: 1Gi
+    storageClassName: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 192Mi
+    limits:
+      memory: 512Mi
+
+valkey:
+  # Valkey (Redis-compatible, BSD-3-Clause) holds sign-in sessions and the scheduler's lock,
+  # nothing that needs a volume. external.host takes any Redis-protocol server.
+  external:
+    host: ""
+    port: 6379
+  existingSecret: ""
+  resources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+
+# One NetworkPolicy per pod: each takes connections only from the chart's pods that use it (the
+# api only from the web, Postgres from the api, indexer and scheduler, and so on); the web from
+# anywhere. Needs a network plugin that enforces NetworkPolicy.
+networkPolicy:
+  enabled: true
+
+ingress:
+  enabled: false
+  className: ""
+  # The host of publicUrl.
+  host: ""
+  # A Secret of type kubernetes.io/tls for host; empty serves plain HTTP.
+  tlsSecretName: ""
+  annotations: {}
+
+openshift:
+  # On OpenShift the cluster picks each pod's user and group: the third-party pods then set none.
+  enabled: false
+  route:
+    # A Route to the web, for a cluster without an Ingress controller. TLS is edge-terminated.
+    enabled: false
+    host: ""

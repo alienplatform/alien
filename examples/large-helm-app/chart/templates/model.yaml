@@ -1,0 +1,83 @@
+{{- if .Values.localModel.enabled }}
+{{- $c := dict "ctx" . "component" "model" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-model
+  labels:
+    {{- include "acme.componentLabels" $c | nindent 4 }}
+spec:
+  selector:
+    {{- include "acme.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: model
+  ports:
+    - name: chat
+      port: 8080
+      targetPort: chat
+    - name: embeddings
+      port: 8081
+      targetPort: embeddings
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-model
+  labels:
+    {{- include "acme.componentLabels" $c | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "acme.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: model
+  template:
+    metadata:
+      labels:
+        {{- include "acme.componentLabels" $c | nindent 8 }}
+      {{- include "acme.podAnnotations" $c | nindent 6 }}
+    spec:
+      {{- include "acme.podSpec" (dict "ctx" .) | nindent 6 }}
+      containers:
+        {{- range $i, $role := list "chat" "embeddings" }}
+        - name: {{ $role }}
+          image: {{ include "acme.image" (dict "ctx" $ "name" "model") }}
+          args: [{{ $role | quote }}, {{ add 8080 $i | quote }}]
+          securityContext:
+            {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}
+          ports:
+            - name: {{ $role }}
+              containerPort: {{ add 8080 $i }}
+          env:
+            - name: LLAMA_THREADS
+              value: {{ $.Values.localModel.threads | quote }}
+            {{- include "acme.globalEnv" $ | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: {{ $role }}
+            periodSeconds: 5
+          resources:
+            {{- if eq $role "chat" }}
+            {{- toYaml $.Values.localModel.resources | nindent 12 }}
+            {{- else }}
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+            {{- end }}
+          {{- with include "acme.caVolumeMount" $ }}
+          volumeMounts:
+            {{- . | nindent 12 }}
+          {{- end }}
+        {{- end }}
+      {{- with include "acme.caVolume" . }}
+      volumes:
+        {{- . | nindent 8 }}
+      {{- end }}
+{{- end }}

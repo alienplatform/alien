@@ -1,0 +1,10 @@
+{{- with .Values.global.caBundle }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $.Release.Name }}-ca-bundle
+  labels:
+    {{- include "acme.labels" $ | nindent 4 }}
+data:
+  ca.crt: {{ . | quote }}
+{{- end }}

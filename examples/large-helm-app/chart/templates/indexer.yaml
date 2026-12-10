@@ -1,0 +1,2 @@
+{{- $env := printf "%s\n%s" (include "acme.postgresEnv" .) (include "acme.rabbitmqEnv" .) }}
+{{ include "acme.service" (dict "ctx" . "component" "indexer" "replicas" .Values.indexer.replicas "env" $env) }}

@@ -1,0 +1,6 @@
+{{- if lt (int .Values.scheduler.intervalSeconds) 10 }}
+{{- fail "scheduler.intervalSeconds must be at least 10" }}
+{{- end }}
+{{- $interval := printf "- name: SCHEDULER_INTERVAL_SECONDS\n  value: %s" (.Values.scheduler.intervalSeconds | toString | quote) }}
+{{- $env := printf "%s\n%s\n%s\n%s" (include "acme.postgresEnv" .) (include "acme.rabbitmqEnv" .) (include "acme.valkeyEnv" .) (include "acme.modelEnv" .) }}
+{{ include "acme.service" (dict "ctx" . "component" "scheduler" "replicas" 1 "env" (printf "%s\n%s" $env $interval)) }}

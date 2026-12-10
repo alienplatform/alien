@@ -1,0 +1,100 @@
+{{- if not .Values.postgres.external.host }}
+{{- $c := dict "ctx" . "component" "postgres" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-postgres
+  labels:
+    {{- include "acme.componentLabels" $c | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "acme.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .Release.Name }}-postgres
+  labels:
+    {{- include "acme.componentLabels" $c | nindent 4 }}
+spec:
+  serviceName: {{ .Release.Name }}-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "acme.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: postgres
+  template:
+    metadata:
+      labels:
+        {{- include "acme.componentLabels" $c | nindent 8 }}
+      {{- include "acme.podAnnotations" $c | nindent 6 }}
+    spec:
+      # The image's postgres user; fsGroup lets it own the volume. On OpenShift the cluster picks both.
+      {{- include "acme.podSpec" (dict "ctx" . "user" (dict "runAsUser" 999 "runAsGroup" 999 "fsGroup" 999)) | nindent 6 }}
+      containers:
+        - name: postgres
+          image: {{ include "acme.image" (dict "ctx" . "image" .Values.images.postgres) }}
+          securityContext:
+            {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              value: {{ .Values.postgres.external.user | quote }}
+            - name: POSTGRES_DB
+              value: {{ .Values.postgres.external.database | quote }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "acme.secretName" $c }}
+                  key: password
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            {{- include "acme.globalEnv" . | nindent 12 }}
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", {{ .Values.postgres.external.user | quote }}, "-d", {{ .Values.postgres.external.database | quote }}, "-h", "127.0.0.1"]
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.postgres.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+            {{- include "acme.caVolumeMount" . | nindent 12 }}
+      volumes:
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        {{- include "acme.caVolume" . | nindent 8 }}
+  volumeClaimTemplates:
+    # A StatefulSet's claim templates cannot change later: global.labels and annotations are here
+    # from the first install, and no label that changes with the chart's version.
+    - metadata:
+        name: data
+        labels:
+          {{- include "acme.claimLabels" $c | nindent 10 }}
+        {{- with .Values.global.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.postgres.storage.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.postgres.storage.size }}
+{{- end }}

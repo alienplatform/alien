@@ -1,0 +1,73 @@
+{{- if not .Values.valkey.external.host }}
+{{- $c := dict "ctx" . "component" "valkey" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-valkey
+  labels:
+    {{- include "acme.componentLabels" $c | nindent 4 }}
+spec:
+  selector:
+    {{- include "acme.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: valkey
+  ports:
+    - name: valkey
+      port: 6379
+      targetPort: valkey
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-valkey
+  labels:
+    {{- include "acme.componentLabels" $c | nindent 4 }}
+spec:
+  replicas: 1
+  # Sessions live in this one pod; a second one during an update would split them.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "acme.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: valkey
+  template:
+    metadata:
+      labels:
+        {{- include "acme.componentLabels" $c | nindent 8 }}
+      {{- include "acme.podAnnotations" $c | nindent 6 }}
+    spec:
+      # The image's valkey user. On OpenShift the cluster picks it.
+      {{- include "acme.podSpec" (dict "ctx" . "user" (dict "runAsUser" 999 "runAsGroup" 1000)) | nindent 6 }}
+      containers:
+        - name: valkey
+          image: {{ include "acme.image" (dict "ctx" . "image" .Values.images.valkey) }}
+          securityContext:
+            {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}
+          # The password comes from the environment, so it is not in the pod's spec.
+          command: ["sh", "-c", 'exec valkey-server --requirepass "$VALKEY_PASSWORD" --save "" --appendonly no']
+          ports:
+            - name: valkey
+              containerPort: 6379
+          env:
+            - name: VALKEY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "acme.secretName" $c }}
+                  key: password
+            {{- include "acme.globalEnv" . | nindent 12 }}
+          # valkey-cli 8 reads the password from REDISCLI_AUTH only.
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", 'REDISCLI_AUTH="$VALKEY_PASSWORD" valkey-cli ping | grep -q PONG']
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.valkey.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            {{- include "acme.caVolumeMount" . | nindent 12 }}
+      volumes:
+        - name: data
+          emptyDir: {}
+        {{- include "acme.caVolume" . | nindent 8 }}
+{{- end }}
