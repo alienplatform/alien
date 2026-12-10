@@ -1,6 +1,6 @@
 // The scheduler: every SCHEDULER_INTERVAL_SECONDS, one run across all replicas (a lock in Valkey)
-// sends back to the worker the documents the current embedding model has not embedded, and records
-// the run in scheduler_runs.
+// sends back to the worker the documents the current embedding model has not embedded, sends back
+// to the indexer the deletes that did not finish, and records the run in scheduler_runs.
 import { hostname } from "node:os"
 import { connectValkey } from "./lib/cache.ts"
 import { connectPool, migrate } from "./lib/db.ts"
@@ -10,8 +10,8 @@ import { env, envInt, log, onShutdown, serve, start, waitFor } from "./lib/servi
 const INTERVAL_MS = envInt("SCHEDULER_INTERVAL_SECONDS", 60) * 1000
 const EMBEDDING_MODEL = env("MODEL_EMBEDDING_MODEL")
 const LOCK = "acme:scheduler:lock"
-// A document sent less than this long ago (or created, if never sent again) is still with the
-// worker: a run does not send it again, so a slow or down model does not fill the queue.
+// A document sent less than this long ago (or created, or deleted, if never sent again) is still
+// on its way: a run does not send it again, so a slow or down model does not fill the queue.
 const RESEND_AFTER = "2 minutes"
 const BATCH = 100
 
@@ -35,14 +35,16 @@ async function runOnce() {
     `update documents set requeued_at = now()
       where id in (
         select id from documents
-         where (status = 'queued' or (status = 'ready' and embedding_model is distinct from $2))
+         where (status in ('queued', 'deleting')
+                or (status = 'ready' and embedding_model is distinct from $2))
            and coalesce(requeued_at, created_at) < now() - $1::interval
          order by id limit $3)
-      returning id, text`,
+      returning id, text, status`,
     [RESEND_AFTER, EMBEDDING_MODEL, BATCH],
   )
   for (const row of rows) {
-    await broker.publish("document.created", { id: row.id, text: row.text })
+    if (row.status === "deleting") await broker.publish("document.deleted", { id: row.id })
+    else await broker.publish("document.created", { id: row.id, text: row.text })
   }
   const run = await pool.query("insert into scheduler_runs (requeued) values ($1) returning id", [
     rows.length,

@@ -68,6 +68,7 @@ function baseEnv(): Record<string, string> {
     VALKEY_HOST: "127.0.0.1",
     VALKEY_PORT,
     VALKEY_PASSWORD: "valkey-test",
+    VALKEY_KEY_PREFIX: "test/acme:",
     MODEL_URL: `${model.url}/v1`,
     MODEL_CHAT_MODEL: "stub-chat",
     MODEL_EMBEDDING_MODEL: "stub-embeddings",
@@ -211,24 +212,40 @@ async function startModel(): Promise<ModelStub> {
   return stub
 }
 
-/** A TCP proxy that opens late, the way a dependency comes up after the service. */
+/**
+ * A TCP proxy that opens late, the way a dependency comes up after the service. After `cutOn(text)`
+ * it drops the connection, instead of forwarding, the first time the client sends `text`: the
+ * broker going away in the middle of a publish.
+ */
 async function tcpProxy(targetPort: number) {
   const port = await freePort()
   const sockets = new Set<Socket>()
+  let cut: string | undefined
   const server = createServer(socket => {
     const upstream = connect(targetPort, "127.0.0.1")
+    const drop = () => {
+      socket.destroy()
+      upstream.destroy()
+    }
     for (const s of [socket, upstream]) {
       sockets.add(s)
       s.on("close", () => sockets.delete(s))
-      s.on("error", () => {
-        socket.destroy()
-        upstream.destroy()
-      })
+      s.on("error", drop)
     }
-    socket.pipe(upstream).pipe(socket)
+    socket.on("data", (chunk: Buffer) => {
+      if (cut !== undefined && chunk.includes(cut)) {
+        cut = undefined
+        drop()
+      } else upstream.write(chunk)
+    })
+    socket.on("end", () => upstream.end())
+    upstream.pipe(socket)
   })
   return {
     port: String(port),
+    cutOn: (text: string) => {
+      cut = text
+    },
     open: async () => {
       server.listen(port, "127.0.0.1")
       await once(server, "listening")
@@ -466,6 +483,31 @@ describe("scheduler", () => {
   })
 })
 
+describe("installs sharing one Valkey", () => {
+  test("schedulers with different key prefixes each take their own lock", async () => {
+    const started = Date.now()
+    const schedulers = await Promise.all(
+      ["one/acme:", "two/acme:"].map(prefix =>
+        startService("scheduler", { SCHEDULER_INTERVAL_SECONDS: "2", VALKEY_KEY_PREFIX: prefix }),
+      ),
+    )
+    try {
+      const runs = (s: Service) => s.lines.filter(l => /^scheduler run=\d+ requeued=\d+$/.test(l))
+      await eventually(
+        "three runs in each install",
+        async () => (schedulers.every(s => runs(s).length >= 3) ? true : undefined),
+        15_000,
+      )
+      const elapsed = (Date.now() - started) / 1000
+      const total = schedulers.reduce((sum, s) => sum + runs(s).length, 0)
+      // One lock for both would allow one run per interval between them.
+      assert.ok(total > Math.floor(elapsed / 2) + 1, `${total} runs in ${elapsed}s: one lock`)
+    } finally {
+      await Promise.all(schedulers.map(stopService))
+    }
+  })
+})
+
 describe("scheduler resend", () => {
   before(async () => {
     // The schema, as every service creates it at start (as its own role), before the first run.
@@ -554,6 +596,45 @@ describe("rabbitmq restarts", () => {
   })
 })
 
+describe("deletes", () => {
+  test("a delete whose publish fails answers 503 and finishes after a scheduler run", async () => {
+    const mqProxy = await tcpProxy(Number(RABBITMQ_PORT))
+    await mqProxy.open()
+    const [api, worker, indexer] = await Promise.all([
+      startService("api", { RABBITMQ_PORT: mqProxy.port }),
+      startService("worker"),
+      startService("indexer"),
+    ])
+    let scheduler: Service | undefined
+    try {
+      const { id } = await postDocument(api, "deleted while the broker goes away")
+      await ready(api, id)
+      mqProxy.cutOn("document.deleted")
+      const res = await fetch(`${api.url}/documents/${id}`, { method: "DELETE" })
+      assert.equal(res.status, 503)
+      assert.match(await res.text(), /the scheduler sends it again/)
+      await logLine(api, new RegExp(`^api document.deleted id=${id} not published: `))
+      await waitHealthy(api, 60_000)
+      await sleep(1_000)
+      assert.equal((await documentRow(id)).status, "deleting", "nothing reached the indexer")
+
+      await db.query("update documents set requeued_at = now() - interval '1 hour' where id = $1", [
+        id,
+      ])
+      scheduler = await startService("scheduler", { SCHEDULER_INTERVAL_SECONDS: "2" })
+      await logLine(indexer, new RegExp(`^indexer document=${id} deleted=true$`))
+      assert.equal(await documentRow(id), undefined)
+      assert.deepEqual(
+        [api, worker, indexer, scheduler].map(s => s.exits),
+        [[], [], [], []],
+      )
+    } finally {
+      await Promise.all([api, worker, indexer, ...(scheduler ? [scheduler] : [])].map(stopService))
+      mqProxy.close()
+    }
+  })
+})
+
 describe("start", () => {
   test("the api waits for Postgres and RabbitMQ with /healthz 503, then serves without exiting", async () => {
     const pgProxy = await tcpProxy(Number(new URL(ADMIN_URL).port))
@@ -635,19 +716,26 @@ describe("web", () => {
    * A browser without JavaScript: follows redirects, keeps the web's cookie, and fills Dex's login
    * form. Every URL it opens is on the web's address.
    */
-  async function signIn(password: string) {
-    let cookie = ""
+  async function signIn(password: string, stopAtCallback = false) {
+    const jar = new Map<string, string>()
+    const cookies = () => [...jar].map(([name, value]) => `${name}=${value}`).join("; ")
     let url = `${publicUrl}/`
     let init: RequestInit = {}
     for (let hop = 0; hop < 15; hop++) {
       assert.ok(url.startsWith(publicUrl), `the browser left the web's address: ${url}`)
+      if (stopAtCallback && new URL(url).pathname === "/callback") {
+        return { status: 0, body: "", cookie: cookies(), url }
+      }
       const res = await fetch(url, {
         ...init,
         redirect: "manual",
-        headers: { ...init.headers, cookie },
+        headers: { ...init.headers, cookie: cookies() },
       })
-      const set = res.headers.get("set-cookie")
-      if (set) cookie = set.split(";")[0]
+      for (const set of res.headers.getSetCookie()) {
+        const [name, ...value] = set.split(";")[0].split("=")
+        if (/Max-Age=0/.test(set)) jar.delete(name)
+        else jar.set(name, value.join("="))
+      }
       if (res.status >= 300 && res.status < 400) {
         url = new URL(res.headers.get("location") ?? "", url).toString()
         init = {}
@@ -664,7 +752,7 @@ describe("web", () => {
         }
         continue
       }
-      return { status: res.status, body, cookie, url }
+      return { status: res.status, body, cookie: cookies(), url }
     }
     throw new Error("too many redirects")
   }
@@ -733,7 +821,10 @@ describe("web", () => {
 
       // A session as sign-in stores it, so sign-out has one to end.
       const valkey = new Redis({ port: Number(VALKEY_PORT), password: "valkey-test" })
-      await valkey.set(`acme:session:${id}`, JSON.stringify({ user: "test@acme.example" }))
+      await valkey.set(
+        `test/acme:acme:session:${id}`,
+        JSON.stringify({ user: "test@acme.example" }),
+      )
       valkey.disconnect()
       const out = await fetch(`${secureWeb.url}/logout`, {
         method: "POST",
@@ -754,7 +845,61 @@ describe("web", () => {
   test("a wrong password stays on Dex's login page and gets no session", async () => {
     const { body, cookie } = await signIn("wrong")
     assert.match(body, /Invalid Email Address and password/i)
-    assert.equal(cookie, "")
+    assert.match(cookie, /^acme_login=[A-Za-z0-9_-]{22}$/, "only the sign-in's own cookie")
+  })
+
+  test("a callback from a browser that did not start the sign-in is refused and makes no session", async () => {
+    // An attacker signs in, stops before the callback, and sends the callback URL to a victim.
+    const { url, cookie } = await signIn("test-password", true)
+    assert.match(cookie, /^acme_login=[A-Za-z0-9_-]{22}$/)
+    const signedIn = () => web.lines.filter(l => /^web signed in /.test(l)).length
+    const before = signedIn()
+    for (const victim of [undefined, "acme_login=AAAAAAAAAAAAAAAAAAAAAA"]) {
+      const res = await fetch(url, {
+        redirect: "manual",
+        headers: victim ? { cookie: victim } : {},
+      })
+      assert.equal(res.status, 400)
+      assert.match(await res.text(), /not started in this browser/)
+      assert.deepEqual(res.headers.getSetCookie(), [
+        "acme_login=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+      ])
+    }
+    assert.equal(signedIn(), before, "no session made")
+    // The browser that started it signs in with the same callback, and its login cookie is cleared.
+    const own = await fetch(url, { redirect: "manual", headers: { cookie } })
+    assert.equal(own.status, 302)
+    const set = own.headers.getSetCookie()
+    assert.equal(set.length, 2)
+    assert.match(
+      set[0],
+      /^acme_session=[A-Za-z0-9_-]{43}; HttpOnly; SameSite=Lax; Path=\/; Max-Age=28800$/,
+    )
+    assert.equal(set[1], "acme_login=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+  })
+
+  test("a session is seen only by webs with the same key prefix", async () => {
+    const { cookie } = await signIn("test-password")
+    const env = {
+      PUBLIC_URL: publicUrl,
+      API_URL: api.url,
+      IDENTITY_URL: DEX_URL,
+      OIDC_CLIENT_ID: "acme-web",
+      OIDC_CLIENT_SECRET: "client-test",
+    }
+    const [same, other] = await Promise.all([
+      startService("web", env),
+      startService("web", { ...env, VALKEY_KEY_PREFIX: "other/acme:" }),
+    ])
+    try {
+      const sameRes = await fetch(`${same.url}/`, { redirect: "manual", headers: { cookie } })
+      assert.equal(sameRes.status, 200, "the same install knows the session")
+      const otherRes = await fetch(`${other.url}/`, { redirect: "manual", headers: { cookie } })
+      assert.equal(otherRes.status, 302, "another install does not")
+      assert.equal(otherRes.headers.get("location"), "/login")
+    } finally {
+      await Promise.all([same, other].map(stopService))
+    }
   })
 
   test("a callback with an unknown state or a forged session is refused", async () => {

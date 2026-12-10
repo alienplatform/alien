@@ -20,7 +20,7 @@ reads it, says in one sentence what it is about, and makes it searchable.
 | `api` | `POST /documents`, `GET /documents`, `DELETE /documents/:id`, `GET /search?q=` (vector search), `POST /ask` (the model answers from the closest documents) |
 | `worker` | Takes each new document from RabbitMQ, calls the model for its embedding and its one-sentence answer, logs `worker document=<id> ...` |
 | `indexer` | Writes the embedding as a pgvector row with the answer; removes deleted documents |
-| `scheduler` | Every `scheduler.intervalSeconds` (default 60, at least 10), one run across replicas (a lock in Valkey) sends back to the worker any document the current embedding model has not embedded, at most once every two minutes per document, logs `scheduler run=<n> requeued=<k>` and records the run in the `scheduler_runs` table |
+| `scheduler` | Every `scheduler.intervalSeconds` (default 60, at least 10), one run across replicas (a lock in Valkey) sends back to the worker any document the current embedding model has not embedded, and to the indexer any delete that did not finish, at most once every two minutes per document, logs `scheduler run=<n> requeued=<k>` and records the run in the `scheduler_runs` table |
 | `identity` | Dex. A test user for the try-out, or connectors to the customer's identity provider |
 | `postgres` | Postgres 16 with pgvector. Volume `data-acme-postgres-0` |
 | `rabbitmq` | RabbitMQ 4. Volume `data-acme-rabbitmq-0` |
@@ -251,7 +251,8 @@ identity:
 
 Each in-chart one is replaced by setting its `external.host` and `existingSecret` (a Secret with a
 `password` key), for example `postgres.external.host=db.example.com` and
-`postgres.existingSecret=acme-db`. `valkey` takes any Redis-protocol server. An external
+`postgres.existingSecret=acme-db`. `valkey` takes any Redis-protocol server; installs may share
+one, since the web and scheduler start every key with `<namespace>/<release>:`. An external
 Postgres needs the `vector` extension created in its database once, by an admin:
 `create extension vector;`.
 

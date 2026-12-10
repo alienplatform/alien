@@ -294,6 +294,21 @@ test("external Postgres, RabbitMQ, Valkey and model replace the in-chart ones", 
   )
 })
 
+test("web and scheduler prefix their Valkey keys with the namespace and release", () => {
+  const objects = render(...BASE, "--namespace", "team-a", "--set", "model.url=u")
+  const prefixes = workloads(objects).flatMap(w =>
+    containers(w).flatMap(c =>
+      (c.env ?? [])
+        .filter((e: K8s) => e.name === "VALKEY_KEY_PREFIX")
+        .map((e: K8s) => [w.metadata.name, e.value]),
+    ),
+  )
+  assert.deepEqual(prefixes.sort(), [
+    ["acme-scheduler", "team-a/acme:"],
+    ["acme-web", "team-a/acme:"],
+  ])
+})
+
 test("Ingress routes the public address to the web", () => {
   const ingress = render(
     ...BASE,

@@ -230,6 +230,8 @@ data:
     secretKeyRef:
       name: {{ include "acme.secretName" (dict "ctx" . "component" "valkey") }}
       key: password
+- name: VALKEY_KEY_PREFIX
+  value: {{ printf "%s/%s:" .Release.Namespace .Release.Name | quote }}
 {{- end }}
 
 {{- define "acme.modelEnv" -}}

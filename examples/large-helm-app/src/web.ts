@@ -30,6 +30,10 @@ const CLIENT_SECRET = env("OIDC_CLIENT_SECRET")
 const ISSUER = `${PUBLIC_URL}/dex`
 const REDIRECT_URI = `${PUBLIC_URL}/callback`
 const COOKIE = "acme_session"
+// Holds the sign-in's state in the browser that started it: a callback from any other browser (an
+// attacker's unused callback URL) is refused, so no one is signed in as someone else.
+const LOGIN_COOKIE = "acme_login"
+const LOGIN_SECONDS = 600
 const SESSION_SECONDS = 8 * 3600
 const SECURE = PUBLIC_URL.startsWith("https://")
 
@@ -56,21 +60,25 @@ function cookie(req: Request["req"], name: string) {
   return undefined
 }
 
-/** The session cookie's attributes; sign-out clears it with the same ones. */
-function sessionCookie(value: string, maxAge: number) {
-  return `${COOKIE}=${value}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${SECURE ? "; Secure" : ""}`
+/** The web's cookies' attributes; each is cleared with the same ones. */
+function webCookie(name: string, value: string, maxAge: number) {
+  return `${name}=${value}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${SECURE ? "; Secure" : ""}`
 }
 
-/** The request's Cookie header without the session cookie, which is the web's alone. */
-function cookiesWithout(header: string | undefined, name: string) {
+/** The request's Cookie header without the web's own cookies. */
+function cookiesWithout(header: string | undefined, names: string[]) {
   const kept = (header ?? "")
     .split(";")
     .map(part => part.trim())
-    .filter(part => part && part.split("=")[0] !== name)
+    .filter(part => part && !names.includes(part.split("=")[0]))
   return kept.length > 0 ? kept.join("; ") : undefined
 }
 
-function redirect(res: Request["res"], location: string, headers: Record<string, string> = {}) {
+function redirect(
+  res: Request["res"],
+  location: string,
+  headers: Record<string, string | string[]> = {},
+) {
   res.writeHead(302, { location, ...headers })
   res.end()
 }
@@ -130,7 +138,7 @@ async function login(res: Request["res"]) {
   const state = base64url(randomBytes(16))
   const nonce = base64url(randomBytes(16))
   const verifier = base64url(randomBytes(32))
-  await cache().set(`acme:login:${state}`, JSON.stringify({ nonce, verifier }), "EX", 600)
+  await cache().set(`acme:login:${state}`, JSON.stringify({ nonce, verifier }), "EX", LOGIN_SECONDS)
   const auth = new URL(`${ISSUER}/auth`)
   auth.search = new URLSearchParams({
     client_id: CLIENT_ID,
@@ -142,13 +150,17 @@ async function login(res: Request["res"]) {
     code_challenge: base64url(createHash("sha256").update(verifier).digest()),
     code_challenge_method: "S256",
   }).toString()
-  redirect(res, auth.toString())
+  redirect(res, auth.toString(), { "set-cookie": webCookie(LOGIN_COOKIE, state, LOGIN_SECONDS) })
 }
 
-async function callback({ res, url }: Request) {
+async function callback({ req, res, url }: Request) {
   const code = url.searchParams.get("code")
   const state = url.searchParams.get("state")
   if (!code || !state) throw new HttpError(400, "code and state are required")
+  if (cookie(req, LOGIN_COOKIE) !== state) {
+    res.setHeader("set-cookie", webCookie(LOGIN_COOKIE, "", 0))
+    throw new HttpError(400, "this sign-in was not started in this browser; start again at /")
+  }
   const saved = await cache().getdel(`acme:login:${state}`)
   if (!saved) throw new HttpError(400, "unknown or expired sign-in; start again at /")
   const { nonce, verifier } = JSON.parse(saved)
@@ -174,7 +186,9 @@ async function callback({ res, url }: Request) {
   const user = claims.email ?? claims.name ?? claims.sub
   await cache().set(`acme:session:${session}`, JSON.stringify({ user }), "EX", SESSION_SECONDS)
   log("info", `web signed in user=${JSON.stringify(user)}`)
-  redirect(res, "/", { "set-cookie": sessionCookie(session, SESSION_SECONDS) })
+  redirect(res, "/", {
+    "set-cookie": [webCookie(COOKIE, session, SESSION_SECONDS), webCookie(LOGIN_COOKIE, "", 0)],
+  })
 }
 
 async function signedInUser(req: Request["req"]) {
@@ -229,10 +243,10 @@ async function form(req: Request["req"]) {
   return new URLSearchParams(await readBody(req))
 }
 
-/** Serves /dex/* from Dex inside the cluster, unchanged but for the web's session cookie. */
+/** Serves /dex/* from Dex inside the cluster, unchanged but for the web's own cookies. */
 function proxyToDex({ req, res, url }: Request) {
   const headers = { ...req.headers, host: IDENTITY_URL.host }
-  const cookies = cookiesWithout(req.headers.cookie, COOKIE)
+  const cookies = cookiesWithout(req.headers.cookie, [COOKIE, LOGIN_COOKIE])
   if (cookies) headers.cookie = cookies
   else delete headers.cookie
   return new Promise<void>((resolve, reject) => {
@@ -303,7 +317,7 @@ async function handle(request: Request) {
   if (url.pathname === "/logout" && method === "POST") {
     const session = cookie(req, COOKIE)
     if (session) await cache().del(`acme:session:${session}`)
-    return redirect(res, "/login", { "set-cookie": sessionCookie("", 0) })
+    return redirect(res, "/login", { "set-cookie": webCookie(COOKIE, "", 0) })
   }
   throw new HttpError(404, "not found")
 }

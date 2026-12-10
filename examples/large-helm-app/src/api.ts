@@ -2,7 +2,7 @@
 // questions from the pgvector rows the indexer writes.
 import { connectPool, migrate, vectorLiteral } from "./lib/db.ts"
 import { chat, embed, modelConfig } from "./lib/model.ts"
-import { Broker } from "./lib/queue.ts"
+import { Broker, type Messages, type RoutingKey } from "./lib/queue.ts"
 import { HttpError, log, onShutdown, readJson, send, serve, start, waitFor } from "./lib/service.ts"
 
 const MAX_TEXT = 4000
@@ -24,6 +24,19 @@ function nonEmpty(value: unknown, name: string) {
     throw new HttpError(400, `${name} must be a non-empty string of at most ${MAX_TEXT} characters`)
   }
   return value
+}
+
+/**
+ * Publishes, or answers 503: the row is written, and the scheduler sends it again after its resend
+ * timeout, so the client need not repeat the request.
+ */
+async function publish<K extends RoutingKey>(key: K, message: Messages[K]) {
+  try {
+    await broker.publish(key, message)
+  } catch (error) {
+    log("warn", `api ${key} id=${message.id} not published: ${(error as Error).message}`)
+    throw new HttpError(503, `rabbitmq: ${(error as Error).message}; the scheduler sends it again`)
+  }
 }
 
 /** The closest documents to `text` that the current embedding model has embedded. */
@@ -64,7 +77,7 @@ const server = serve("api", {
           [text],
         )
         const document = rows[0]
-        await broker.publish("document.created", { id: document.id, text })
+        await publish("document.created", { id: document.id, text })
         log("info", `api document=${document.id} queued`)
         send(res, 201, document)
         return
@@ -84,11 +97,11 @@ const server = serve("api", {
       }
       if (method === "DELETE") {
         const { rowCount } = await pool.query(
-          "update documents set status = 'deleting' where id = $1",
+          "update documents set status = 'deleting', requeued_at = now() where id = $1",
           [id],
         )
         if (rowCount === 0) throw new HttpError(404, "not found")
-        await broker.publish("document.deleted", { id })
+        await publish("document.deleted", { id })
         send(res, 202, { id, status: "deleting" })
         return
       }
