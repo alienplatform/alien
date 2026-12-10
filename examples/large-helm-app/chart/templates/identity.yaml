@@ -56,7 +56,7 @@ metadata:
     {{- include "acme.componentLabels" $c | nindent 4 }}
 spec:
   # Dex keeps its state in memory: one replica. A restart ends only sign-ins in progress; the web's
-  # sessions are in Redis.
+  # sessions are in Valkey.
   replicas: 1
   strategy:
     type: RollingUpdate

@@ -20,11 +20,11 @@ reads it, says in one sentence what it is about, and makes it searchable.
 | `api` | `POST /documents`, `GET /documents`, `DELETE /documents/:id`, `GET /search?q=` (vector search), `POST /ask` (the model answers from the closest documents) |
 | `worker` | Takes each new document from RabbitMQ, calls the model for its embedding and its one-sentence answer, logs `worker document=<id> ...` |
 | `indexer` | Writes the embedding as a pgvector row with the answer; removes deleted documents |
-| `scheduler` | Every `scheduler.intervalSeconds` (default 60), one run across replicas (a lock in Redis) sends back to the worker any document the current embedding model has not embedded, logs `scheduler run=<n> requeued=<k>` and records the run in the `scheduler_runs` table |
+| `scheduler` | Every `scheduler.intervalSeconds` (default 60, at least 10), one run across replicas (a lock in Valkey) sends back to the worker any document the current embedding model has not embedded, at most once every two minutes per document, logs `scheduler run=<n> requeued=<k>` and records the run in the `scheduler_runs` table |
 | `identity` | Dex. A test user for the try-out, or connectors to the customer's identity provider |
 | `postgres` | Postgres 16 with pgvector. Volume `data-acme-postgres-0` |
 | `rabbitmq` | RabbitMQ 4. Volume `data-acme-rabbitmq-0` |
-| `redis` | Redis 7: sign-in sessions and the scheduler's lock. No volume |
+| `valkey` | Valkey 8 (Redis-compatible): sign-in sessions and the scheduler's lock. No volume |
 | `model` | Only with `localModel.enabled`: llama.cpp serving the chat and the embeddings model |
 
 Each service writes one line per request (`method=GET path=/documents status=200 duration_ms=3`),
@@ -38,9 +38,20 @@ The model is any OpenAI-compatible endpoint. `acme/model` bundles two open model
 | [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF), Q4_K_M | Chat | Apache-2.0 |
 | [bge-small-en-v1.5](https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf), Q8_0 | Embeddings (384 dimensions) | MIT |
 
+Every image the chart runs, and its licence:
+
+| Image | What | Licence |
+| --- | --- | --- |
+| `pgvector/pgvector:pg16` | Postgres 16 with pgvector | PostgreSQL License (both) |
+| `library/rabbitmq:4-alpine` | RabbitMQ 4 | MPL-2.0 |
+| `valkey/valkey:8-alpine` | Valkey 8 | BSD-3-Clause |
+| `dexidp/dex:v2.46.0` | Dex | Apache-2.0 |
+| `acme/{api,web,worker,indexer,scheduler}` | Acme's services, on `node:22-alpine` | Node.js: MIT; `pg`, `amqplib`, `ioredis`: MIT |
+| `acme/model` | On `ggml-org/llama.cpp:server-b13119`, with the two models above | llama.cpp: MIT |
+
 ## Tests
 
-The services' tests run against real Postgres with pgvector, RabbitMQ, Redis and Dex in Docker,
+The services' tests run against real Postgres with pgvector, RabbitMQ, Valkey and Dex in Docker,
 with a small OpenAI-compatible stub as the model:
 
 ```sh
@@ -123,7 +134,7 @@ create` copies an image with its digest):
 | --- | --- |
 | `docker.io/pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30` | `pgvector/pgvector:pg16` |
 | `docker.io/library/rabbitmq:4-alpine@sha256:c71e1fed771e837b535e8dc6f54f09b6048190b71e85003d02afc07e6542f0df` | `library/rabbitmq:4-alpine` |
-| `docker.io/library/redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe` | `library/redis:7-alpine` |
+| `docker.io/valkey/valkey:8-alpine@sha256:bed06242130285d540e3ab29a3a4128b72a05aeef0753d89320d5c1bd9a3998f` | `valkey/valkey:8-alpine` |
 | `ghcr.io/dexidp/dex:v2.46.0@sha256:933fcd3f523338c847b88ef84a7145fb2fcb7b9917f08418612afeaaa2001777` | `dexidp/dex:v2.46.0` |
 | `$REGISTRY/acme/{api,web,worker,indexer,scheduler,model}:1` | `acme/<name>:1` |
 
@@ -131,7 +142,7 @@ create` copies an image with its digest):
 MIRROR=mirror.example.com
 for image in pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30 \
   library/rabbitmq:4-alpine@sha256:c71e1fed771e837b535e8dc6f54f09b6048190b71e85003d02afc07e6542f0df \
-  library/redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe; do
+  valkey/valkey:8-alpine@sha256:bed06242130285d540e3ab29a3a4128b72a05aeef0753d89320d5c1bd9a3998f; do
   docker buildx imagetools create --tag "$MIRROR/${image%@*}" "docker.io/$image"
 done
 docker buildx imagetools create --tag "$MIRROR/dexidp/dex:v2.46.0" \
@@ -170,15 +181,29 @@ calls through the proxy; Dex trusts it through `SSL_CERT_DIR`.
 
 ### Labels, annotations and security context
 
-`global.labels` goes on every object and pod, `global.annotations` on every pod, and
-`global.podSecurityContext` is merged over every pod's security context.
+`global.labels` goes on every object and pod, `global.annotations` on every pod, and both on the
+two volumes' claims; `global.podSecurityContext` is merged over every pod's security context.
+Set the labels and annotations at the first install: Kubernetes refuses a change to a StatefulSet's
+volume claims, so changing them later means deleting the two StatefulSets with
+`kubectl -n acme delete statefulset acme-postgres acme-rabbitmq --cascade=orphan` before the
+upgrade (the volumes and their data stay), and relabelling the existing claims with
+`kubectl -n acme label pvc`.
 
 Every pod runs as non-root with the `RuntimeDefault` seccomp profile, no added capabilities and no
 privilege escalation, and every container's root filesystem is read-only (Acme's six images and the
 four third-party ones; each writes only to its volume or an `emptyDir`). Acme's images run as uid
 1000 (`acme/model`: 65532) and the chart sets no user for them. The third-party images need one:
-Postgres 999, RabbitMQ 100, Redis 999, Dex 1001, with `fsGroup` on the two volumes so the user owns
+Postgres 999, RabbitMQ 100, Valkey 999, Dex 1001, with `fsGroup` on the two volumes so the user owns
 them.
+
+### Network policies
+
+`networkPolicy.enabled` (on by default) gives every pod a NetworkPolicy: each takes connections only
+from the chart's pods that use it. The api has no sign-in of its own, so only the web reaches it;
+Postgres takes the api, indexer and scheduler; RabbitMQ the api, worker, indexer and scheduler;
+Valkey the web and scheduler; the model the api and worker; Dex the web. worker, indexer and
+scheduler take none. The web takes connections from anywhere, for the Ingress, the Route or a
+port-forward. They are enforced only where the cluster's network plugin enforces NetworkPolicy.
 
 ### OpenShift
 
@@ -222,12 +247,13 @@ identity:
           key: clientSecret
 ```
 
-### External Postgres, RabbitMQ and Redis
+### External Postgres, RabbitMQ and Valkey
 
 Each in-chart one is replaced by setting its `external.host` and `existingSecret` (a Secret with a
 `password` key), for example `postgres.external.host=db.example.com` and
-`postgres.existingSecret=acme-db`. An external Postgres needs the `vector` extension created in its
-database once, by an admin: `create extension vector;`.
+`postgres.existingSecret=acme-db`. `valkey` takes any Redis-protocol server. An external
+Postgres needs the `vector` extension created in its database once, by an admin:
+`create extension vector;`.
 
 ## Update
 
@@ -252,10 +278,13 @@ helm upgrade acme ./chart --namespace acme --reuse-values --set images.tag=2 \
 helm uninstall acme --namespace acme
 ```
 
-This keeps the data: the volumes `data-acme-postgres-0` (documents and their embeddings) and
-`data-acme-rabbitmq-0` (messages not yet processed), and the generated Secrets `acme-postgres`,
-`acme-rabbitmq`, `acme-redis` and `acme-identity` (the test user's password). A mistaken uninstall
-loses nothing: installing again with the same release name finds all of them.
+This keeps the data and nothing else: the two volumes `data-acme-postgres-0` (documents and their
+embeddings) and `data-acme-rabbitmq-0` (messages not yet processed), and the four generated Secrets
+`acme-postgres`, `acme-rabbitmq`, `acme-valkey` (their passwords) and `acme-identity` (the test
+user's password and the web's client secret). Valkey and the model keep no volume: sessions are
+lost, and the models are inside `acme/model`. The pods stop within a minute of the command. A
+mistaken uninstall loses nothing else: installing again with the same release name finds all of
+them.
 
 To erase everything:
 
@@ -270,10 +299,11 @@ kubectl delete namespace acme
 
 The chart generates its passwords once and reads them back from the cluster on every
 `helm upgrade`. A tool that renders with `helm template`, such as Argo CD, cannot read them back and
-would generate new ones on every sync. There, create the Secrets once and point the chart at them:
+would generate new ones on every sync, which breaks sign-in and, after a restart, the services'
+connections. There, create the Secrets once and point the chart at them:
 
 ```sh
-for name in postgres rabbitmq redis; do
+for name in postgres rabbitmq valkey; do
   kubectl -n acme create secret generic "acme-$name-password" \
     --from-literal=password="$(openssl rand -hex 24)"
 done
@@ -285,5 +315,5 @@ kubectl -n acme create secret generic acme-identity-own \
 ```
 
 and set `postgres.existingSecret=acme-postgres-password`, `rabbitmq.existingSecret=acme-rabbitmq-password`,
-`redis.existingSecret=acme-redis-password` and `identity.existingSecret=acme-identity-own`. The
+`valkey.existingSecret=acme-valkey-password` and `identity.existingSecret=acme-identity-own`. The
 chart then generates no Secret.

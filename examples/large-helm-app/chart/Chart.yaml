@@ -1,6 +1,6 @@
 apiVersion: v2
 name: acme
-description: Acme's documents product, with Postgres and pgvector, RabbitMQ, Redis and Dex.
+description: Acme's documents product, with Postgres and pgvector, RabbitMQ, Valkey and Dex.
 type: application
 version: 0.1.0
 appVersion: "0.1.0"

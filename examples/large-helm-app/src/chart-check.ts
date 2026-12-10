@@ -44,8 +44,8 @@ test("renders with the in-chart model, and refuses to render without images or a
       "acme-model",
       "acme-postgres",
       "acme-rabbitmq",
-      "acme-redis",
       "acme-scheduler",
+      "acme-valkey",
       "acme-web",
       "acme-worker",
     ],
@@ -60,7 +60,13 @@ test("renders with the in-chart model, and refuses to render without images or a
 
 test("no cluster-scoped objects", () => {
   const kinds = new Set(render(...BASE, "--set", "localModel.enabled=true").map(o => o.kind))
-  assert.deepEqual([...kinds].sort(), ["Deployment", "Secret", "Service", "StatefulSet"])
+  assert.deepEqual([...kinds].sort(), [
+    "Deployment",
+    "NetworkPolicy",
+    "Secret",
+    "Service",
+    "StatefulSet",
+  ])
 })
 
 test("every pod meets Pod Security restricted, and Acme's containers have read-only roots", () => {
@@ -145,6 +151,19 @@ test("global settings reach every workload and every container", () => {
   const images: string[] = []
   for (const o of objects)
     assert.equal(o.metadata.labels.team, "docs", `${o.kind} ${o.metadata.name}`)
+  const claims = workloads(objects).flatMap(w =>
+    (w.spec.volumeClaimTemplates ?? []).map((c: K8s) => [w.metadata.name, c.metadata]),
+  )
+  assert.deepEqual(
+    claims.map(([name]) => name),
+    ["acme-postgres", "acme-rabbitmq"],
+  )
+  for (const [name, claim] of claims) {
+    assert.equal(claim.labels.team, "docs", `${name}'s claim`)
+    assert.equal(claim.annotations.owner, "platform", `${name}'s claim`)
+    // A label that changes with the chart's version would make every upgrade of it refused.
+    assert.equal(claim.labels["helm.sh/chart"], undefined, `${name}'s claim`)
+  }
   for (const w of workloads(objects)) {
     const pod = w.spec.template.spec
     assert.equal(w.spec.template.metadata.labels.team, "docs", w.metadata.name)
@@ -178,7 +197,7 @@ test("global settings reach every workload and every container", () => {
   // Third-party images keep their repository path, tag and digest.
   assert.ok(
     images.includes(
-      "mirror.example.com:5000/library/redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe",
+      "mirror.example.com:5000/valkey/valkey:8-alpine@sha256:bed06242130285d540e3ab29a3a4128b72a05aeef0753d89320d5c1bd9a3998f",
     ),
   )
   assert.equal(objects.find(o => o.kind === "ConfigMap").data["ca.crt"], ca)
@@ -206,7 +225,7 @@ test("generated Secrets are kept on uninstall; existingSecret replaces each", ()
     "acme-identity",
     "acme-postgres",
     "acme-rabbitmq",
-    "acme-redis",
+    "acme-valkey",
   ])
   const identity = kept.find(s => s.metadata.name === "acme-identity")
   assert.deepEqual(Object.keys(identity.data).sort(), ["clientSecret", "hash", "password"])
@@ -220,7 +239,7 @@ test("generated Secrets are kept on uninstall; existingSecret replaces each", ()
     "--set",
     "rabbitmq.existingSecret=mq",
     "--set",
-    "redis.existingSecret=rd",
+    "valkey.existingSecret=rd",
     "--set",
     "identity.existingSecret=id",
   )
@@ -235,7 +254,7 @@ test("generated Secrets are kept on uninstall; existingSecret replaces each", ()
   assert.deepEqual([...refs].sort(), ["id", "mq", "pg", "rd"])
 })
 
-test("external Postgres, RabbitMQ, Redis and model replace the in-chart ones", () => {
+test("external Postgres, RabbitMQ, Valkey and model replace the in-chart ones", () => {
   const objects = render(
     ...BASE,
     "--set",
@@ -247,9 +266,9 @@ test("external Postgres, RabbitMQ, Redis and model replace the in-chart ones", (
     "--set",
     "rabbitmq.existingSecret=mq",
     "--set",
-    "redis.external.host=cache.example.com",
+    "valkey.external.host=cache.example.com",
     "--set",
-    "redis.existingSecret=rd",
+    "valkey.existingSecret=rd",
     "--set",
     "model.url=https://models.example.com/v1",
     "--set",
@@ -292,4 +311,75 @@ test("Ingress routes the public address to the web", () => {
   assert.equal(ingress.spec.ingressClassName, "nginx")
   assert.deepEqual(ingress.spec.tls, [{ hosts: ["acme.example.com"], secretName: "acme-tls" }])
   assert.equal(ingress.spec.rules[0].http.paths[0].backend.service.name, "acme-web")
+})
+
+test("each pod takes connections only from the pods that use it; the web from anywhere", () => {
+  const objects = render(...BASE, "--set", "localModel.enabled=true")
+  const component = (labels: K8s) => labels["app.kubernetes.io/component"]
+  const policies = objects.filter(o => o.kind === "NetworkPolicy")
+  const allowed: Record<string, string[]> = {}
+  for (const p of policies) {
+    assert.deepEqual(p.spec.policyTypes, ["Ingress"])
+    assert.equal(p.spec.podSelector.matchLabels["app.kubernetes.io/instance"], "acme")
+    const from = (p.spec.ingress ?? []).flatMap((rule: K8s) =>
+      rule.from.map((peer: K8s) => {
+        assert.deepEqual(Object.keys(peer), ["podSelector"], "only the release's own pods")
+        assert.equal(peer.podSelector.matchLabels["app.kubernetes.io/instance"], "acme")
+        return component(peer.podSelector.matchLabels)
+      }),
+    )
+    allowed[component(p.spec.podSelector.matchLabels)] = from.sort()
+  }
+  assert.deepEqual(allowed, {
+    api: ["web"],
+    identity: ["web"],
+    indexer: [],
+    model: ["api", "worker"],
+    postgres: ["api", "indexer", "scheduler"],
+    rabbitmq: ["api", "indexer", "scheduler", "worker"],
+    scheduler: [],
+    valkey: ["scheduler", "web"],
+    worker: [],
+  })
+  // Every workload but the web has its policy, and each policy selects a workload's pods.
+  const pods = workloads(objects).map(w => component(w.spec.template.metadata.labels))
+  assert.deepEqual(
+    pods.filter(c => !(c in allowed)),
+    ["web"],
+  )
+
+  const external = render(
+    ...BASE,
+    "--set",
+    "postgres.external.host=db",
+    "--set",
+    "postgres.existingSecret=pg",
+    "--set",
+    "model.url=https://models.example.com/v1",
+  ).filter(o => o.kind === "NetworkPolicy")
+  assert.ok(!external.some(p => ["postgres", "model"].includes(component(p.metadata.labels))))
+  assert.deepEqual(
+    render(
+      ...BASE,
+      "--set",
+      "localModel.enabled=true",
+      "--set",
+      "networkPolicy.enabled=false",
+    ).filter(o => o.kind === "NetworkPolicy"),
+    [],
+  )
+})
+
+test("the scheduler's interval is at least 10 seconds", () => {
+  assert.match(
+    renderFails(
+      ...BASE,
+      "--set",
+      "localModel.enabled=true",
+      "--set",
+      "scheduler.intervalSeconds=9",
+    ),
+    /scheduler.intervalSeconds must be at least 10/,
+  )
+  render(...BASE, "--set", "localModel.enabled=true", "--set", "scheduler.intervalSeconds=10")
 })

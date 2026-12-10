@@ -14,7 +14,7 @@ global:
   caBundle: ""
   # Added to every object and every pod.
   labels: {}
-  # Added to every pod.
+  # Added to every pod and to the volumes' claims.
   annotations: {}
   # Merged over each pod's own securityContext, in every pod (for example fsGroupChangePolicy or
   # supplementalGroups). Every pod already runs as non-root with the RuntimeDefault seccomp profile.
@@ -44,11 +44,11 @@ images:
     repository: library/rabbitmq
     tag: 4-alpine
     digest: sha256:c71e1fed771e837b535e8dc6f54f09b6048190b71e85003d02afc07e6542f0df
-  redis:
+  valkey:
     registry: docker.io
-    repository: library/redis
-    tag: 7-alpine
-    digest: sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    repository: valkey/valkey
+    tag: 8-alpine
+    digest: sha256:bed06242130285d540e3ab29a3a4128b72a05aeef0753d89320d5c1bd9a3998f
   dex:
     registry: ghcr.io
     repository: dexidp/dex
@@ -74,8 +74,9 @@ worker:
 indexer:
   replicas: 1
 scheduler:
-  # Every interval one scheduler run, across replicas (a lock in Redis), sends documents that the
-  # current embedding model has not embedded back to the worker and records the run.
+  # Every interval (at least 10 seconds) one scheduler run, across replicas (a lock in Valkey),
+  # sends documents that the current embedding model has not embedded back to the worker, each at
+  # most once every two minutes, and records the run.
   intervalSeconds: 60
 
 # Any OpenAI-compatible endpoint. Leave url empty to use localModel.
@@ -166,8 +167,9 @@ rabbitmq:
     limits:
       memory: 512Mi
 
-redis:
-  # Redis holds sign-in sessions and the scheduler's lock, nothing that needs a volume.
+valkey:
+  # Valkey (Redis-compatible, BSD-3-Clause) holds sign-in sessions and the scheduler's lock,
+  # nothing that needs a volume. external.host takes any Redis-protocol server.
   external:
     host: ""
     port: 6379
@@ -178,6 +180,12 @@ redis:
       memory: 32Mi
     limits:
       memory: 128Mi
+
+# One NetworkPolicy per pod: each takes connections only from the chart's pods that use it (the
+# api only from the web, Postgres from the api, indexer and scheduler, and so on); the web from
+# anywhere. Needs a network plugin that enforces NetworkPolicy.
+networkPolicy:
+  enabled: true
 
 ingress:
   enabled: false

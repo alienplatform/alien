@@ -90,6 +90,18 @@ export class Broker {
 
   private async attach(connection: amqp.ChannelModel, channel: amqp.ConfirmChannel) {
     connection.on("error", (error: Error) => log("warn", `rabbitmq: ${error.message}`))
+    // A channel closes alone on a channel error (an ack the broker refuses): the consumer is gone
+    // with it, so close the connection and come back through the reconnect below. When the whole
+    // connection closes, amqplib closes its channels first and the connection's close follows.
+    channel.on("error", (error: Error) => log("warn", `rabbitmq channel: ${error.message}`))
+    channel.on("close", () => {
+      if (this.channel === channel) this.channel = undefined
+      setImmediate(() => {
+        if (this.closing || this.connection !== connection) return
+        log("warn", "rabbitmq channel closed; reconnecting")
+        connection.close().catch(() => undefined)
+      })
+    })
     connection.on("close", () => {
       this.channel = undefined
       this.connection = undefined
@@ -120,7 +132,14 @@ export class Broker {
         return
       }
       handle(key, body).then(
-        () => channel.ack(msg),
+        () => {
+          try {
+            channel.ack(msg)
+          } catch {
+            // The channel closed during the work; RabbitMQ redelivers the message by itself.
+            log("warn", `${queue}: key=${key} done, but the channel closed before the ack`)
+          }
+        },
         (error: unknown) => {
           // Back to the queue after a pause, so a model that is down is not hammered.
           log("warn", `${queue}: key=${key} failed, retrying in 5s: ${(error as Error).message}`)

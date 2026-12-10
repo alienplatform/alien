@@ -1,24 +1,24 @@
-{{- if not .Values.redis.external.host }}
-{{- $c := dict "ctx" . "component" "redis" }}
+{{- if not .Values.valkey.external.host }}
+{{- $c := dict "ctx" . "component" "valkey" }}
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ .Release.Name }}-redis
+  name: {{ .Release.Name }}-valkey
   labels:
     {{- include "acme.componentLabels" $c | nindent 4 }}
 spec:
   selector:
     {{- include "acme.selectorLabels" . | nindent 4 }}
-    app.kubernetes.io/component: redis
+    app.kubernetes.io/component: valkey
   ports:
-    - name: redis
+    - name: valkey
       port: 6379
-      targetPort: redis
+      targetPort: valkey
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ .Release.Name }}-redis
+  name: {{ .Release.Name }}-valkey
   labels:
     {{- include "acme.componentLabels" $c | nindent 4 }}
 spec:
@@ -29,38 +29,39 @@ spec:
   selector:
     matchLabels:
       {{- include "acme.selectorLabels" . | nindent 6 }}
-      app.kubernetes.io/component: redis
+      app.kubernetes.io/component: valkey
   template:
     metadata:
       labels:
         {{- include "acme.componentLabels" $c | nindent 8 }}
       {{- include "acme.podAnnotations" $c | nindent 6 }}
     spec:
-      # The image's redis user. On OpenShift the cluster picks it.
+      # The image's valkey user. On OpenShift the cluster picks it.
       {{- include "acme.podSpec" (dict "ctx" . "user" (dict "runAsUser" 999 "runAsGroup" 1000)) | nindent 6 }}
       containers:
-        - name: redis
-          image: {{ include "acme.image" (dict "ctx" . "image" .Values.images.redis) }}
+        - name: valkey
+          image: {{ include "acme.image" (dict "ctx" . "image" .Values.images.valkey) }}
           securityContext:
             {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}
           # The password comes from the environment, so it is not in the pod's spec.
-          command: ["sh", "-c", 'exec redis-server --requirepass "$REDIS_PASSWORD" --save "" --appendonly no']
+          command: ["sh", "-c", 'exec valkey-server --requirepass "$VALKEY_PASSWORD" --save "" --appendonly no']
           ports:
-            - name: redis
+            - name: valkey
               containerPort: 6379
           env:
-            - name: REDIS_PASSWORD
+            - name: VALKEY_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: {{ include "acme.secretName" $c }}
                   key: password
             {{- include "acme.globalEnv" . | nindent 12 }}
+          # valkey-cli 8 reads the password from REDISCLI_AUTH only.
           readinessProbe:
             exec:
-              command: ["sh", "-c", 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli ping | grep -q PONG']
+              command: ["sh", "-c", 'REDISCLI_AUTH="$VALKEY_PASSWORD" valkey-cli ping | grep -q PONG']
             periodSeconds: 5
           resources:
-            {{- toYaml .Values.redis.resources | nindent 12 }}
+            {{- toYaml .Values.valkey.resources | nindent 12 }}
           volumeMounts:
             - name: data
               mountPath: /data

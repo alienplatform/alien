@@ -79,11 +79,16 @@ spec:
           emptyDir: {}
         {{- include "acme.caVolume" . | nindent 8 }}
   volumeClaimTemplates:
+    # A StatefulSet's claim templates cannot change later: global.labels and annotations are here
+    # from the first install, and no label that changes with the chart's version.
     - metadata:
         name: data
         labels:
-          {{- include "acme.selectorLabels" . | nindent 10 }}
-          app.kubernetes.io/component: postgres
+          {{- include "acme.claimLabels" $c | nindent 10 }}
+        {{- with .Values.global.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
       spec:
         accessModes: ["ReadWriteOnce"]
         {{- with .Values.postgres.storage.storageClassName }}

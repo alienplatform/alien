@@ -18,13 +18,22 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/component: {{ .component }}
 {{- end }}
 
+{{/* metadata.labels of a volume claim template: as componentLabels, without the chart's version. */}}
+{{- define "acme.claimLabels" -}}
+{{ include "acme.selectorLabels" .ctx }}
+app.kubernetes.io/component: {{ .component }}
+{{- with .ctx.Values.global.labels }}
+{{ toYaml . }}
+{{- end }}
+{{- end }}
+
 {{- define "acme.name" -}}
 {{ .ctx.Release.Name }}-{{ .component }}
 {{- end }}
 
 {{/*
 An image reference: global.imageRegistry replaces the registry of every image.
-Acme's own: (dict "ctx" $ "name" "api"); third party: (dict "ctx" $ "image" .Values.images.redis).
+Acme's own: (dict "ctx" $ "name" "api"); third party: (dict "ctx" $ "image" .Values.images.valkey).
 */}}
 {{- define "acme.image" -}}
 {{- $g := .ctx.Values.global -}}
@@ -83,7 +92,7 @@ capabilities:
 {{- define "acme.noProxy" -}}
 {{- $r := .Release.Name -}}
 {{- $own := list "localhost" "127.0.0.1" ".svc" ".cluster.local" -}}
-{{- range list "api" "web" "identity" "model" "postgres" "rabbitmq" "redis" -}}
+{{- range list "api" "web" "identity" "model" "postgres" "rabbitmq" "valkey" -}}
 {{- $own = append $own (printf "%s-%s" $r .) -}}
 {{- end -}}
 {{- with .Values.global.proxy.noProxy -}}
@@ -210,16 +219,16 @@ data:
       key: password
 {{- end }}
 
-{{- define "acme.redisEnv" -}}
-{{- $e := .Values.redis.external -}}
-- name: REDIS_HOST
-  value: {{ $e.host | default (printf "%s-redis" .Release.Name) | quote }}
-- name: REDIS_PORT
+{{- define "acme.valkeyEnv" -}}
+{{- $e := .Values.valkey.external -}}
+- name: VALKEY_HOST
+  value: {{ $e.host | default (printf "%s-valkey" .Release.Name) | quote }}
+- name: VALKEY_PORT
   value: {{ $e.port | quote }}
-- name: REDIS_PASSWORD
+- name: VALKEY_PASSWORD
   valueFrom:
     secretKeyRef:
-      name: {{ include "acme.secretName" (dict "ctx" . "component" "redis") }}
+      name: {{ include "acme.secretName" (dict "ctx" . "component" "valkey") }}
       key: password
 {{- end }}
 

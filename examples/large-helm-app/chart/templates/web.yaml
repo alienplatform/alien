@@ -11,7 +11,7 @@
     secretKeyRef:
       name: %s
       key: clientSecret` (.Values.publicUrl | quote) .Release.Name .Release.Name (include "acme.secretName" (dict "ctx" . "component" "identity")) }}
-{{- $env := printf "%s\n%s" (include "acme.redisEnv" .) $web }}
+{{- $env := printf "%s\n%s" (include "acme.valkeyEnv" .) $web }}
 {{ include "acme.service" (dict "ctx" . "component" "web" "replicas" .Values.web.replicas "env" $env) }}
 ---
 apiVersion: v1

@@ -29,7 +29,8 @@ export async function migrate(pool: pg.Pool) {
       embedding vector,
       embedding_model text,
       created_at timestamptz not null default now(),
-      embedded_at timestamptz
+      embedded_at timestamptz,
+      requeued_at timestamptz
     )`)
     await client.query(`create table if not exists scheduler_runs (
       id integer generated always as identity primary key,

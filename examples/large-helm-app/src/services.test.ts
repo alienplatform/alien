@@ -1,10 +1,14 @@
 import assert from "node:assert/strict"
-import { type ChildProcess, spawn } from "node:child_process"
+import { type ChildProcess, execFile, spawn } from "node:child_process"
+import { randomBytes } from "node:crypto"
 import { once } from "node:events"
 import { createServer as createHttpServer, type Server } from "node:http"
 import { connect, createServer, type Socket } from "node:net"
 import { after, before, describe, test } from "node:test"
+import { promisify } from "node:util"
+import { Redis } from "ioredis"
 import pg from "pg"
+import { migrate } from "./lib/db.ts"
 
 function required(name: string) {
   const value = process.env[name]
@@ -14,7 +18,8 @@ function required(name: string) {
 
 const ADMIN_URL = required("TEST_POSTGRES")
 const RABBITMQ_PORT = required("TEST_RABBITMQ_PORT")
-const REDIS_PORT = required("TEST_REDIS_PORT")
+const RABBITMQ_CONTAINER = required("TEST_RABBITMQ_CONTAINER")
+const VALKEY_PORT = required("TEST_VALKEY_PORT")
 const DEX_URL = required("TEST_DEX_URL")
 const WEB_PORT = required("TEST_WEB_PORT")
 
@@ -60,9 +65,9 @@ function baseEnv(): Record<string, string> {
     RABBITMQ_PORT,
     RABBITMQ_USER: "acme",
     RABBITMQ_PASSWORD: "rabbit-test",
-    REDIS_HOST: "127.0.0.1",
-    REDIS_PORT,
-    REDIS_PASSWORD: "redis-test",
+    VALKEY_HOST: "127.0.0.1",
+    VALKEY_PORT,
+    VALKEY_PASSWORD: "valkey-test",
     MODEL_URL: `${model.url}/v1`,
     MODEL_CHAT_MODEL: "stub-chat",
     MODEL_EMBEDDING_MODEL: "stub-embeddings",
@@ -147,6 +152,8 @@ interface ModelStub {
   server: Server
   requests: { path: string; authorization: string | undefined; body: Record<string, unknown> }[]
   failNext: number
+  /** While set, the model answers only once it resolves: a request in flight. */
+  hold: Promise<void> | undefined
 }
 
 function stubEmbedding(text: string) {
@@ -166,12 +173,14 @@ async function startModel(): Promise<ModelStub> {
     server: undefined as unknown as Server,
     requests: [],
     failNext: 0,
+    hold: undefined,
   }
   stub.server = createHttpServer(async (req, res) => {
     const chunks: Buffer[] = []
     for await (const chunk of req) chunks.push(chunk as Buffer)
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}")
     stub.requests.push({ path: req.url ?? "", authorization: req.headers.authorization, body })
+    if (stub.hold) await stub.hold
     if (stub.failNext > 0) {
       stub.failNext--
       res.writeHead(503).end("model loading")
@@ -232,6 +241,13 @@ async function tcpProxy(targetPort: number) {
 }
 
 const admin = new pg.Client({ connectionString: ADMIN_URL })
+
+/** The test database, as the admin. */
+function dbUrl() {
+  const url = new URL(ADMIN_URL)
+  url.pathname = `/${pgDatabase}`
+  return url.toString()
+}
 let db: pg.Client
 
 before(async () => {
@@ -241,9 +257,7 @@ before(async () => {
   // the vector extension once: it is not a trusted extension.
   await admin.query(`create role ${pgRole} login password '${PG_PASSWORD}'`)
   await admin.query(`create database ${pgDatabase} owner ${pgRole}`)
-  const url = new URL(ADMIN_URL)
-  url.pathname = `/${pgDatabase}`
-  db = new pg.Client({ connectionString: url.toString() })
+  db = new pg.Client({ connectionString: dbUrl() })
   await db.connect()
   await db.query("create extension vector")
 })
@@ -411,7 +425,10 @@ describe("scheduler", () => {
     )
     const { id } = await postDocument(api, "an old embedding")
     await ready(api, id)
-    await db.query("update documents set embedding_model = 'old-model' where id = $1", [id])
+    await db.query(
+      "update documents set embedding_model = 'old-model', created_at = now() - interval '1 hour' where id = $1",
+      [id],
+    )
     await db.query("delete from scheduler_runs")
 
     const started = Date.now()
@@ -445,6 +462,94 @@ describe("scheduler", () => {
       for (const s of schedulers) assert.ok(s.lines.includes("scheduler interval_seconds=2"))
     } finally {
       await Promise.all([...schedulers, worker, indexer, api].map(stopService))
+    }
+  })
+})
+
+describe("scheduler resend", () => {
+  before(async () => {
+    // The schema, as every service creates it at start (as its own role), before the first run.
+    const pool = new pg.Pool({
+      host: "127.0.0.1",
+      port: Number(new URL(ADMIN_URL).port),
+      database: pgDatabase,
+      user: pgRole,
+      password: PG_PASSWORD,
+    })
+    await migrate(pool)
+    await pool.end()
+  })
+
+  test("runs inside the resend timeout send a document once, and stamp it", async () => {
+    // No worker: the document stays queued, as with a model that is down.
+    const { rows } = await db.query(
+      "insert into documents (text, created_at) values ('waiting for the model', now() - interval '1 hour') returning id",
+    )
+    const id = rows[0].id
+    await db.query("delete from scheduler_runs")
+    const scheduler = await startService("scheduler", { SCHEDULER_INTERVAL_SECONDS: "2" })
+    try {
+      const runs = await eventually("three scheduler runs", async () => {
+        const { rows } = await db.query("select requeued from scheduler_runs order by id")
+        return rows.length >= 3 ? rows.map(r => r.requeued) : undefined
+      })
+      assert.deepEqual(runs.slice(0, 3), [1, 0, 0], "sent once, not once a run")
+      const row = (
+        await db.query(
+          "select status, requeued_at > now() - interval '1 minute' as stamped from documents where id = $1",
+          [id],
+        )
+      ).rows[0]
+      assert.deepEqual(row, { status: "queued", stamped: true })
+    } finally {
+      await stopService(scheduler)
+    }
+    // The one message sent reaches a worker and finishes the document.
+    const [worker, indexer] = await Promise.all(["worker", "indexer"].map(n => startService(n)))
+    try {
+      await eventually("the resent document embedded", async () => {
+        const row = await documentRow(id)
+        return row.status === "ready" ? row : undefined
+      })
+    } finally {
+      await Promise.all([worker, indexer].map(stopService))
+    }
+  })
+})
+
+describe("rabbitmq restarts", () => {
+  test("a restart while the worker waits on the model: the worker keeps running and the document finishes", async () => {
+    const [api, worker, indexer] = await Promise.all(
+      ["api", "worker", "indexer"].map(name => startService(name)),
+    )
+    let release = () => {}
+    model.hold = new Promise(resolve => {
+      release = resolve
+    })
+    try {
+      const { id } = await postDocument(api, "survives a broker restart")
+      await logLine(worker, new RegExp(`^worker document=${id} calling the model$`))
+      await promisify(execFile)("docker", ["restart", RABBITMQ_CONTAINER])
+      await logLine(worker, /^rabbitmq connection closed; reconnecting$/)
+      // The model answers after the worker's channel is gone: the ack has nowhere to go.
+      await Promise.all([api, worker, indexer].map(s => waitHealthy(s, 60_000)))
+      model.hold = undefined
+      release()
+      await logLine(
+        worker,
+        /^acme.worker: key=document.created done, but the channel closed before the ack$/,
+      )
+      const document = await ready(api, id)
+      assert.match(document.answer, /survives a broker restart/)
+      assert.deepEqual(worker.exits, [])
+      assert.deepEqual(
+        [api, worker, indexer].map(s => s.exits),
+        [[], [], []],
+      )
+    } finally {
+      model.hold = undefined
+      release()
+      await Promise.all([api, worker, indexer].map(stopService))
     }
   })
 })
@@ -591,8 +696,59 @@ describe("web", () => {
       headers: { cookie },
     })
     assert.equal(out.status, 302)
+    assert.equal(
+      out.headers.get("set-cookie"),
+      "acme_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+      "cleared with the attributes it was set with",
+    )
     const afterLogout = await fetch(`${publicUrl}/`, { redirect: "manual", headers: { cookie } })
     assert.equal(afterLogout.status, 302, "the session is gone after sign-out")
+  })
+
+  test("behind https, the session cookie is Secure when set and cleared; Dex never sees it", async () => {
+    const seen: (string | undefined)[] = []
+    const echo = createHttpServer((req, res) => {
+      seen.push(req.headers.cookie)
+      res.end("dex")
+    })
+    echo.listen(0, "127.0.0.1")
+    await once(echo, "listening")
+    const address = echo.address()
+    assert.ok(address && typeof address === "object")
+    const secureWeb = await startService("web", {
+      PUBLIC_URL: "https://acme.example.com",
+      API_URL: api.url,
+      IDENTITY_URL: `http://127.0.0.1:${address.port}`,
+      OIDC_CLIENT_ID: "acme-web",
+      OIDC_CLIENT_SECRET: "client-test",
+    })
+    try {
+      const id = randomBytes(32).toString("base64url")
+      const session = `acme_session=${id}`
+      for (const cookie of [`theme=dark; ${session}; lang=en`, session]) {
+        const res = await fetch(`${secureWeb.url}/dex/auth`, { headers: { cookie } })
+        assert.equal(await res.text(), "dex")
+      }
+      assert.deepEqual(seen, ["theme=dark; lang=en", undefined])
+
+      // A session as sign-in stores it, so sign-out has one to end.
+      const valkey = new Redis({ port: Number(VALKEY_PORT), password: "valkey-test" })
+      await valkey.set(`acme:session:${id}`, JSON.stringify({ user: "test@acme.example" }))
+      valkey.disconnect()
+      const out = await fetch(`${secureWeb.url}/logout`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { cookie: session },
+      })
+      assert.equal(out.status, 302)
+      assert.equal(
+        out.headers.get("set-cookie"),
+        "acme_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure",
+      )
+    } finally {
+      await stopService(secureWeb)
+      echo.close()
+    }
   })
 
   test("a wrong password stays on Dex's login page and gets no session", async () => {

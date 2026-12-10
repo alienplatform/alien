@@ -10,7 +10,7 @@ import {
   verify,
 } from "node:crypto"
 import { request as httpRequest } from "node:http"
-import { connectRedis } from "./lib/cache.ts"
+import { connectValkey } from "./lib/cache.ts"
 import {
   env,
   HttpError,
@@ -33,11 +33,11 @@ const COOKIE = "acme_session"
 const SESSION_SECONDS = 8 * 3600
 const SECURE = PUBLIC_URL.startsWith("https://")
 
-let redis: Awaited<ReturnType<typeof connectRedis>> | undefined
+let valkey: Awaited<ReturnType<typeof connectValkey>> | undefined
 
 function cache() {
-  if (redis?.status !== "ready") throw new HttpError(503, "redis not connected")
-  return redis
+  if (valkey?.status !== "ready") throw new HttpError(503, "valkey not connected")
+  return valkey
 }
 
 function base64url(data: Buffer) {
@@ -54,6 +54,20 @@ function cookie(req: Request["req"], name: string) {
     if (key === name) return value.join("=")
   }
   return undefined
+}
+
+/** The session cookie's attributes; sign-out clears it with the same ones. */
+function sessionCookie(value: string, maxAge: number) {
+  return `${COOKIE}=${value}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${SECURE ? "; Secure" : ""}`
+}
+
+/** The request's Cookie header without the session cookie, which is the web's alone. */
+function cookiesWithout(header: string | undefined, name: string) {
+  const kept = (header ?? "")
+    .split(";")
+    .map(part => part.trim())
+    .filter(part => part && part.split("=")[0] !== name)
+  return kept.length > 0 ? kept.join("; ") : undefined
 }
 
 function redirect(res: Request["res"], location: string, headers: Record<string, string> = {}) {
@@ -160,8 +174,7 @@ async function callback({ res, url }: Request) {
   const user = claims.email ?? claims.name ?? claims.sub
   await cache().set(`acme:session:${session}`, JSON.stringify({ user }), "EX", SESSION_SECONDS)
   log("info", `web signed in user=${JSON.stringify(user)}`)
-  const flags = `HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_SECONDS}${SECURE ? "; Secure" : ""}`
-  redirect(res, "/", { "set-cookie": `${COOKIE}=${session}; ${flags}` })
+  redirect(res, "/", { "set-cookie": sessionCookie(session, SESSION_SECONDS) })
 }
 
 async function signedInUser(req: Request["req"]) {
@@ -216,8 +229,12 @@ async function form(req: Request["req"]) {
   return new URLSearchParams(await readBody(req))
 }
 
-/** Serves /dex/* from Dex inside the cluster, unchanged. */
+/** Serves /dex/* from Dex inside the cluster, unchanged but for the web's session cookie. */
 function proxyToDex({ req, res, url }: Request) {
+  const headers = { ...req.headers, host: IDENTITY_URL.host }
+  const cookies = cookiesWithout(req.headers.cookie, COOKIE)
+  if (cookies) headers.cookie = cookies
+  else delete headers.cookie
   return new Promise<void>((resolve, reject) => {
     const upstream = httpRequest(
       {
@@ -225,7 +242,7 @@ function proxyToDex({ req, res, url }: Request) {
         port: IDENTITY_URL.port || 80,
         method: req.method,
         path: url.pathname + url.search,
-        headers: { ...req.headers, host: IDENTITY_URL.host },
+        headers,
         timeout: 10_000,
       },
       upstreamRes => {
@@ -286,22 +303,22 @@ async function handle(request: Request) {
   if (url.pathname === "/logout" && method === "POST") {
     const session = cookie(req, COOKIE)
     if (session) await cache().del(`acme:session:${session}`)
-    return redirect(res, "/login", { "set-cookie": `${COOKIE}=; Path=/; Max-Age=0` })
+    return redirect(res, "/login", { "set-cookie": sessionCookie("", 0) })
   }
   throw new HttpError(404, "not found")
 }
 
 const server = serve("web", {
   health: async () => {
-    if (redis?.status !== "ready") throw new Error("redis not connected")
+    if (valkey?.status !== "ready") throw new Error("valkey not connected")
   },
   handle,
 })
 
 onShutdown(server, async () => {
-  redis?.disconnect()
+  valkey?.disconnect()
 })
 
 start(async () => {
-  redis = await connectRedis()
+  valkey = await connectValkey()
 })
