@@ -4,3 +4,7 @@ description: Acme's api and its Postgres database.
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
+dependencies:
+  - name: acme-operator
+    version: 0.1.0
+    repository: oci://deploy.acme.com/charts

@@ -3,7 +3,7 @@ images:
   api: ""
 
 # Secrets for pulling the images from a private registry, used by every pod.
-imagePullSecrets: []
+imagePullSecrets: [{name: acme-pull}]
 
 api:
   replicas: 1

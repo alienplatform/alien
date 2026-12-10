@@ -1,0 +1,14 @@
+version: 1
+name: acme
+cli: acmectl
+templates:
+  helm: ./chart
+images: {}
+operations:
+  reindex-repo:
+    description: Re-index one repository
+    risk: change
+    input:
+      repo_id: string
+    http: POST api:8080/internal/reindex
+    body: { repoId: "{{ repo_id }}" }
