@@ -2,6 +2,9 @@
 // promise for every workload. Run by ../test-chart.sh; needs helm.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { test } from "node:test"
 import { parseAllDocuments } from "yaml"
 
@@ -12,7 +15,11 @@ const OURS = ["api", "web", "worker", "indexer", "scheduler", "model"]
 type K8s = any
 
 function render(...args: string[]): K8s[] {
-  const out = execFileSync("helm", ["template", "acme", CHART, ...args], { encoding: "utf8" })
+  return renderChart(CHART, ...args)
+}
+
+function renderChart(chart: string, ...args: string[]): K8s[] {
+  const out = execFileSync("helm", ["template", "acme", chart, ...args], { encoding: "utf8" })
   return parseAllDocuments(out)
     .map(d => d.toJS())
     .filter(Boolean)
@@ -397,4 +404,48 @@ test("the scheduler's interval is at least 10 seconds", () => {
     /scheduler.intervalSeconds must be at least 10/,
   )
   render(...BASE, "--set", "localModel.enabled=true", "--set", "scheduler.intervalSeconds=10")
+})
+
+// Pod templates by workload: a change to one restarts that workload's pods.
+function podTemplates(objects: K8s[]): Record<string, K8s> {
+  return Object.fromEntries(
+    workloads(objects).map(w => [`${w.kind}/${w.metadata.name}`, w.spec.template]),
+  )
+}
+
+test("a new chart version restarts no pod: the chart at 0.1.0 and 0.2.0 renders the same pod templates", () => {
+  const dir = mkdtempSync(join(tmpdir(), "acme-chart-"))
+  try {
+    const charts = ["0.1.0", "0.2.0"].map(version => {
+      const out = execFileSync(
+        "helm",
+        ["package", CHART, "--version", version, "--app-version", version, "--destination", dir],
+        { encoding: "utf8" },
+      )
+      return out.trim().split(" ").pop() as string
+    })
+    const [older, newer] = charts.map(chart =>
+      podTemplates(renderChart(chart, ...BASE, "--set", "localModel.enabled=true")),
+    )
+    assert.ok(Object.keys(older).length >= 10)
+    assert.deepEqual(newer, older)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("a new digest for one image changes only that workload's pod template", () => {
+  const digest = `sha256:${"b".repeat(64)}`
+  const before = podTemplates(render(...BASE, "--set", "localModel.enabled=true"))
+  const after = podTemplates(
+    render(...BASE, "--set", "localModel.enabled=true", "--set", `images.api.digest=${digest}`),
+  )
+  const changed = Object.keys(before).filter(
+    name => JSON.stringify(before[name]) !== JSON.stringify(after[name]),
+  )
+  assert.deepEqual(changed, ["Deployment/acme-api"])
+  assert.equal(
+    after["Deployment/acme-api"].spec.containers[0].image,
+    `registry.example.com/acme/api@${digest}`,
+  )
 })
