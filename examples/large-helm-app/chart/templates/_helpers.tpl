@@ -1,0 +1,326 @@
+{{- define "acme.labels" -}}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{ include "acme.selectorLabels" . }}
+{{- with .Values.global.labels }}
+{{ toYaml . }}
+{{- end }}
+{{- end }}
+
+{{- define "acme.selectorLabels" -}}
+app.kubernetes.io/name: {{ .Chart.Name }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{/* metadata.labels of an object: ctx = root, component = name. */}}
+{{- define "acme.componentLabels" -}}
+{{ include "acme.labels" .ctx }}
+app.kubernetes.io/component: {{ .component }}
+{{- end }}
+
+{{/* metadata.labels of a volume claim template: as componentLabels, without the chart's version. */}}
+{{- define "acme.claimLabels" -}}
+{{ include "acme.selectorLabels" .ctx }}
+app.kubernetes.io/component: {{ .component }}
+{{- with .ctx.Values.global.labels }}
+{{ toYaml . }}
+{{- end }}
+{{- end }}
+
+{{- define "acme.name" -}}
+{{ .ctx.Release.Name }}-{{ .component }}
+{{- end }}
+
+{{/*
+An image reference: global.imageRegistry replaces the registry of every image.
+Acme's own: (dict "ctx" $ "name" "api"); third party: (dict "ctx" $ "image" .Values.images.valkey).
+*/}}
+{{- define "acme.image" -}}
+{{- $g := .ctx.Values.global -}}
+{{- if .image -}}
+{{- $registry := $g.imageRegistry | default .image.registry -}}
+{{- printf "%s/%s:%s@%s" $registry .image.repository .image.tag .image.digest -}}
+{{- else -}}
+{{- $i := .ctx.Values.images -}}
+{{- $registry := $g.imageRegistry | default $i.registry | required "images.registry (or global.imageRegistry) must be set to where Acme's images are" -}}
+{{- $ref := printf "%s/acme/%s:%s" $registry .name ($i.tag | toString | required "images.tag must be set to the tag of Acme's images") -}}
+{{- with get ($i.digests | default dict) .name -}}
+{{- $ref = printf "%s@%s" $ref . -}}
+{{- end -}}
+{{- $ref -}}
+{{- end -}}
+{{- end }}
+
+{{/* The pod-level settings every pod shares: pull secrets and the security context. */}}
+{{- define "acme.podSpec" -}}
+{{- with .ctx.Values.imagePullSecrets }}
+imagePullSecrets:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+automountServiceAccountToken: false
+securityContext:
+  {{- $base := dict "runAsNonRoot" true "seccompProfile" (dict "type" "RuntimeDefault") }}
+  {{- if not .ctx.Values.openshift.enabled }}
+  {{- $base = merge $base (.user | default dict) }}
+  {{- end }}
+  {{- toYaml (mergeOverwrite $base (deepCopy .ctx.Values.global.podSecurityContext)) | nindent 2 }}
+{{- end }}
+
+{{/* Pod annotations: global.annotations, plus checksums of what the pod reads at start. */}}
+{{- define "acme.podAnnotations" -}}
+{{- $a := deepCopy (.ctx.Values.global.annotations | default dict) -}}
+{{- with .ctx.Values.global.caBundle }}
+{{- $_ := set $a "checksum/ca-bundle" (sha256sum .) -}}
+{{- end }}
+{{- range $k, $v := (.extra | default dict) }}
+{{- $_ := set $a $k $v -}}
+{{- end }}
+{{- with $a }}
+annotations:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end }}
+
+{{- define "acme.containerSecurityContext" -}}
+allowPrivilegeEscalation: false
+readOnlyRootFilesystem: {{ .readOnly | default false }}
+capabilities:
+  drop: ["ALL"]
+{{- end }}
+
+{{/* NO_PROXY: the chart's own services and the cluster, then global.proxy.noProxy. */}}
+{{- define "acme.noProxy" -}}
+{{- $r := .Release.Name -}}
+{{- $own := list "localhost" "127.0.0.1" ".svc" ".cluster.local" -}}
+{{- range list "api" "web" "identity" "model" "postgres" "rabbitmq" "valkey" -}}
+{{- $own = append $own (printf "%s-%s" $r .) -}}
+{{- end -}}
+{{- with .Values.global.proxy.noProxy -}}
+{{- $own = append $own . -}}
+{{- end -}}
+{{- join "," $own -}}
+{{- end }}
+
+{{/* Environment every container gets: the proxy and the CA bundle. */}}
+{{- define "acme.globalEnv" -}}
+{{- $p := .Values.global.proxy -}}
+{{- if or $p.http $p.https }}
+- name: HTTP_PROXY
+  value: {{ $p.http | quote }}
+- name: http_proxy
+  value: {{ $p.http | quote }}
+- name: HTTPS_PROXY
+  value: {{ $p.https | quote }}
+- name: https_proxy
+  value: {{ $p.https | quote }}
+- name: NO_PROXY
+  value: {{ include "acme.noProxy" . | quote }}
+- name: no_proxy
+  value: {{ include "acme.noProxy" . | quote }}
+# Node's fetch reads the proxy variables only with this set.
+- name: NODE_USE_ENV_PROXY
+  value: "1"
+{{- end }}
+{{- if .Values.global.caBundle }}
+- name: NODE_EXTRA_CA_CERTS
+  value: /etc/acme/ca/ca.crt
+# Go (Dex) reads every file in these directories, the system's and the bundle's.
+- name: SSL_CERT_DIR
+  value: /etc/ssl/certs:/etc/acme/ca
+{{- end }}
+{{- end }}
+
+{{- define "acme.caVolumeMount" -}}
+{{- if .Values.global.caBundle }}
+- name: ca-bundle
+  mountPath: /etc/acme/ca
+  readOnly: true
+{{- end }}
+{{- end }}
+
+{{- define "acme.caVolume" -}}
+{{- if .Values.global.caBundle }}
+- name: ca-bundle
+  configMap:
+    name: {{ .Release.Name }}-ca-bundle
+{{- end }}
+{{- end }}
+
+{{/* Secret names: the vendor's own (existingSecret) or the generated one. */}}
+{{- define "acme.secretName" -}}
+{{- $v := get .ctx.Values .component -}}
+{{- $v.existingSecret | default (printf "%s-%s" .ctx.Release.Name .component) -}}
+{{- end }}
+
+{{/*
+A generated password Secret, kept on uninstall and read back on upgrade. ctx, component, keys:
+a dict of key -> length of a random value.
+*/}}
+{{- define "acme.generatedSecret" -}}
+{{- $name := printf "%s-%s" .ctx.Release.Name .component -}}
+{{- $existing := lookup "v1" "Secret" .ctx.Release.Namespace $name -}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "acme.componentLabels" . | nindent 4 }}
+  annotations:
+    # Uninstall keeps it: the data it opens is kept too.
+    helm.sh/resource-policy: keep
+type: Opaque
+data:
+  {{- range $key, $length := .keys }}
+  {{- if and $existing (hasKey $existing.data $key) }}
+  {{ $key }}: {{ index $existing.data $key }}
+  {{- else }}
+  {{ $key }}: {{ randAlphaNum $length | b64enc }}
+  {{- end }}
+  {{- end }}
+{{- end }}
+
+{{/* Connection settings: in the chart or external. */}}
+{{- define "acme.postgresEnv" -}}
+{{- $e := .Values.postgres.external -}}
+- name: PGHOST
+  value: {{ $e.host | default (printf "%s-postgres" .Release.Name) | quote }}
+- name: PGPORT
+  value: {{ $e.port | quote }}
+- name: PGDATABASE
+  value: {{ $e.database | quote }}
+- name: PGUSER
+  value: {{ $e.user | quote }}
+{{- with $e.sslmode }}
+- name: PGSSLMODE
+  value: {{ . | quote }}
+{{- end }}
+# Not in a URL: a password with URL characters (@ / # %) would break it.
+- name: PGPASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "acme.secretName" (dict "ctx" . "component" "postgres") }}
+      key: password
+{{- end }}
+
+{{- define "acme.rabbitmqEnv" -}}
+{{- $e := .Values.rabbitmq.external -}}
+- name: RABBITMQ_HOST
+  value: {{ $e.host | default (printf "%s-rabbitmq" .Release.Name) | quote }}
+- name: RABBITMQ_PORT
+  value: {{ $e.port | quote }}
+- name: RABBITMQ_USER
+  value: {{ $e.user | quote }}
+- name: RABBITMQ_VHOST
+  value: {{ $e.vhost | quote }}
+- name: RABBITMQ_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "acme.secretName" (dict "ctx" . "component" "rabbitmq") }}
+      key: password
+{{- end }}
+
+{{- define "acme.valkeyEnv" -}}
+{{- $e := .Values.valkey.external -}}
+- name: VALKEY_HOST
+  value: {{ $e.host | default (printf "%s-valkey" .Release.Name) | quote }}
+- name: VALKEY_PORT
+  value: {{ $e.port | quote }}
+- name: VALKEY_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "acme.secretName" (dict "ctx" . "component" "valkey") }}
+      key: password
+- name: VALKEY_KEY_PREFIX
+  value: {{ printf "%s/%s:" .Release.Namespace .Release.Name | quote }}
+{{- end }}
+
+{{- define "acme.modelEnv" -}}
+{{- if .Values.localModel.enabled }}
+- name: MODEL_URL
+  value: http://{{ .Release.Name }}-model:8080/v1
+- name: MODEL_EMBEDDINGS_URL
+  value: http://{{ .Release.Name }}-model:8081/v1
+- name: MODEL_CHAT_MODEL
+  value: qwen2.5-0.5b-instruct
+- name: MODEL_EMBEDDING_MODEL
+  value: bge-small-en-v1.5
+{{- else }}
+- name: MODEL_URL
+  value: {{ .Values.model.url | required "model.url must be set, or localModel.enabled=true" | quote }}
+- name: MODEL_EMBEDDINGS_URL
+  value: {{ .Values.model.embeddingsUrl | quote }}
+- name: MODEL_CHAT_MODEL
+  value: {{ .Values.model.chatModel | quote }}
+- name: MODEL_EMBEDDING_MODEL
+  value: {{ .Values.model.embeddingModel | quote }}
+{{- with .Values.model.existingSecret }}
+- name: MODEL_API_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ . }}
+      key: apiKey
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+One of Acme's five services as a Deployment: ctx, component, replicas, env (rendered YAML list).
+*/}}
+{{- define "acme.service" -}}
+{{- $ctx := .ctx -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "acme.name" . }}
+  labels:
+    {{- include "acme.componentLabels" . | nindent 4 }}
+spec:
+  replicas: {{ .replicas }}
+  # One new pod at a time, and an old one goes only once the new one is ready.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "acme.selectorLabels" $ctx | nindent 6 }}
+      app.kubernetes.io/component: {{ .component }}
+  template:
+    metadata:
+      labels:
+        {{- include "acme.componentLabels" . | nindent 8 }}
+      {{- include "acme.podAnnotations" (dict "ctx" $ctx) | nindent 6 }}
+    spec:
+      {{- include "acme.podSpec" (dict "ctx" $ctx) | nindent 6 }}
+      containers:
+        - name: {{ .component }}
+          image: {{ include "acme.image" (dict "ctx" $ctx "name" .component) }}
+          securityContext:
+            {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: PORT
+              value: "8080"
+            - name: LOG_LEVEL
+              value: {{ $ctx.Values.logLevel | quote }}
+            {{- include "acme.globalEnv" $ctx | nindent 12 }}
+            {{- .env | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          resources:
+            {{- toYaml $ctx.Values.resources | nindent 12 }}
+          {{- with include "acme.caVolumeMount" $ctx }}
+          volumeMounts:
+            {{- . | nindent 12 }}
+          {{- end }}
+      {{- with include "acme.caVolume" $ctx }}
+      volumes:
+        {{- . | nindent 8 }}
+      {{- end }}
+{{- end }}

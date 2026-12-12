@@ -1,0 +1,53 @@
+{{- if .Values.networkPolicy.enabled }}
+{{/*
+Each pod takes connections only from the chart's pods that use it; the api has no sign-in of its
+own, so only the web reaches it. The web takes them from anywhere: it is the entry (Ingress, Route,
+port-forward). worker, indexer and scheduler serve only their probes, which come from the node.
+*/}}
+{{- $clients := dict
+  "api" (list "web")
+  "identity" (list "web")
+  "worker" list
+  "indexer" list
+  "scheduler" list
+}}
+{{- if not .Values.postgres.external.host }}
+{{- $_ := set $clients "postgres" (list "api" "indexer" "scheduler") }}
+{{- end }}
+{{- if not .Values.rabbitmq.external.host }}
+{{- $_ := set $clients "rabbitmq" (list "api" "worker" "indexer" "scheduler") }}
+{{- end }}
+{{- if not .Values.valkey.external.host }}
+{{- $_ := set $clients "valkey" (list "web" "scheduler") }}
+{{- end }}
+{{- if .Values.localModel.enabled }}
+{{- $_ := set $clients "model" (list "api" "worker") }}
+{{- end }}
+{{- range $component, $from := $clients }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $.Release.Name }}-{{ $component }}
+  labels:
+    {{- include "acme.componentLabels" (dict "ctx" $ "component" $component) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "acme.selectorLabels" $ | nindent 6 }}
+      app.kubernetes.io/component: {{ $component }}
+  policyTypes: ["Ingress"]
+  {{- if $from }}
+  ingress:
+    - from:
+        {{- range $from }}
+        - podSelector:
+            matchLabels:
+              {{- include "acme.selectorLabels" $ | nindent 14 }}
+              app.kubernetes.io/component: {{ . }}
+        {{- end }}
+  {{- else }}
+  ingress: []
+  {{- end }}
+{{- end }}
+{{- end }}
