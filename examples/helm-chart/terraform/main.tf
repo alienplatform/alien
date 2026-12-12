@@ -22,7 +22,15 @@ data "kubernetes_secret_v1" "pull" {
   }
 }
 
+data "kubernetes_service_v1" "api" {
+  metadata {
+    name      = "${var.chart}-api"
+    namespace = var.namespace
+  }
+}
+
 locals {
+  api  = data.kubernetes_service_v1.api.metadata[0]
   host = split("/", var.registry)[0]
   pull = try(jsondecode(data.kubernetes_secret_v1.pull.data[".dockerconfigjson"]).auths[local.host], null)
 }
@@ -45,6 +53,9 @@ resource "helm_release" "acme" {
   repository       = "oci://${var.registry}/charts"
   chart            = var.chart
 
+  # The Service has no UID before install. State can lag an operator upgrade.
+  version = local.api.uid == "" ? null : trimprefix(local.api.labels["helm.sh/chart"], "${var.chart}-")
+
   set = concat(
     [{ name = "api.logLevel", value = var.log_level }],
     var.ca_bundle == null ? [] : [{ name = "global.caBundle", value = file(var.ca_bundle) }],
@@ -52,8 +63,4 @@ resource "helm_release" "acme" {
   set_sensitive = [
     { name = "${var.chart}-operator.enrollment.code", value = var.setup_code },
   ]
-
-  lifecycle {
-    ignore_changes = [version]
-  }
 }

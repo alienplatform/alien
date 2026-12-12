@@ -17,10 +17,11 @@ chart      = "acme"
 namespace  = "globex"
 ```
 
-Check the kubeconfig's current context. Helm installs the newest chart on
-the first apply. The operator manages versions after that. For a private
-CA, set `ca_bundle` to its PEM file path and make sure Terraform and the cluster
-trust the registry certificate.
+Check the kubeconfig's current context. Give Terraform permission to read
+the `acme-api` Service and `acme-pull` Secret in the release namespace.
+Helm installs the newest chart on the first apply. The operator manages
+versions after that. For a private CA, set `ca_bundle` to its PEM file path
+and make sure Terraform and the cluster trust the registry certificate.
 
 Run these commands in Bash. Paste the value of `acme-operator.enrollment.code`
 from the setup command at the hidden prompt. Keep that same input for later runs,
@@ -32,12 +33,21 @@ read -rsp 'Setup code: ' TF_VAR_setup_code
 echo
 export TF_VAR_setup_code
 terraform apply
-terraform apply
-terraform plan -detailed-exitcode
 ```
 
-The second apply should change nothing. A clean plan exits with 0. Check
-that the API and Postgres pods are ready with `kubectl get pods -n globex`.
+Check that the API and Postgres pods are ready with `kubectl get pods -n globex`.
+
+Run `terraform apply` again. Nothing should change.
+
+```bash
+terraform apply
+```
+
+A clean plan exits with 0.
+
+```bash
+terraform plan -detailed-exitcode
+```
 
 Protect state, backups, saved plans and access to Kubernetes Secrets.
 Terraform stores the setup code and reads the pull credential into state.
@@ -47,7 +57,11 @@ it in normal output. Keep these files and credentials out of Git.
 ## Change a value
 
 After the operator finishes an update, run `terraform plan` again. Expect
-no changes. Terraform ignores changes to the chart version.
+no changes. The `helm.sh/chart` label on the `acme-api` Service tells Terraform
+which version to use for edits, even when the registry has a newer chart or
+state still lists an older one. If the operator updates the release after you save a
+plan, make a new plan before applying it.
+
 To change the API log level, add `log_level = "debug"`
 to `terraform.tfvars` and run the plan and apply commands.
 
@@ -58,13 +72,8 @@ terraform apply
 
 The Helm provider signs in and downloads the chart even for a plan. It uses
 the setup code until the operator creates `acme-pull` in the release namespace.
-Give Terraform permission to read that Secret. The operator renews its pull
-token. If the operator is down for over an hour, the token expires and plans
+If the operator is down for over an hour, the pull token expires and plans
 fail until the operator returns and renews it.
-
-Terraform supplies its own values on upgrade. Acme ships the operator's image
-digests and other settings as chart defaults. An override supplied only by the
-operator can be lost if the chart defaults differ.
 
 ## Destroy
 
