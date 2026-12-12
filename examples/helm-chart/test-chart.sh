@@ -24,4 +24,13 @@ if grep -q '^kind: Secret$' <<<"$own"; then fail "renders a Secret with existing
 [ "$(grep -c 'secretKeyRef:' <<<"$own")" = 2 ] || fail "expected two secretKeyRefs"
 [ "$(grep -A1 'secretKeyRef:' <<<"$own" | grep -c 'name: x$')" = 2 ] || fail "pods do not read x"
 
+# Helm saves a dependency as a .tgz in charts/ and must then read it: `alien init` adds one.
+copy=$(mktemp -d)
+trap 'rm -rf "$copy"' EXIT
+cp -R chart "$copy/chart"
+helm create "$copy/dep" >/dev/null
+helm package "$copy/dep" --destination "$copy/chart/charts" >/dev/null
+printf 'dependencies:\n  - name: dep\n    version: 0.1.0\n    repository: https://charts.example.com\n' >>"$copy/chart/Chart.yaml"
+helm template acme "$copy/chart" --set images.api=acme/api:1 >/dev/null || fail "does not read a packed dependency"
+
 echo "chart ok"
