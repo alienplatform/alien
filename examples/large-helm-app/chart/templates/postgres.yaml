@@ -32,14 +32,14 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "acme.componentLabels" $c | nindent 8 }}
+        {{- include "acme.stableLabels" $c | nindent 8 }}
       {{- include "acme.podAnnotations" $c | nindent 6 }}
     spec:
       # The image's postgres user; fsGroup lets it own the volume. On OpenShift the cluster picks both.
       {{- include "acme.podSpec" (dict "ctx" . "user" (dict "runAsUser" 999 "runAsGroup" 999 "fsGroup" 999)) | nindent 6 }}
       containers:
         - name: postgres
-          image: {{ include "acme.image" (dict "ctx" . "image" .Values.images.postgres) }}
+          image: {{ include "acme.image" (dict "ctx" . "name" "postgres") }}
           securityContext:
             {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}
           ports:
@@ -84,7 +84,7 @@ spec:
     - metadata:
         name: data
         labels:
-          {{- include "acme.claimLabels" $c | nindent 10 }}
+          {{- include "acme.stableLabels" $c | nindent 10 }}
         {{- with .Values.global.annotations }}
         annotations:
           {{- toYaml . | nindent 10 }}

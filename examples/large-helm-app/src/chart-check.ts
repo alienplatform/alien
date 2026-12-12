@@ -2,15 +2,20 @@
 // promise for every workload. Run by ../test-chart.sh; needs helm.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
 import { parseAllDocuments } from "yaml"
 
 const CHART = new URL("../chart", import.meta.url).pathname
-const BASE = ["--set", "images.registry=registry.example.com", "--set", "images.tag=1"]
 const OURS = ["api", "web", "worker", "indexer", "scheduler", "model"]
+const BASE = OURS.flatMap(name => [
+  "--set",
+  `images.${name}.registry=registry.example.com`,
+  "--set",
+  `images.${name}.tag=1`,
+])
 
 type K8s = any
 
@@ -34,11 +39,14 @@ function renderFails(...args: string[]): string {
   throw new Error(`rendered with ${args.join(" ")}`)
 }
 
+// Every kind that runs pods; a CronJob's pod template is one level deeper.
 const workloads = (objects: K8s[]) =>
-  objects.filter(o => ["Deployment", "StatefulSet"].includes(o.kind))
-const containers = (w: K8s): K8s[] => w.spec.template.spec.containers
+  objects.filter(o => ["Deployment", "StatefulSet", "Job", "CronJob"].includes(o.kind))
+const template = (w: K8s): K8s =>
+  w.kind === "CronJob" ? w.spec.jobTemplate.spec.template : w.spec.template
+const containers = (w: K8s): K8s[] => template(w).spec.containers
 
-test("renders with the in-chart model, and refuses to render without images or a model", () => {
+test("renders with the in-chart model, and refuses to render without a model", () => {
   const objects = render(...BASE, "--set", "localModel.enabled=true")
   assert.deepEqual(
     workloads(objects)
@@ -57,11 +65,6 @@ test("renders with the in-chart model, and refuses to render without images or a
       "acme-worker",
     ],
   )
-  assert.match(renderFails("--set", "localModel.enabled=true"), /images.registry/)
-  assert.match(
-    renderFails("--set", "localModel.enabled=true", "--set", "images.registry=r"),
-    /images.tag/,
-  )
   assert.match(renderFails(...BASE), /model.url must be set, or localModel.enabled=true/)
 })
 
@@ -78,7 +81,7 @@ test("no cluster-scoped objects", () => {
 
 test("every pod meets Pod Security restricted, and Acme's containers have read-only roots", () => {
   for (const w of workloads(render(...BASE, "--set", "localModel.enabled=true"))) {
-    const pod = w.spec.template.spec
+    const pod = template(w).spec
     assert.equal(pod.securityContext.runAsNonRoot, true, w.metadata.name)
     assert.equal(pod.securityContext.seccompProfile.type, "RuntimeDefault", w.metadata.name)
     assert.deepEqual(pod.imagePullSecrets, undefined, w.metadata.name)
@@ -105,7 +108,7 @@ test("openshift.enabled leaves every pod's user and group to the cluster", () =>
     "openshift.enabled=true",
   )
   for (const w of workloads(objects)) {
-    const sc = w.spec.template.spec.securityContext
+    const sc = template(w).spec.securityContext
     assert.deepEqual(
       [sc.runAsUser, sc.runAsGroup, sc.fsGroup],
       [undefined, undefined, undefined],
@@ -172,9 +175,9 @@ test("global settings reach every workload and every container", () => {
     assert.equal(claim.labels["helm.sh/chart"], undefined, `${name}'s claim`)
   }
   for (const w of workloads(objects)) {
-    const pod = w.spec.template.spec
-    assert.equal(w.spec.template.metadata.labels.team, "docs", w.metadata.name)
-    assert.equal(w.spec.template.metadata.annotations.owner, "platform", w.metadata.name)
+    const pod = template(w).spec
+    assert.equal(template(w).metadata.labels.team, "docs", w.metadata.name)
+    assert.equal(template(w).metadata.annotations.owner, "platform", w.metadata.name)
     assert.equal(pod.securityContext.fsGroupChangePolicy, "OnRootMismatch", w.metadata.name)
     assert.deepEqual(pod.imagePullSecrets, [{ name: "acme-pull" }], w.metadata.name)
     assert.ok(
@@ -201,26 +204,90 @@ test("global settings reach every workload and every container", () => {
   }
   assert.equal(images.length, 11)
   for (const image of images) assert.match(image, /^mirror\.example\.com:5000\//)
-  // Third-party images keep their repository path, tag and digest.
+  // Every image keeps its repository path and its digest or tag.
   assert.ok(
     images.includes(
-      "mirror.example.com:5000/valkey/valkey:8-alpine@sha256:bed06242130285d540e3ab29a3a4128b72a05aeef0753d89320d5c1bd9a3998f",
+      "mirror.example.com:5000/valkey/valkey@sha256:bed06242130285d540e3ab29a3a4128b72a05aeef0753d89320d5c1bd9a3998f",
     ),
   )
+  assert.ok(images.includes("mirror.example.com:5000/acme/api:1"))
   assert.equal(objects.find(o => o.kind === "ConfigMap").data["ca.crt"], ca)
 })
 
-test("images by digest: a digest set for one of Acme's images pins it", () => {
+test("each image is set on its own: a digest pins it, else the tag, else Acme's appVersion", () => {
   const digest = `sha256:${"a".repeat(64)}`
+  const image = (objects: K8s[], name: string) =>
+    containers(workloads(objects).find(w => w.metadata.name === name))[0].image
+  const objects = render(
+    "--set",
+    "localModel.enabled=true",
+    "--set",
+    "images.api.registry=r.example.com",
+    "--set",
+    "images.api.repository=team/api",
+    "--set",
+    "images.api.tag=7",
+    "--set",
+    `images.api.digest=${digest}`,
+    "--set",
+    "images.web.tag=7",
+    "--set",
+    "images.postgres.digest=",
+  )
+  const appVersion = execFileSync("helm", ["show", "chart", CHART], { encoding: "utf8" }).match(
+    /^appVersion: "?([^"\n]+)"?$/m,
+  )?.[1]
+  assert.equal(image(objects, "acme-api"), `r.example.com/team/api@${digest}`)
+  assert.equal(image(objects, "acme-web"), "acme/web:7")
+  assert.equal(image(objects, "acme-worker"), `acme/worker:${appVersion}`)
+  assert.equal(image(objects, "acme-postgres"), "docker.io/pgvector/pgvector:pg16")
+  assert.match(
+    renderFails(...BASE, "--set", "localModel.enabled=true", "--set", "images.valkey.digest=", "--set", "images.valkey.tag="),
+    /images.valkey.tag or images.valkey.digest must be set/,
+  )
+})
+
+test("global.priorityClassName reaches every workload's pods", () => {
+  for (const w of workloads(render(...BASE, "--set", "localModel.enabled=true")))
+    assert.equal(template(w).spec.priorityClassName, undefined, w.metadata.name)
   const objects = render(
     ...BASE,
     "--set",
     "localModel.enabled=true",
     "--set",
-    `images.digests.api=${digest}`,
+    "global.priorityClassName=acme-high",
   )
-  const api = workloads(objects).find(w => w.metadata.name === "acme-api")
-  assert.equal(containers(api)[0].image, `registry.example.com/acme/api:1@${digest}`)
+  assert.equal(workloads(objects).length, 10)
+  for (const w of workloads(objects))
+    assert.equal(template(w).spec.priorityClassName, "acme-high", w.metadata.name)
+})
+
+test("two renders of the same release are the same, but for the generated Secrets' values", () => {
+  // Helm's lookup reads the generated Secrets back in a cluster; `helm template` cannot, so their
+  // values are new each time. Nothing else may change: no revision, install or upgrade flag, time.
+  const args = [...BASE, "--set", "localModel.enabled=true"]
+  const strip = (objects: K8s[]) =>
+    objects.map(o =>
+      o.kind === "Secret" && o.metadata.annotations?.["helm.sh/resource-policy"] === "keep"
+        ? { ...o, data: Object.keys(o.data) }
+        : o,
+    )
+  assert.deepEqual(strip(render(...args)), strip(render(...args)))
+  const own = [
+    ...args,
+    ...["postgres", "rabbitmq", "valkey", "identity"].flatMap(c => ["--set", `${c}.existingSecret=x`]),
+  ]
+  const out = (extra: string[]) =>
+    execFileSync("helm", ["template", "acme", CHART, ...own, ...extra], { encoding: "utf8" })
+  assert.equal(out([]), out(["--is-upgrade"]))
+  for (const file of readdirSync(join(CHART, "templates"))) {
+    const text = readFileSync(join(CHART, "templates", file), "utf8")
+    assert.doesNotMatch(
+      text,
+      /\.Release\.(Revision|IsInstall|IsUpgrade)|\b(now|date|dateInZone|unixEpoch)\b/,
+      file,
+    )
+  }
 })
 
 test("generated Secrets are kept on uninstall; existingSecret replaces each", () => {
@@ -364,7 +431,7 @@ test("each pod takes connections only from the pods that use it; the web from an
     worker: [],
   })
   // Every workload but the web has its policy, and each policy selects a workload's pods.
-  const pods = workloads(objects).map(w => component(w.spec.template.metadata.labels))
+  const pods = workloads(objects).map(w => component(template(w).metadata.labels))
   assert.deepEqual(
     pods.filter(c => !(c in allowed)),
     ["web"],
@@ -409,7 +476,7 @@ test("the scheduler's interval is at least 10 seconds", () => {
 // Pod templates by workload: a change to one restarts that workload's pods.
 function podTemplates(objects: K8s[]): Record<string, K8s> {
   return Object.fromEntries(
-    workloads(objects).map(w => [`${w.kind}/${w.metadata.name}`, w.spec.template]),
+    workloads(objects).map(w => [`${w.kind}/${w.metadata.name}`, template(w)]),
   )
 }
 

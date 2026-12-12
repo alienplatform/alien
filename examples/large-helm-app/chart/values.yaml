@@ -19,6 +19,8 @@ global:
   # Merged over each pod's own securityContext, in every pod (for example fsGroupChangePolicy or
   # supplementalGroups). Every pod already runs as non-root with the RuntimeDefault seccomp profile.
   podSecurityContext: {}
+  # A PriorityClass for every pod. Empty uses the cluster's default.
+  priorityClassName: ""
 
 # Secrets for pulling the images from a private registry, used by every pod.
 imagePullSecrets: []
@@ -27,13 +29,17 @@ imagePullSecrets: []
 # The default fits `kubectl port-forward service/acme-web 8080:80`.
 publicUrl: http://localhost:8080
 
+# Every image the chart runs, each set on its own: <registry>/<repository>, pinned by digest when
+# one is set, else by tag. Acme's own are built from src/ (one target per service) and model/; an
+# empty tag on them is the chart's appVersion.
 images:
-  # Acme's own images: <registry>/acme/<name>:<tag>, built from src/ (one target per service)
-  # and model/. Add a digest per image to pin it: digests.api: sha256:...
-  registry: ""
-  tag: ""
-  digests: {}
-  # Third party, by tag and digest.
+  api: { registry: "", repository: acme/api, tag: "", digest: "" }
+  web: { registry: "", repository: acme/web, tag: "", digest: "" }
+  worker: { registry: "", repository: acme/worker, tag: "", digest: "" }
+  indexer: { registry: "", repository: acme/indexer, tag: "", digest: "" }
+  scheduler: { registry: "", repository: acme/scheduler, tag: "", digest: "" }
+  model: { registry: "", repository: acme/model, tag: "", digest: "" }
+  # Third party.
   postgres:
     registry: docker.io
     repository: pgvector/pgvector

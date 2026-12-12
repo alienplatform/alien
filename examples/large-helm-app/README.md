@@ -78,6 +78,19 @@ docker build -t "$REGISTRY/acme/model:1" model
 docker push "$REGISTRY/acme/model:1"
 ```
 
+Each image is its own value, `images.<name>`: `registry`, `repository`, `tag` and `digest`. A
+digest pins the image when set, else the tag; an empty tag on Acme's images is the chart's
+`appVersion`. Point Acme's six at your registry:
+
+```sh
+images=()
+for name in api web worker indexer scheduler model; do
+  images+=(--set "images.$name.registry=$REGISTRY" --set "images.$name.tag=1")
+done
+```
+
+Both Dockerfiles build for `linux/amd64` and `linux/arm64`, as do the four third-party images.
+
 ### Try it with the model in the chart
 
 The namespace enforces Pod Security `restricted`, as many clusters do:
@@ -86,8 +99,7 @@ The namespace enforces Pod Security `restricted`, as many clusters do:
 kubectl create namespace acme
 kubectl label namespace acme pod-security.kubernetes.io/enforce=restricted
 helm install acme ./chart --namespace acme \
-  --set images.registry="$REGISTRY" --set images.tag=1 \
-  --set localModel.enabled=true \
+  "${images[@]}" --set localModel.enabled=true \
   --wait --timeout 10m
 kubectl -n acme get pods
 ```
@@ -110,7 +122,7 @@ Any OpenAI-compatible endpoint, with the in-chart model off. The key goes in a S
 ```sh
 kubectl -n acme create secret generic acme-model --from-literal=apiKey="$OPENAI_API_KEY"
 helm install acme ./chart --namespace acme \
-  --set images.registry="$REGISTRY" --set images.tag=1 \
+  "${images[@]}" \
   --set model.url=https://api.openai.com/v1 \
   --set model.chatModel=gpt-4o-mini \
   --set model.embeddingModel=text-embedding-3-small \
@@ -153,7 +165,7 @@ done
 ```
 
 and install with `--set global.imageRegistry="$MIRROR"`. To pin Acme's images by digest too, set
-`images.digests.<name>` (for example `images.digests.api=sha256:...`).
+`images.<name>.digest` (for example `images.api.digest=sha256:...`).
 
 ### A proxy and a private certificate authority: `global.proxy`, `global.caBundle`
 
@@ -179,10 +191,11 @@ Every workload gets `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` (the chart's own 
 `/etc/acme/ca/ca.crt`. Acme's services trust it through `NODE_EXTRA_CA_CERTS` and send their model
 calls through the proxy; Dex trusts it through `SSL_CERT_DIR`.
 
-### Labels, annotations and security context
+### Labels, annotations, priority and security context
 
 `global.labels` goes on every object and pod, `global.annotations` on every pod, and both on the
-two volumes' claims; `global.podSecurityContext` is merged over every pod's security context.
+two volumes' claims; `global.podSecurityContext` is merged over every pod's security context, and
+`global.priorityClassName` names every pod's PriorityClass.
 Set the labels and annotations at the first install: Kubernetes refuses a change to a StatefulSet's
 volume claims, so changing them later means deleting the two StatefulSets with
 `kubectl -n acme delete statefulset acme-postgres acme-rabbitmq --cascade=orphan` before the
@@ -258,9 +271,10 @@ Postgres needs the `vector` extension created in its database once, by an admin:
 
 ## Update
 
-Build every service again with a new tag, push, and upgrade. Each Deployment starts one new pod
-and stops an old one only once the new one is ready. Documents, the generated passwords and
-signed-in sessions stay:
+Build every service again with a new tag, push, and upgrade. Only the workloads whose image
+changed restart, and a new version of the chart alone restarts nothing: Postgres and RabbitMQ keep
+their pods. Each Deployment starts one new pod and stops an old one only once the new one is
+ready. Documents, the generated passwords and signed-in sessions stay:
 
 ```sh
 for service in api web worker indexer scheduler; do
@@ -269,7 +283,8 @@ for service in api web worker indexer scheduler; do
 done
 docker build -t "$REGISTRY/acme/model:2" model
 docker push "$REGISTRY/acme/model:2"
-helm upgrade acme ./chart --namespace acme --reuse-values --set images.tag=2 \
+helm upgrade acme ./chart --namespace acme --reuse-values \
+  $(for name in api web worker indexer scheduler model; do echo --set "images.$name.tag=2"; done) \
   --wait --timeout 10m
 ```
 

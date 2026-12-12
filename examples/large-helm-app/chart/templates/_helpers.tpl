@@ -18,8 +18,11 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/component: {{ .component }}
 {{- end }}
 
-{{/* metadata.labels of a volume claim template: as componentLabels, without the chart's version. */}}
-{{- define "acme.claimLabels" -}}
+{{/*
+Labels of a pod template or a volume claim template: as componentLabels, without the chart's
+version. A pod's labels change only when the pod must restart, and a claim template cannot change.
+*/}}
+{{- define "acme.stableLabels" -}}
 {{ include "acme.selectorLabels" .ctx }}
 app.kubernetes.io/component: {{ .component }}
 {{- with .ctx.Values.global.labels }}
@@ -32,22 +35,23 @@ app.kubernetes.io/component: {{ .component }}
 {{- end }}
 
 {{/*
-An image reference: global.imageRegistry replaces the registry of every image.
-Acme's own: (dict "ctx" $ "name" "api"); third party: (dict "ctx" $ "image" .Values.images.valkey).
+An image reference from images.<name>: (dict "ctx" $ "name" "api"). global.imageRegistry replaces
+the registry. A digest pins it; else the tag, which on Acme's own images defaults to appVersion.
 */}}
 {{- define "acme.image" -}}
-{{- $g := .ctx.Values.global -}}
-{{- if .image -}}
-{{- $registry := $g.imageRegistry | default .image.registry -}}
-{{- printf "%s/%s:%s@%s" $registry .image.repository .image.tag .image.digest -}}
-{{- else -}}
-{{- $i := .ctx.Values.images -}}
-{{- $registry := $g.imageRegistry | default $i.registry | required "images.registry (or global.imageRegistry) must be set to where Acme's images are" -}}
-{{- $ref := printf "%s/acme/%s:%s" $registry .name ($i.tag | toString | required "images.tag must be set to the tag of Acme's images") -}}
-{{- with get ($i.digests | default dict) .name -}}
-{{- $ref = printf "%s@%s" $ref . -}}
+{{- $i := get .ctx.Values.images .name -}}
+{{- $ref := $i.repository | required (printf "images.%s.repository must be set" .name) -}}
+{{- with .ctx.Values.global.imageRegistry | default $i.registry -}}
+{{- $ref = printf "%s/%s" . $ref -}}
 {{- end -}}
-{{- $ref -}}
+{{- if $i.digest -}}
+{{- printf "%s@%s" $ref $i.digest -}}
+{{- else -}}
+{{- $tag := $i.tag | toString -}}
+{{- if has .name (list "api" "web" "worker" "indexer" "scheduler" "model") -}}
+{{- $tag = $tag | default .ctx.Chart.AppVersion -}}
+{{- end -}}
+{{- printf "%s:%s" $ref ($tag | required (printf "images.%s.tag or images.%s.digest must be set" .name .name)) -}}
 {{- end -}}
 {{- end }}
 
@@ -58,6 +62,9 @@ imagePullSecrets:
   {{- toYaml . | nindent 2 }}
 {{- end }}
 automountServiceAccountToken: false
+{{- with .ctx.Values.global.priorityClassName }}
+priorityClassName: {{ . }}
+{{- end }}
 securityContext:
   {{- $base := dict "runAsNonRoot" true "seccompProfile" (dict "type" "RuntimeDefault") }}
   {{- if not .ctx.Values.openshift.enabled }}
@@ -289,7 +296,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "acme.componentLabels" . | nindent 8 }}
+        {{- include "acme.stableLabels" . | nindent 8 }}
       {{- include "acme.podAnnotations" (dict "ctx" $ctx) | nindent 6 }}
     spec:
       {{- include "acme.podSpec" (dict "ctx" $ctx) | nindent 6 }}
