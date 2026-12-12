@@ -107,6 +107,9 @@ kubectl delete namespace acme
 
 ## Add Alien
 
+Not released yet: the `alien` CLI that does this replaces today's `alien`, whose `alien init`
+starts a new project from a template instead. This section describes it ahead of that release.
+
 You need `alien`. Sign in: `alien login` shows a code and opens the browser; enter the code there
 and choose your workspace:
 
