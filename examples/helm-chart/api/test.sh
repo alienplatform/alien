@@ -3,6 +3,15 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+node <<'JS'
+const { packages } = require("./package-lock.json")
+for (const [path, pkg] of Object.entries(packages)) {
+  if (!pkg.dev && (pkg.hasInstallScript || pkg.os || pkg.cpu)) {
+    throw new Error(`${path} has an install script or platform constraints. Install dependencies on the target platform.`)
+  }
+}
+JS
+
 container=$(docker run -d --rm -e POSTGRES_PASSWORD=test -p 127.0.0.1::5432 postgres:16-alpine)
 trap 'docker rm -f "$container" >/dev/null' EXIT
 port=$(docker port "$container" 5432/tcp | head -n1 | cut -d: -f2)
