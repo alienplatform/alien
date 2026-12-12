@@ -1,0 +1,67 @@
+# Required check "Greptile approval": no merge without Greptile's approval of the exact head that merges
+# (SOC 2), dependency bots' pull requests included. An org ruleset ("Require workflows to pass") runs this
+# file from this repository's v2 branch for this repository, so a pull request cannot change the workflow
+# that checks it. GitHub never runs a private repository's required workflow in a public one, so this public
+# repository carries its own copy of platform-v2's; the two stay identical below this header (platform-v2's
+# planted cases in tools/xtask/src/required_approval.rs test that script). Everything is in this file (gh and
+# jq, both on the runner); it checks out and builds nothing. The merge queue's run is the gate.
+#
+# As GitHub counts a reviewer's state, a plain comment after an approval leaves it standing, and a later
+# request for changes or a dismissal ends it. Only reviews of the head count: a push after the approval
+# needs a new one.
+name: Required approval
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  pull_request_review:
+    types: [submitted, dismissed]
+  merge_group:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  approval:
+    name: Greptile approval
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - name: Greptile approved the head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+        run: |
+          set -euo pipefail
+          # Greptile's GitHub App: the id is pinned with the login, so a renamed or replaced app is refused
+          # until this file names it.
+          login='greptile-apps[bot]' id=165735046
+          case "$EVENT" in
+            merge_group)
+              # gh-readonly-queue/main/pr-12-<sha>: the pull request being merged, and its head now.
+              number=$(sed -E 's|.*/pr-([0-9]+)-.*|\1|' <<<"$QUEUE_REF")
+              head=$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json headRefOid -q .headRefOid) ;;
+            *)
+              number=$PR_NUMBER head=$PR_HEAD ;;
+          esac
+          if [[ ! $number =~ ^[0-9]+$ || ! $head =~ ^[0-9a-f]{40}$ ]]; then
+            echo "could not read the pull request ($number) or its head ($head)"
+            exit 1
+          fi
+          # --slurp gives one array per page, in order. The last deciding review of the head by Greptile wins.
+          state=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$number/reviews" | jq -r \
+            --arg login "$login" --argjson id "$id" --arg head "$head" '
+              [ add // [] | .[]
+                | select(.user != null and .user.login == $login and .user.id == $id and .commit_id == $head)
+                | .state | select(. == "APPROVED" or . == "CHANGES_REQUESTED" or . == "DISMISSED") ]
+              | last // "NONE"')
+          case "$state" in
+            APPROVED) echo "Greptile approved $head." ;;
+            CHANGES_REQUESTED) echo "head $head: Greptile requested changes on it. Fix them, push, and get a new approval"; exit 1 ;;
+            DISMISSED) echo "head $head: Greptile's approval of it was dismissed. Get a new approval"; exit 1 ;;
+            *) echo "head $head: Greptile has not approved it (an approval of an earlier commit does not count). Ask for a review once CI is green"; exit 1 ;;
+          esac
