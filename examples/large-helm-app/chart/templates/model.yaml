@@ -1,4 +1,4 @@
-{{- if .Values.localModel.enabled }}
+{{- if include "acme.localModel" . }}
 {{- $c := dict "ctx" . "component" "model" }}
 apiVersion: v1
 kind: Service
@@ -38,7 +38,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "acme.componentLabels" $c | nindent 8 }}
+        {{- include "acme.stableLabels" $c | nindent 8 }}
       {{- include "acme.podAnnotations" $c | nindent 6 }}
     spec:
       {{- include "acme.podSpec" (dict "ctx" .) | nindent 6 }}
