@@ -132,6 +132,8 @@ git add -A && git commit --quiet -m "Alien"
 Your workspace does not serve the operator chart yet, so `helm dependency build` cannot pull it
 until that lands. Installing through an Alien release comes with `alien release`.
 
+Have a setup link? [Install the release with Terraform](terraform/README.md).
+
 ## Argo CD and other renderers
 
 The chart generates Postgres's password once and reads it back from the cluster on every
