@@ -18,7 +18,7 @@ namespace  = "globex"
 ```
 
 Check the kubeconfig's current context. Give Terraform permission to read
-the `acme-api` Service and `acme-pull` Secret in the release namespace.
+the `acme-pull` Secret in the release namespace.
 Helm installs the newest chart on the first apply. The operator manages
 versions after that. For a private CA, set `ca_bundle` to its PEM file path
 and make sure Terraform and the cluster trust the registry certificate.
@@ -57,10 +57,9 @@ it in normal output. Keep these files and credentials out of Git.
 ## Change a value
 
 After the operator finishes an update, run `terraform plan` again. Expect
-no changes. The `helm.sh/chart` label on the `acme-api` Service tells Terraform
-which version to use for edits, even when the registry has a newer chart or
-state still lists an older one. If the operator updates the release after you save a
-plan, make a new plan before applying it.
+no changes. A value edit keeps the version the operator installed. Don't use
+`-refresh=false` after an update. Terraform would go back to the version it
+last saw.
 
 To change the API log level, add `log_level = "debug"`
 to `terraform.tfvars` and run the plan and apply commands.
