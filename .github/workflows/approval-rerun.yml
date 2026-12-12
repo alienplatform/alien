@@ -1,7 +1,10 @@
 # When Greptile approves a pull request, rerun the "Required approval" check of its head. The org ruleset runs
 # that check only on pull_request and merge_group, so the run the ruleset reads is the one from the last push,
 # which ran before the review and failed; the review's own run does not count. This reruns that run, and it
-# passes now. The ruleset cannot run on a review, so every repository it covers carries this file unchanged.
+# passes now. The ruleset cannot run on a review, so every repository it covers carries this file.
+#
+# GitHub gives a review of a fork's pull request a read-only token, whatever `permissions` asks for, so this job
+# fails there and the pull request stays blocked. A maintainer then reruns the head's failed "Required approval" run by hand.
 name: Approval rerun
 
 on:
