@@ -242,7 +242,15 @@ test("each image is set on its own: a digest pins it, else the tag, else Acme's 
   assert.equal(image(objects, "acme-worker"), `acme/worker:${appVersion}`)
   assert.equal(image(objects, "acme-postgres"), "docker.io/pgvector/pgvector:pg16")
   assert.match(
-    renderFails(...BASE, "--set", "localModel.enabled=true", "--set", "images.valkey.digest=", "--set", "images.valkey.tag="),
+    renderFails(
+      ...BASE,
+      "--set",
+      "localModel.enabled=true",
+      "--set",
+      "images.valkey.digest=",
+      "--set",
+      "images.valkey.tag=",
+    ),
     /images.valkey.tag or images.valkey.digest must be set/,
   )
 })
@@ -275,7 +283,10 @@ test("two renders of the same release are the same, but for the generated Secret
   assert.deepEqual(strip(render(...args)), strip(render(...args)))
   const own = [
     ...args,
-    ...["postgres", "rabbitmq", "valkey", "identity"].flatMap(c => ["--set", `${c}.existingSecret=x`]),
+    ...["postgres", "rabbitmq", "valkey", "identity"].flatMap(c => [
+      "--set",
+      `${c}.existingSecret=x`,
+    ]),
   ]
   const out = (extra: string[]) =>
     execFileSync("helm", ["template", "acme", CHART, ...own, ...extra], { encoding: "utf8" })
