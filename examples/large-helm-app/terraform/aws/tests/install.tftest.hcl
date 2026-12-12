@@ -13,8 +13,7 @@ mock_provider "helm" {}
 mock_provider "random" {}
 
 override_module {
-  override_during = plan
-  target          = module.eks
+  target = module.eks
   outputs = {
     cluster_certificate_authority_data = "Y2E="
     cluster_name                       = "northwind"
@@ -23,16 +22,13 @@ override_module {
   }
 }
 override_module {
-  override_during = plan
-  target          = module.eks-pod-identity
+  target = module.eks-pod-identity
 }
 override_module {
-  override_during = plan
-  target          = module.database_access
+  target = module.database_access
 }
 override_module {
-  override_during = plan
-  target          = module.vpc
+  target = module.vpc
   outputs = {
     vpc_id          = "vpc-new"
     private_subnets = ["subnet-a", "subnet-b"]
