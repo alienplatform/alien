@@ -50,7 +50,7 @@ variables {
 run "new_vpc" {
   command = plan
   assert {
-    condition     = length(data.kubernetes_secret_v1.pull) == 0 && length(data.kubernetes_service_v1.api) == 0
+    condition     = length(data.kubernetes_secret_v1.pull) == 0
     error_message = "The initial plan cannot read a cluster that does not exist."
   }
   assert {
@@ -102,16 +102,8 @@ run "cluster_before_install" {
     target = data.aws_eks_clusters.region
     values = { names = ["northwind"] }
   }
-  override_data {
-    target = data.kubernetes_service_v1.api
-    values = {
-      metadata = {
-        uid = ""
-      }
-    }
-  }
   assert {
-    condition     = length(data.kubernetes_secret_v1.pull) == 1 && local.api.uid == ""
-    error_message = "Check for the pull Secret and handle an absent Service after cluster creation."
+    condition     = length(data.kubernetes_secret_v1.pull) == 1
+    error_message = "Look for the operator's pull Secret once the cluster exists."
   }
 }

@@ -1,4 +1,4 @@
-# Helm downloads the chart at plan time. Neither its version nor its login can be unknown.
+# Helm downloads the chart at plan time. Use the setup login until the cluster exists.
 data "aws_eks_clusters" "region" {}
 
 locals {
@@ -13,16 +13,7 @@ data "kubernetes_secret_v1" "pull" {
   }
 }
 
-data "kubernetes_service_v1" "api" {
-  count = local.cluster_exists ? 1 : 0
-  metadata {
-    name      = "${var.chart}-api"
-    namespace = var.namespace
-  }
-}
-
 locals {
-  api  = one(data.kubernetes_service_v1.api[*].metadata[0])
   host = split("/", var.registry)[0]
   pull = try(jsondecode(data.kubernetes_secret_v1.pull[0].data[".dockerconfigjson"]).auths[local.host], null)
 }
@@ -75,9 +66,6 @@ resource "helm_release" "acme" {
   repository = "oci://${var.registry}/charts"
   chart      = var.chart
 
-  # The Service has no UID before install. State can lag an operator upgrade.
-  version = try(local.api.uid, "") == "" ? null : trimprefix(local.api.labels["helm.sh/chart"], "${var.chart}-")
-
   values = [yamlencode({
     global   = { caBundle = local.db_ca }
     postgres = local.postgres
@@ -86,4 +74,8 @@ resource "helm_release" "acme" {
     { name = "${var.chart}-operator.enrollment.code", value = var.setup_code }
   ]
   depends_on = [kubernetes_job_v1.bootstrap, kubernetes_persistent_volume_claim_v1.rabbitmq]
+
+  lifecycle {
+    ignore_changes = [version]
+  }
 }

@@ -89,8 +89,8 @@ again after the operator installs the next release. To open Acme, run
 Helm downloads the chart even on the first plan. Terraform lists EKS
 clusters in your region first. When the cluster is absent it uses the
 setup login and selects the newest chart. On later plans it reads
-`acme-pull` for the registry login and the `helm.sh/chart` label on the
-`acme-api` Service for the running version. If the operator updates Acme
+`acme-pull` for the registry login. Terraform ignores changes to the chart
+version so the operator controls upgrades. If the operator updates Acme
 after you save a plan, make a fresh plan before applying it.
 If the operator stops renewing the token for
 over an hour, restore the operator before planning again.
