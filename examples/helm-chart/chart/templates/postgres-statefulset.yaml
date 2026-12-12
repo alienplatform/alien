@@ -15,7 +15,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "acme.labels" . | nindent 8 }}
+        {{- include "acme.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: postgres
     spec:
       {{- with .Values.imagePullSecrets }}
