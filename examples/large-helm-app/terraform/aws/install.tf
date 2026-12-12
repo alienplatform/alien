@@ -1,14 +1,30 @@
+# Helm downloads the chart at plan time. Neither its version nor its login can be unknown.
+data "aws_eks_clusters" "region" {}
+
+locals {
+  cluster_exists = contains(data.aws_eks_clusters.region.names, var.name)
+}
+
 data "kubernetes_secret_v1" "pull" {
+  count = local.cluster_exists ? 1 : 0
   metadata {
     name      = "${var.chart}-pull"
-    namespace = kubernetes_namespace_v1.app.metadata[0].name
+    namespace = var.namespace
   }
-  depends_on = [kubernetes_namespace_v1.app]
+}
+
+data "kubernetes_service_v1" "api" {
+  count = local.cluster_exists ? 1 : 0
+  metadata {
+    name      = "${var.chart}-api"
+    namespace = var.namespace
+  }
 }
 
 locals {
+  api  = one(data.kubernetes_service_v1.api[*].metadata[0])
   host = split("/", var.registry)[0]
-  pull = try(jsondecode(data.kubernetes_secret_v1.pull.data[".dockerconfigjson"]).auths[local.host], null)
+  pull = try(jsondecode(data.kubernetes_secret_v1.pull[0].data[".dockerconfigjson"]).auths[local.host], null)
 }
 
 provider "helm" {
@@ -17,12 +33,10 @@ provider "helm" {
     cluster_ca_certificate = local.ca
     exec                   = local.auth
   }
-  # Helm logs in once per host. The release supplies setup credentials on the first plan,
-  # when the cluster does not exist. On later plans this login runs first.
-  registries = local.pull == null ? [] : [{
+  registries = [{
     url      = "oci://${local.host}"
-    username = local.pull.username
-    password = local.pull.password
+    username = local.pull == null ? "setup" : local.pull.username
+    password = local.pull == null ? var.setup_code : local.pull.password
   }]
 }
 
@@ -56,12 +70,14 @@ locals {
 }
 
 resource "helm_release" "acme" {
-  name                = var.chart
-  namespace           = kubernetes_namespace_v1.app.metadata[0].name
-  repository          = "oci://${var.registry}/charts"
-  repository_username = "setup"
-  repository_password = var.setup_code
-  chart               = var.chart
+  name       = var.chart
+  namespace  = kubernetes_namespace_v1.app.metadata[0].name
+  repository = "oci://${var.registry}/charts"
+  chart      = var.chart
+
+  # The Service has no UID before install. State can lag an operator upgrade.
+  version = try(local.api.uid, "") == "" ? null : trimprefix(local.api.labels["helm.sh/chart"], "${var.chart}-")
+
   values = [yamlencode({
     global   = { caBundle = local.db_ca }
     postgres = local.postgres
@@ -70,8 +86,4 @@ resource "helm_release" "acme" {
     { name = "${var.chart}-operator.enrollment.code", value = var.setup_code }
   ]
   depends_on = [kubernetes_job_v1.bootstrap, kubernetes_persistent_volume_claim_v1.rabbitmq]
-
-  lifecycle {
-    ignore_changes = [version]
-  }
 }

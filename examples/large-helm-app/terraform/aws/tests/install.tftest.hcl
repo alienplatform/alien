@@ -1,4 +1,7 @@
 mock_provider "aws" {
+  mock_data "aws_eks_clusters" {
+    defaults = { names = [] }
+  }
   mock_data "aws_availability_zones" {
     defaults = { names = ["us-east-2a", "us-east-2b"] }
   }
@@ -47,6 +50,10 @@ variables {
 run "new_vpc" {
   command = plan
   assert {
+    condition     = length(data.kubernetes_secret_v1.pull) == 0 && length(data.kubernetes_service_v1.api) == 0
+    error_message = "The initial plan cannot read a cluster that does not exist."
+  }
+  assert {
     condition     = length(module.vpc) == 1 && local.vpc_id == "vpc-new" && local.subnets == tolist(["subnet-a", "subnet-b"])
     error_message = "Use the new VPC's private subnets."
   }
@@ -87,4 +94,24 @@ run "missing_subnets" {
     vpc_id = "vpc-existing"
   }
   expect_failures = [var.private_subnet_ids]
+}
+
+run "cluster_before_install" {
+  command = plan
+  override_data {
+    target = data.aws_eks_clusters.region
+    values = { names = ["northwind"] }
+  }
+  override_data {
+    target = data.kubernetes_service_v1.api
+    values = {
+      metadata = {
+        uid = ""
+      }
+    }
+  }
+  assert {
+    condition     = length(data.kubernetes_secret_v1.pull) == 1 && local.api.uid == ""
+    error_message = "Check for the pull Secret and handle an absent Service after cluster creation."
+  }
 }

@@ -25,7 +25,7 @@ deleted. A failed apply can leave running resources.
 Use Terraform 1.17 or OpenTofu 1.13, AWS CLI v2 and kubectl. You can use
 `tofu` in place of `terraform`. Select the region and AWS identity you
 intend to use. The CLI and the AWS provider must use the same identity.
-It needs permission to manage networking, EKS, EC2, IAM roles and
+It needs permission to list EKS clusters, manage networking, EKS, EC2, IAM roles and
 policies, logs and RDS, and to read the RDS-managed secret. The cluster
 creator gets administrator access. The Kubernetes API has a public
 endpoint with IAM authentication. The nodes and database have no public
@@ -86,10 +86,13 @@ again after the operator installs the next release. To open Acme, run
 `kubectl -n globex port-forward service/acme-web 8080:80` and visit
 [localhost](http://localhost:8080).
 
-Helm downloads the chart even on the first plan, before EKS exists.
-The release supplies the setup login. Once the operator creates
-`acme-pull`, the provider signs in first with that Secret. Helm signs in
-once per registry host. If the operator stops renewing the token for
+Helm downloads the chart even on the first plan. Terraform lists EKS
+clusters in your region first. When the cluster is absent it uses the
+setup login and selects the newest chart. On later plans it reads
+`acme-pull` for the registry login and the `helm.sh/chart` label on the
+`acme-api` Service for the running version. If the operator updates Acme
+after you save a plan, make a fresh plan before applying it.
+If the operator stops renewing the token for
 over an hour, restore the operator before planning again.
 
 ## Database and credentials
