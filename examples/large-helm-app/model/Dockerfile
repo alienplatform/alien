@@ -3,6 +3,7 @@
 #   Qwen2.5-0.5B-Instruct (Apache-2.0), chat:       https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF
 #   bge-small-en-v1.5 (MIT), embeddings, 384 dims:  https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf
 # The chart runs it twice in one pod: `serve chat` and `serve embeddings`.
+# ADD --chmod=444 would also set /models to 444, preventing uid 65532 from opening the files.
 FROM scratch AS dirs
 WORKDIR /models
 
