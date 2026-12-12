@@ -25,7 +25,7 @@ reads it, says in one sentence what it is about, and makes it searchable.
 | `postgres` | Postgres 16 with pgvector. Volume `data-acme-postgres-0` |
 | `rabbitmq` | RabbitMQ 4. Volume `data-acme-rabbitmq-0` |
 | `valkey` | Valkey 8 (Redis-compatible): sign-in sessions and the scheduler's lock. No volume |
-| `model` | Only with `localModel.enabled`: llama.cpp serving the chat and the embeddings model |
+| `model` | Unless `model.url` is set: llama.cpp serving the chat and the embeddings model |
 
 Each service writes one line per request (`method=GET path=/documents status=200 duration_ms=3`),
 answers `GET /healthz` with `200` once its dependencies answer and `503` until then, and waits for
@@ -99,7 +99,7 @@ The namespace enforces Pod Security `restricted`, as many clusters do:
 kubectl create namespace acme
 kubectl label namespace acme pod-security.kubernetes.io/enforce=restricted
 helm install acme ./chart --namespace acme \
-  "${images[@]}" --set localModel.enabled=true \
+  "${images[@]}" \
   --wait --timeout 10m
 kubectl -n acme get pods
 ```
@@ -117,7 +117,8 @@ and the model's answer. Search finds it, and Ask answers from it.
 
 ### With your own model
 
-Any OpenAI-compatible endpoint, with the in-chart model off. The key goes in a Secret:
+Setting `model.url` to any OpenAI-compatible endpoint uses it, and the in-chart model does not run.
+The key goes in a Secret:
 
 ```sh
 kubectl -n acme create secret generic acme-model --from-literal=apiKey="$OPENAI_API_KEY"

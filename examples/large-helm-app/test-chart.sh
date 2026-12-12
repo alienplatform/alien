@@ -5,5 +5,5 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-helm lint --strict chart --set localModel.enabled=true
+helm lint --strict chart
 node --test src/chart-check.ts

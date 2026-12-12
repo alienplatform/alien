@@ -241,8 +241,13 @@ data:
   value: {{ printf "%s/%s:" .Release.Namespace .Release.Name | quote }}
 {{- end }}
 
+{{/* The in-chart model runs when enabled and no model.url is set: model.url wins. */}}
+{{- define "acme.localModel" -}}
+{{- if and .Values.localModel.enabled (not .Values.model.url) }}true{{ end }}
+{{- end }}
+
 {{- define "acme.modelEnv" -}}
-{{- if .Values.localModel.enabled }}
+{{- if include "acme.localModel" . }}
 - name: MODEL_URL
   value: http://{{ .Release.Name }}-model:8080/v1
 - name: MODEL_EMBEDDINGS_URL

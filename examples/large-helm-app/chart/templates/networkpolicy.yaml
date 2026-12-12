@@ -20,7 +20,7 @@ port-forward). worker, indexer and scheduler serve only their probes, which come
 {{- if not .Values.valkey.external.host }}
 {{- $_ := set $clients "valkey" (list "web" "scheduler") }}
 {{- end }}
-{{- if .Values.localModel.enabled }}
+{{- if include "acme.localModel" . }}
 {{- $_ := set $clients "model" (list "api" "worker") }}
 {{- end }}
 {{- range $component, $from := $clients }}

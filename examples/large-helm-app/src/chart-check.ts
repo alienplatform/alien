@@ -46,8 +46,8 @@ const template = (w: K8s): K8s =>
   w.kind === "CronJob" ? w.spec.jobTemplate.spec.template : w.spec.template
 const containers = (w: K8s): K8s[] => template(w).spec.containers
 
-test("renders with the in-chart model, and refuses to render without a model", () => {
-  const objects = render(...BASE, "--set", "localModel.enabled=true")
+test("renders with nothing set, using the in-chart model", () => {
+  const objects = render(...BASE)
   assert.deepEqual(
     workloads(objects)
       .map(w => w.metadata.name)
@@ -65,11 +65,31 @@ test("renders with the in-chart model, and refuses to render without a model", (
       "acme-worker",
     ],
   )
-  assert.match(renderFails(...BASE), /model.url must be set, or localModel.enabled=true/)
+  const api = containers(workloads(objects).find(w => w.metadata.name === "acme-api"))[0]
+  assert.equal(api.env.find((e: K8s) => e.name === "MODEL_URL").value, "http://acme-model:8080/v1")
+  assert.match(
+    renderFails(...BASE, "--set", "localModel.enabled=false"),
+    /model.url must be set, or localModel.enabled=true/,
+  )
+})
+
+test("model.url uses that endpoint and runs no model in the chart, even with localModel.enabled", () => {
+  for (const extra of [[], ["--set", "localModel.enabled=true"]]) {
+    const objects = render(...BASE, "--set", "model.url=https://models.example.com/v1", ...extra)
+    assert.ok(!objects.some(o => o.metadata.name === "acme-model"), `acme-model with ${extra}`)
+    assert.ok(!objects.some(o => o.kind === "NetworkPolicy" && o.metadata.name === "acme-model"))
+    for (const name of ["acme-api", "acme-worker"]) {
+      const c = containers(workloads(objects).find(w => w.metadata.name === name))[0]
+      assert.equal(
+        c.env.find((e: K8s) => e.name === "MODEL_URL").value,
+        "https://models.example.com/v1",
+      )
+    }
+  }
 })
 
 test("no cluster-scoped objects", () => {
-  const kinds = new Set(render(...BASE, "--set", "localModel.enabled=true").map(o => o.kind))
+  const kinds = new Set(render(...BASE).map(o => o.kind))
   assert.deepEqual([...kinds].sort(), [
     "Deployment",
     "NetworkPolicy",
@@ -80,7 +100,7 @@ test("no cluster-scoped objects", () => {
 })
 
 test("every pod meets Pod Security restricted, and Acme's containers have read-only roots", () => {
-  for (const w of workloads(render(...BASE, "--set", "localModel.enabled=true"))) {
+  for (const w of workloads(render(...BASE))) {
     const pod = template(w).spec
     assert.equal(pod.securityContext.runAsNonRoot, true, w.metadata.name)
     assert.equal(pod.securityContext.seccompProfile.type, "RuntimeDefault", w.metadata.name)
@@ -100,13 +120,7 @@ test("every pod meets Pod Security restricted, and Acme's containers have read-o
 })
 
 test("openshift.enabled leaves every pod's user and group to the cluster", () => {
-  const objects = render(
-    ...BASE,
-    "--set",
-    "localModel.enabled=true",
-    "--set",
-    "openshift.enabled=true",
-  )
+  const objects = render(...BASE, "--set", "openshift.enabled=true")
   for (const w of workloads(objects)) {
     const sc = template(w).spec.securityContext
     assert.deepEqual(
@@ -115,18 +129,14 @@ test("openshift.enabled leaves every pod's user and group to the cluster", () =>
       w.metadata.name,
     )
   }
-  const route = render(
-    ...BASE,
-    "--set",
-    "localModel.enabled=true",
-    "--set",
-    "openshift.route.enabled=true",
-  ).find(o => o.kind === "Route")
+  const route = render(...BASE, "--set", "openshift.route.enabled=true").find(
+    o => o.kind === "Route",
+  )
   assert.equal(route.spec.to.name, "acme-web")
 })
 
 test("Acme's Deployments roll one new pod at a time and keep the old one until it is ready", () => {
-  for (const w of workloads(render(...BASE, "--set", "localModel.enabled=true"))) {
+  for (const w of workloads(render(...BASE))) {
     const component = w.metadata.labels["app.kubernetes.io/component"]
     if (!OURS.includes(component)) continue
     assert.deepEqual(w.spec.strategy.rollingUpdate, { maxSurge: 1, maxUnavailable: 0 }, component)
@@ -137,8 +147,6 @@ test("global settings reach every workload and every container", () => {
   const ca = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
   const objects = render(
     ...BASE,
-    "--set",
-    "localModel.enabled=true",
     "--set",
     "global.imageRegistry=mirror.example.com:5000",
     "--set",
@@ -220,8 +228,6 @@ test("each image is set on its own: a digest pins it, else the tag, else Acme's 
     containers(workloads(objects).find(w => w.metadata.name === name))[0].image
   const objects = render(
     "--set",
-    "localModel.enabled=true",
-    "--set",
     "images.api.registry=r.example.com",
     "--set",
     "images.api.repository=team/api",
@@ -242,29 +248,15 @@ test("each image is set on its own: a digest pins it, else the tag, else Acme's 
   assert.equal(image(objects, "acme-worker"), `acme/worker:${appVersion}`)
   assert.equal(image(objects, "acme-postgres"), "docker.io/pgvector/pgvector:pg16")
   assert.match(
-    renderFails(
-      ...BASE,
-      "--set",
-      "localModel.enabled=true",
-      "--set",
-      "images.valkey.digest=",
-      "--set",
-      "images.valkey.tag=",
-    ),
+    renderFails(...BASE, "--set", "images.valkey.digest=", "--set", "images.valkey.tag="),
     /images.valkey.tag or images.valkey.digest must be set/,
   )
 })
 
 test("global.priorityClassName reaches every workload's pods", () => {
-  for (const w of workloads(render(...BASE, "--set", "localModel.enabled=true")))
+  for (const w of workloads(render(...BASE)))
     assert.equal(template(w).spec.priorityClassName, undefined, w.metadata.name)
-  const objects = render(
-    ...BASE,
-    "--set",
-    "localModel.enabled=true",
-    "--set",
-    "global.priorityClassName=acme-high",
-  )
+  const objects = render(...BASE, "--set", "global.priorityClassName=acme-high")
   assert.equal(workloads(objects).length, 10)
   for (const w of workloads(objects))
     assert.equal(template(w).spec.priorityClassName, "acme-high", w.metadata.name)
@@ -273,7 +265,7 @@ test("global.priorityClassName reaches every workload's pods", () => {
 test("two renders of the same release are the same, but for the generated Secrets' values", () => {
   // Helm's lookup reads the generated Secrets back in a cluster; `helm template` cannot, so their
   // values are new each time. Nothing else may change: no revision, install or upgrade flag, time.
-  const args = [...BASE, "--set", "localModel.enabled=true"]
+  const args = [...BASE]
   const strip = (objects: K8s[]) =>
     objects.map(o =>
       o.kind === "Secret" && o.metadata.annotations?.["helm.sh/resource-policy"] === "keep"
@@ -302,9 +294,7 @@ test("two renders of the same release are the same, but for the generated Secret
 })
 
 test("generated Secrets are kept on uninstall; existingSecret replaces each", () => {
-  const generated = render(...BASE, "--set", "localModel.enabled=true").filter(
-    o => o.kind === "Secret",
-  )
+  const generated = render(...BASE).filter(o => o.kind === "Secret")
   const kept = generated.filter(s => s.metadata.annotations?.["helm.sh/resource-policy"] === "keep")
   assert.deepEqual(kept.map(s => s.metadata.name).sort(), [
     "acme-identity",
@@ -317,8 +307,6 @@ test("generated Secrets are kept on uninstall; existingSecret replaces each", ()
 
   const own = render(
     ...BASE,
-    "--set",
-    "localModel.enabled=true",
     "--set",
     "postgres.existingSecret=pg",
     "--set",
@@ -398,8 +386,6 @@ test("Ingress routes the public address to the web", () => {
   const ingress = render(
     ...BASE,
     "--set",
-    "localModel.enabled=true",
-    "--set",
     "ingress.enabled=true",
     "--set",
     "ingress.className=nginx",
@@ -414,7 +400,7 @@ test("Ingress routes the public address to the web", () => {
 })
 
 test("each pod takes connections only from the pods that use it; the web from anywhere", () => {
-  const objects = render(...BASE, "--set", "localModel.enabled=true")
+  const objects = render(...BASE)
   const component = (labels: K8s) => labels["app.kubernetes.io/component"]
   const policies = objects.filter(o => o.kind === "NetworkPolicy")
   const allowed: Record<string, string[]> = {}
@@ -459,29 +445,17 @@ test("each pod takes connections only from the pods that use it; the web from an
   ).filter(o => o.kind === "NetworkPolicy")
   assert.ok(!external.some(p => ["postgres", "model"].includes(component(p.metadata.labels))))
   assert.deepEqual(
-    render(
-      ...BASE,
-      "--set",
-      "localModel.enabled=true",
-      "--set",
-      "networkPolicy.enabled=false",
-    ).filter(o => o.kind === "NetworkPolicy"),
+    render(...BASE, "--set", "networkPolicy.enabled=false").filter(o => o.kind === "NetworkPolicy"),
     [],
   )
 })
 
 test("the scheduler's interval is at least 10 seconds", () => {
   assert.match(
-    renderFails(
-      ...BASE,
-      "--set",
-      "localModel.enabled=true",
-      "--set",
-      "scheduler.intervalSeconds=9",
-    ),
+    renderFails(...BASE, "--set", "scheduler.intervalSeconds=9"),
     /scheduler.intervalSeconds must be at least 10/,
   )
-  render(...BASE, "--set", "localModel.enabled=true", "--set", "scheduler.intervalSeconds=10")
+  render(...BASE, "--set", "scheduler.intervalSeconds=10")
 })
 
 // Pod templates by workload: a change to one restarts that workload's pods.
@@ -502,9 +476,7 @@ test("a new chart version restarts no pod: the chart at 0.1.0 and 0.2.0 renders 
       )
       return out.trim().split(" ").pop() as string
     })
-    const [older, newer] = charts.map(chart =>
-      podTemplates(renderChart(chart, ...BASE, "--set", "localModel.enabled=true")),
-    )
+    const [older, newer] = charts.map(chart => podTemplates(renderChart(chart, ...BASE)))
     assert.ok(Object.keys(older).length >= 10)
     assert.deepEqual(newer, older)
   } finally {
@@ -514,10 +486,8 @@ test("a new chart version restarts no pod: the chart at 0.1.0 and 0.2.0 renders 
 
 test("a new digest for one image changes only that workload's pod template", () => {
   const digest = `sha256:${"b".repeat(64)}`
-  const before = podTemplates(render(...BASE, "--set", "localModel.enabled=true"))
-  const after = podTemplates(
-    render(...BASE, "--set", "localModel.enabled=true", "--set", `images.api.digest=${digest}`),
-  )
+  const before = podTemplates(render(...BASE))
+  const after = podTemplates(render(...BASE, "--set", `images.api.digest=${digest}`))
   const changed = Object.keys(before).filter(
     name => JSON.stringify(before[name]) !== JSON.stringify(after[name]),
   )

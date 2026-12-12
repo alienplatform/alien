@@ -85,7 +85,7 @@ scheduler:
   # most once every two minutes, and records the run.
   intervalSeconds: 60
 
-# Any OpenAI-compatible endpoint. Leave url empty to use localModel.
+# Any OpenAI-compatible endpoint. Setting url uses it and the in-chart model (localModel) does not run.
 model:
   # The base address, ending in /v1, for example https://api.openai.com/v1.
   url: ""
@@ -97,10 +97,10 @@ model:
   existingSecret: ""
 
 # A small CPU-only model in the chart (acme/model: llama.cpp with Qwen2.5-0.5B-Instruct and
-# bge-small-en-v1.5), for a try-out with no account and for sites with no internet. When enabled it
-# replaces model.url.
+# bge-small-en-v1.5), for a try-out with no account and for sites with no internet. On by default,
+# so the chart installs with nothing set; model.url, when set, wins.
 localModel:
-  enabled: false
+  enabled: true
   threads: 2
   resources:
     requests:
