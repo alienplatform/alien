@@ -1,0 +1,3 @@
+*.tfvars
+*.tfvars.json
+*.tfplan
