@@ -24,6 +24,16 @@ if grep -q '^kind: Secret$' <<<"$own"; then fail "renders a Secret with existing
 [ "$(grep -c 'secretKeyRef:' <<<"$own")" = 2 ] || fail "expected two secretKeyRefs"
 [ "$(grep -A1 'secretKeyRef:' <<<"$own" | grep -c 'name: x$')" = 2 ] || fail "pods do not read x"
 
+# Each release gives the chart a new version. Only the objects' own labels may change with it: a
+# changed pod template restarts the pod, Postgres too.
+next=$(mktemp -d)
+cp -R chart "$next/chart"
+sed -i.bak -e 's/^version:.*/version: 9.9.9/' -e 's/^appVersion:.*/appVersion: "9.9.9"/' "$next/chart/Chart.yaml"
+newer=$(helm template acme "$next/chart" --set images.api=acme/api:1 --set postgres.existingSecret=x)
+rm -rf "$next"
+changed=$({ diff <(echo "$own") <(echo "$newer") || true; } | grep '^[<>]') || fail "the new chart version is nowhere in the render"
+if grep -vE '^[<>]     helm\.sh/chart: ' <<<"$changed"; then fail "a new chart version changes more than the objects' labels"; fi
+
 # Helm saves a dependency as a .tgz in charts/ and must then read it: `alien init` adds one.
 copy=$(mktemp -d)
 trap 'rm -rf "$copy"' EXIT
