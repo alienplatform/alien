@@ -32,7 +32,7 @@ jobs:
         with:
           node-version: 22.18.0
           cache: npm
-          cache-dependency-path: examples/helm-chart/src/package-lock.json
+          cache-dependency-path: examples/helm-chart/api/package-lock.json
 
       - uses: azure/setup-helm@v5
         with:
@@ -40,15 +40,15 @@ jobs:
 
       - name: Install the api's dependencies
         run: npm ci
-        working-directory: examples/helm-chart/src
+        working-directory: examples/helm-chart/api
 
       - name: Type check
         run: npm run typecheck
-        working-directory: examples/helm-chart/src
+        working-directory: examples/helm-chart/api
 
       - name: API tests against Postgres
         run: npm test
-        working-directory: examples/helm-chart/src
+        working-directory: examples/helm-chart/api
 
       - name: Chart checks
         run: ./test-chart.sh

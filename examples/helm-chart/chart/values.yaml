@@ -1,6 +1,8 @@
-# Image references by id. The api's template reads `.Values.images.api`.
+# Image references by id: the api's template reads `.Values.images.api`, Postgres's
+# `.Values.images.postgres`.
 images:
   api: ""
+  postgres: postgres:16-alpine
 
 # Secrets for pulling the images from a private registry, used by every pod.
 imagePullSecrets: []
@@ -16,7 +18,6 @@ api:
       memory: 128Mi
 
 postgres:
-  image: postgres:16-alpine
   # A Secret with a `password` key to use instead of the generated one. Set it where the chart is
   # rendered without a cluster (Argo CD, `helm template`), which cannot keep a generated password.
   existingSecret: ""

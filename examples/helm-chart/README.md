@@ -1,15 +1,14 @@
 # helm-chart
 
-> **Note:** this folder holds the product without its Alien integration yet. `alien init` adds
-> `alien.yaml`, the operator dependency in `chart/Chart.yaml` and the pull secret in
-> `chart/values.yaml` (the files listed under `alien_files` in `example.yaml`).
-
 Acme's product, shipped as a Helm chart into a Kubernetes cluster the customer already runs: an
 API and its Postgres database.
 
-- `src/`: the API. TypeScript on Node 22, using only `node:http` and `pg`.
+- `api/`: the API. TypeScript on Node 22, using only `node:http` and `pg`.
 - `chart/`: Acme's own chart, named `acme`. The API as a Deployment and Service, Postgres as a
   StatefulSet and Service. The chart reads the API's image from `images.api`.
+
+Everything here is the product as it is before Alien. [Add Alien](#add-alien) shows what
+`alien init` adds.
 
 ## The API
 
@@ -31,7 +30,7 @@ there after two minutes.
 Run its tests against a real Postgres in Docker:
 
 ```sh
-cd src && npm ci && npm test
+cd api && npm ci && npm test
 ```
 
 Check that the chart lints and renders as described here (needs `helm`):
@@ -40,54 +39,95 @@ Check that the chart lints and renders as described here (needs `helm`):
 ./test-chart.sh
 ```
 
+## Get it
+
+You need `git`. Copy the example into a repo of its own, as Acme's repo would be:
+
+<!-- verify -->
+```sh
+git clone --quiet --depth 1 --branch v2 https://github.com/alienplatform/alien.git alien-examples
+cp -R alien-examples/examples/helm-chart acme
+cd acme
+git init --quiet && git add -A && git commit --quiet -m "Acme's product"
+```
+
 ## Install
 
-Build the image and push it where the cluster can pull it, then install the chart:
+You need `docker`, `helm`, `kubectl` and a cluster. `registry.example.com` stands for a registry
+your cluster can pull from: use yours.
 
+Build the API's image, push it and install the chart:
+
+<!-- verify -->
 ```sh
-docker build -t registry.example.com/acme/api:1 src
+docker build -t registry.example.com/acme/api:1 api
 docker push registry.example.com/acme/api:1
 helm install acme ./chart --namespace acme --create-namespace \
   --set images.api=registry.example.com/acme/api:1
-kubectl -n acme rollout status deployment/acme-api
+kubectl -n acme rollout status deployment/acme-api --timeout=5m
 ```
 
-Try it:
+Check it: the API answers, and an item it stores reads back:
 
+<!-- verify -->
 ```sh
-kubectl -n acme port-forward service/acme-api 8080:80 &
-curl -s localhost:8080/healthz
-curl -s -X POST localhost:8080/items -d '{"name": "first"}'
-curl -s localhost:8080/items
+kubectl -n acme port-forward service/acme-api 8080:80 >/dev/null &
+forward=$!
+curl -fsS --retry 10 --retry-connrefused --retry-delay 1 localhost:8080/healthz
+curl -fsS -X POST localhost:8080/items -d '{"name": "first"}'
+curl -fsS localhost:8080/items | grep '"first"'
+kill $forward
 ```
 
 ## Update
 
 Build a new image and upgrade. Postgres keeps its data and its generated password:
 
+<!-- verify -->
 ```sh
-docker build -t registry.example.com/acme/api:2 src
+docker build -t registry.example.com/acme/api:2 api
 docker push registry.example.com/acme/api:2
 helm upgrade acme ./chart --namespace acme --reuse-values \
   --set images.api=registry.example.com/acme/api:2
-kubectl -n acme rollout status deployment/acme-api
+kubectl -n acme rollout status deployment/acme-api --timeout=5m
 ```
 
 ## Remove
 
-```sh
-helm uninstall acme --namespace acme
-```
+Uninstalling keeps Postgres's volume and the Secret holding its password, so a mistaken uninstall
+loses nothing. To remove everything, delete them and the namespace too:
 
-Uninstalling keeps Postgres's volume and the Secret holding its password, so a mistaken
-uninstall loses nothing: installing again with the same release name finds both. To remove the
-data too:
-
+<!-- verify -->
 ```sh
+helm uninstall acme --namespace acme --wait
 kubectl -n acme delete secret acme-postgres
 kubectl -n acme delete pvc -l app.kubernetes.io/instance=acme,app.kubernetes.io/component=postgres
 kubectl delete namespace acme
 ```
+
+## Add Alien
+
+You need `alien`. Sign in: `alien login` shows a code and opens the browser; enter the code there
+and choose your workspace:
+
+<!-- verify -->
+```sh
+alien login
+```
+
+`alien init` writes `alien.yaml`, adds the operator chart, served from your workspace, as a
+dependency in `chart/Chart.yaml`, and adds its pull secret to `chart/values.yaml`. The address it
+writes is your workspace's own. Read the diff and commit it:
+
+<!-- verify -->
+```sh
+alien init
+git diff
+git add -A && git commit --quiet -m "Alien"
+```
+
+Your workspace does not serve the operator chart yet, so `helm dependency build` cannot pull it
+until that lands. Installing through an Alien release comes with `alien release`.
 
 ## Argo CD and other renderers
 
