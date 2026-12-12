@@ -4,6 +4,15 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+node <<'JS'
+const { packages } = require("./package-lock.json")
+for (const [path, pkg] of Object.entries(packages)) {
+  if (!pkg.dev && (pkg.hasInstallScript || pkg.os || pkg.cpu)) {
+    throw new Error(`${path} has an install script or platform constraints. Install dependencies on the target platform.`)
+  }
+}
+JS
+
 # The same images the chart pins.
 PGVECTOR=pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
 RABBITMQ=rabbitmq:4-alpine@sha256:c71e1fed771e837b535e8dc6f54f09b6048190b71e85003d02afc07e6542f0df
