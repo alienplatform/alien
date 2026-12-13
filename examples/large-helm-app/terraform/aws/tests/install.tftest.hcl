@@ -74,6 +74,13 @@ run "existing_vpc" {
 run "safe_defaults" {
   command = plan
   assert {
+    condition = anytrue([
+      for setting in coalesce(helm_release.acme.set, []) :
+      setting.name == "acme-operator.identityProof.enabled" && setting.value == "true"
+    ])
+    error_message = "Enable operator identity proof on EKS."
+  }
+  assert {
     condition = alltrue([
       local.database.deletion_protection,
       !local.database.skip_final_snapshot,

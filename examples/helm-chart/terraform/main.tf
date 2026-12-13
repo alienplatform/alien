@@ -48,6 +48,7 @@ resource "helm_release" "acme" {
   set = concat(
     [{ name = "api.logLevel", value = var.log_level }],
     var.ca_bundle == null ? [] : [{ name = "global.caBundle", value = file(var.ca_bundle) }],
+    var.identity_proof ? [{ name = "${var.chart}-operator.identityProof.enabled", value = "true" }] : [],
   )
   set_sensitive = [
     { name = "${var.chart}-operator.enrollment.code", value = var.setup_code },

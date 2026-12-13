@@ -17,6 +17,9 @@ chart      = "acme"
 namespace  = "globex"
 ```
 
+If the setup command includes `identityProof.enabled=true` (EKS, GKE and AKS
+links), add `identity_proof = true` to `terraform.tfvars`. Otherwise, leave it unset.
+
 Check the kubeconfig's current context. Give Terraform permission to read
 the `acme-pull` Secret in the release namespace.
 Helm installs the newest chart on the first apply. The operator manages

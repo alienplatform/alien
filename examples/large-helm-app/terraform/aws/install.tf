@@ -70,6 +70,9 @@ resource "helm_release" "acme" {
     global   = { caBundle = local.db_ca }
     postgres = local.postgres
   })]
+  set = [
+    { name = "${var.chart}-operator.identityProof.enabled", value = "true" }
+  ]
   set_sensitive = [
     { name = "${var.chart}-operator.enrollment.code", value = var.setup_code }
   ]

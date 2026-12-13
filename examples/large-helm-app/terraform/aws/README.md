@@ -3,7 +3,8 @@
 Use this directory as a Terraform root. One apply creates an EKS cluster
 and a private RDS PostgreSQL 16 database, prepares the database from a
 Kubernetes Job and installs the chart from your vendor's setup link.
-The operator manages chart versions after the install.
+This root enables operator identity proof for EKS. The operator manages
+chart versions after the install.
 
 This is a small trial installation. It runs one `t3.large` node, one
 `db.t4g.micro` database with 20 GiB of encrypted storage and, for a new
