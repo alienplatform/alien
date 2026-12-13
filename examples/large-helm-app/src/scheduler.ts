@@ -79,7 +79,8 @@ onShutdown(server, async () => {
 start(async () => {
   await waitFor("postgres", () => migrate(pool))
   // Batch schedulers launch short-lived workers outside the Helm release.
-  if (process.env.BATCH_JOB) await writeResource("POST", "apis/batch/v1", "jobs", process.env.BATCH_JOB)
+  if (process.env.BATCH_JOB)
+    await writeResource("POST", "apis/batch/v1", "jobs", process.env.BATCH_JOB)
   schemaReady = true
   await broker.connect()
   valkey = await connectValkey()

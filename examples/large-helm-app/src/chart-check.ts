@@ -26,7 +26,9 @@ function render(...args: string[]): K8s[] {
 }
 
 function renderChart(chart: string, ...args: string[]): K8s[] {
-  const out = execFileSync("helm", ["template", "acme", chart, ...VALUES, ...args], { encoding: "utf8" })
+  const out = execFileSync("helm", ["template", "acme", chart, ...VALUES, ...args], {
+    encoding: "utf8",
+  })
   return parseAllDocuments(out)
     .map(d => d.toJS())
     .filter(Boolean)
@@ -34,7 +36,10 @@ function renderChart(chart: string, ...args: string[]): K8s[] {
 
 function renderFails(...args: string[]): string {
   try {
-    execFileSync("helm", ["template", "acme", CHART, ...VALUES, ...args], { encoding: "utf8", stdio: "pipe" })
+    execFileSync("helm", ["template", "acme", CHART, ...VALUES, ...args], {
+      encoding: "utf8",
+      stdio: "pipe",
+    })
   } catch (error) {
     return String((error as { stderr: string }).stderr)
   }
@@ -118,7 +123,8 @@ test("every pod meets Pod Security restricted, and Acme's containers have read-o
       assert.equal(c.securityContext.allowPrivilegeEscalation, false, c.name)
       assert.deepEqual(c.securityContext.capabilities, { drop: ["ALL"] }, c.name)
       assert.equal(c.securityContext.readOnlyRootFilesystem, true, c.name)
-      if (w.kind !== "Job" && containers(w).includes(c)) assert.ok(c.readinessProbe, `${c.name} has a readiness probe`)
+      if (w.kind !== "Job" && containers(w).includes(c))
+        assert.ok(c.readinessProbe, `${c.name} has a readiness probe`)
       assert.ok(c.resources.requests.cpu && c.resources.requests.memory, c.name)
     }
     const component = w.metadata.labels["app.kubernetes.io/component"]
@@ -241,7 +247,9 @@ test("global settings reach every workload and every container", () => {
 })
 
 test("each Node service starts its own release target without a chart command override", () => {
-  const config = parseAllDocuments(readFileSync(new URL("../alien.yaml", import.meta.url), "utf8"))[0].toJS()
+  const config = parseAllDocuments(
+    readFileSync(new URL("../alien.yaml", import.meta.url), "utf8"),
+  )[0].toJS()
   const objects = render(...BASE)
   for (const name of SERVICES) {
     const { build, helm } = config.images[name]
@@ -249,7 +257,9 @@ test("each Node service starts its own release target without a chart command ov
     for (const field of ["registry", "repository", "tag", "digest"]) {
       assert.equal(helm[field], `images.${name}.${field}`)
     }
-    const service = objects.find(o => o.kind === "Deployment" && o.metadata.labels["app.kubernetes.io/component"] === name)
+    const service = objects.find(
+      o => o.kind === "Deployment" && o.metadata.labels["app.kubernetes.io/component"] === name,
+    )
     const container = containers(service)[0]
     assert.equal(container.image, `registry.example.com/acme/${name}:1`)
     assert.equal(container.command, undefined)
@@ -317,7 +327,9 @@ test("two renders of the same release are the same, but for the generated Secret
     ]),
   ]
   const out = (extra: string[]) =>
-    execFileSync("helm", ["template", "acme", CHART, ...VALUES, ...own, ...extra], { encoding: "utf8" })
+    execFileSync("helm", ["template", "acme", CHART, ...VALUES, ...own, ...extra], {
+      encoding: "utf8",
+    })
   assert.equal(out([]), out(["--is-upgrade"]))
   for (const file of readdirSync(join(CHART, "templates"))) {
     const text = readFileSync(join(CHART, "templates", file), "utf8")
@@ -359,7 +371,8 @@ test("generated Secrets are kept on uninstall; existingSecret replaces each", ()
   const refs = new Set<string>()
   for (const w of workloads(own))
     for (const c of containers(w))
-      for (const e of c.env ?? []) if (e.valueFrom?.secretKeyRef) refs.add(e.valueFrom.secretKeyRef.name)
+      for (const e of c.env ?? [])
+        if (e.valueFrom?.secretKeyRef) refs.add(e.valueFrom.secretKeyRef.name)
   assert.deepEqual([...refs].sort(), ["id", "mq", "pg", "rd"])
 })
 
@@ -387,7 +400,16 @@ test("external Postgres, RabbitMQ, Valkey and model replace the in-chart ones", 
     workloads(objects)
       .map(w => w.metadata.name)
       .sort(),
-    ["acme-api", "acme-bootstrap-1", "acme-identity", "acme-migrate-1", "acme-postgres", "acme-scheduler", "acme-web", "acme-worker"],
+    [
+      "acme-api",
+      "acme-bootstrap-1",
+      "acme-identity",
+      "acme-migrate-1",
+      "acme-postgres",
+      "acme-scheduler",
+      "acme-web",
+      "acme-worker",
+    ],
   )
   const api = containers(workloads(objects).find(w => w.metadata.name === "acme-api"))[0]
   const env = Object.fromEntries(
@@ -464,7 +486,9 @@ test("each pod takes connections only from the pods that use it; the web from an
     worker: [],
   })
   // Every workload but the web has its policy, and each policy selects a workload's pods.
-  const pods = workloads(objects).filter(w => w.kind !== "Job").map(w => component(template(w).metadata.labels))
+  const pods = workloads(objects)
+    .filter(w => w.kind !== "Job")
+    .map(w => component(template(w).metadata.labels))
   assert.deepEqual(
     pods.filter(c => !(c in allowed)),
     ["web"],
@@ -539,7 +563,10 @@ test("a new digest for one image changes only that workload's pod template", () 
 
 test("the install needs an address and a supported Postgres tag even with a digest", () => {
   assert.match(renderFails("--set", "publicUrl="), /publicUrl must be set/)
-  assert.match(renderFails(...BASE, "--set", "images.postgres.tag=unknown"), /unsupported Postgres tag/)
+  assert.match(
+    renderFails(...BASE, "--set", "images.postgres.tag=unknown"),
+    /unsupported Postgres tag/,
+  )
 })
 
 test("the migration runs before each revision and can take over ten minutes", () => {
@@ -548,8 +575,14 @@ test("the migration runs before each revision and can take over ten minutes", ()
   assert.equal(revision.data.revision, "1")
   const job = objects.find(o => o.kind === "Job" && o.metadata.name === "acme-migrate-1")
   assert.equal(job.metadata.annotations["helm.sh/hook"], "pre-install,pre-upgrade")
-  assert.ok(Number(job.metadata.annotations["helm.sh/hook-weight"] ?? 0) > -80, "migration must follow registration")
-  assert.equal(job.metadata.annotations["helm.sh/hook-delete-policy"], "before-hook-creation,hook-succeeded")
+  assert.ok(
+    Number(job.metadata.annotations["helm.sh/hook-weight"] ?? 0) > -80,
+    "migration must follow registration",
+  )
+  assert.equal(
+    job.metadata.annotations["helm.sh/hook-delete-policy"],
+    "before-hook-creation,hook-succeeded",
+  )
   assert.equal(containers(job)[0].image, "registry.example.com/acme/api:1")
   assert.deepEqual(containers(job)[0].args, ["605"])
 })
@@ -575,7 +608,9 @@ test("each service has its own account and database clients wait for Postgres", 
 })
 
 test("the copied Postgres image has a supported vendor tag and a separate digest", () => {
-  const config = parseAllDocuments(readFileSync(new URL("../alien.yaml", import.meta.url), "utf8"))[0].toJS()
+  const config = parseAllDocuments(
+    readFileSync(new URL("../alien.yaml", import.meta.url), "utf8"),
+  )[0].toJS()
   const { from, helm } = config.images.postgres
   const [ref, digest] = from.split("@")
   const tag = ref.split(":").at(-1)
@@ -590,19 +625,31 @@ test("the copied Postgres image has a supported vendor tag and a separate digest
 
 test("only the bootstrap Job can populate the mounted key", () => {
   const objects = render(...BASE, "--namespace", "team-a")
-  const find = (kind: string) => objects.find(o => o.kind === kind && o.metadata.name === "acme-bootstrap")
-  assert.deepEqual(find("Role").rules, [{
-    apiGroups: [""], resources: ["secrets"], resourceNames: ["acme-bootstrap-1"], verbs: ["patch"],
-  }])
+  const find = (kind: string) =>
+    objects.find(o => o.kind === kind && o.metadata.name === "acme-bootstrap")
+  assert.deepEqual(find("Role").rules, [
+    {
+      apiGroups: [""],
+      resources: ["secrets"],
+      resourceNames: ["acme-bootstrap-1"],
+      verbs: ["patch"],
+    },
+  ])
   assert.deepEqual(find("RoleBinding").subjects, [
     { kind: "ServiceAccount", name: "acme-bootstrap", namespace: "team-a" },
   ])
   assert.equal(find("RoleBinding").roleRef.name, "acme-bootstrap")
-  assert.equal(objects.find(o => o.kind === "Secret" && o.metadata.name === "acme-bootstrap-1").data, undefined)
+  assert.equal(
+    objects.find(o => o.kind === "Secret" && o.metadata.name === "acme-bootstrap-1").data,
+    undefined,
+  )
   for (const w of workloads(objects)) {
     const pod = template(w).spec
     const bootstrap = w.metadata.name === "acme-bootstrap-1"
-    assert.equal(pod.automountServiceAccountToken, bootstrap || w.metadata.name === "acme-scheduler")
+    assert.equal(
+      pod.automountServiceAccountToken,
+      bootstrap || w.metadata.name === "acme-scheduler",
+    )
     if (bootstrap) assert.equal(pod.serviceAccountName, "acme-bootstrap")
     if (!["api", "web", "worker", "scheduler", "indexer"].includes(containers(w)[0].name)) continue
     const init = pod.initContainers[0]
@@ -615,16 +662,24 @@ test("only the bootstrap Job can populate the mounted key", () => {
 test("a bootstrap timeout names the missing Secret and key", () => {
   const api = render().find(o => o.kind === "Deployment" && o.metadata.name === "acme-api")
   const [shell, flags, script] = template(api).spec.initContainers[0].command
-  const result = spawnSync(shell, [flags, `timeout() { return 124; }\n${script}`], { encoding: "utf8" })
+  const result = spawnSync(shell, [flags, `timeout() { return 124; }\n${script}`], {
+    encoding: "utf8",
+  })
   assert.notEqual(result.status, 0)
   assert.match(result.stderr, /Secret acme-bootstrap-1.*key/)
 })
 
 test("the scheduler submits a tokenless batch Job with the rewritten scheduler image and pull secret", () => {
   const digest = "sha256:" + "a".repeat(64)
-  const objects = render(...BASE, "--namespace", "team-a", "--set",
-    `images.scheduler.digest=${digest},imagePullSecrets[0].name=acme-pull`)
-  const find = (kind: string) => objects.find(o => o.kind === kind && o.metadata.name === "acme-scheduler")
+  const objects = render(
+    ...BASE,
+    "--namespace",
+    "team-a",
+    "--set",
+    `images.scheduler.digest=${digest},imagePullSecrets[0].name=acme-pull`,
+  )
+  const find = (kind: string) =>
+    objects.find(o => o.kind === kind && o.metadata.name === "acme-scheduler")
   const scheduler = containers(find("Deployment"))[0]
   const job = JSON.parse(scheduler.env.find((e: K8s) => e.name === "BATCH_JOB").value)
   const pod = template(job).spec
@@ -633,9 +688,13 @@ test("the scheduler submits a tokenless batch Job with the rewritten scheduler i
   assert.equal(pod.containers[0].image, `registry.example.com/acme/scheduler@${digest}`)
   assert.deepEqual(pod.imagePullSecrets, [{ name: "acme-pull" }])
   assert.equal(pod.automountServiceAccountToken, false)
-  assert.deepEqual(find("Role").rules, [{
-    apiGroups: ["batch"], resources: ["jobs"], verbs: ["create", "get", "list", "delete"],
-  }])
+  assert.deepEqual(find("Role").rules, [
+    {
+      apiGroups: ["batch"],
+      resources: ["jobs"],
+      verbs: ["create", "get", "list", "delete"],
+    },
+  ])
   assert.deepEqual(find("RoleBinding").subjects, [
     { kind: "ServiceAccount", name: "acme-scheduler", namespace: "team-a" },
   ])
