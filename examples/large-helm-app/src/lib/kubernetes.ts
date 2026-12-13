@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs"
 import { request } from "node:https"
+import { waitFor } from "./service.ts"
 
 const account = (file: string) =>
   readFileSync(`/var/run/secrets/kubernetes.io/serviceaccount/${file}`, "utf8").trim()
@@ -32,4 +33,8 @@ export function writeResource(
     req.setTimeout(10000, () => req.destroy(new Error(`${method} ${resource} timed out`)))
     req.end(body)
   })
+}
+
+export function submitBatchJob(job: string, write = writeResource) {
+  return waitFor("batch job", () => write("POST", "apis/batch/v1", "jobs", job))
 }
