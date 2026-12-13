@@ -40,6 +40,10 @@ the registry. A digest pins it; else the tag, which on Acme's own images default
 */}}
 {{- define "acme.image" -}}
 {{- $i := get .ctx.Values.images .name -}}
+{{/* Only supported Postgres versions can open the data volume, even when pinned by digest. */}}
+{{- if and (eq .name "postgres") (not (has $i.tag (list "pg16"))) -}}
+{{- fail "unsupported Postgres tag, expected pg16" -}}
+{{- end -}}
 {{- $ref := $i.repository | required (printf "images.%s.repository must be set" .name) -}}
 {{- with .ctx.Values.global.imageRegistry | default $i.registry -}}
 {{- $ref = printf "%s/%s" . $ref -}}
@@ -61,7 +65,10 @@ the registry. A digest pins it; else the tag, which on Acme's own images default
 imagePullSecrets:
   {{- toYaml . | nindent 2 }}
 {{- end }}
-automountServiceAccountToken: false
+{{- if .component }}
+serviceAccountName: {{ include "acme.name" . }}
+{{- end }}
+automountServiceAccountToken: {{ .token | default false }}
 {{- with .ctx.Values.global.priorityClassName }}
 priorityClassName: {{ . }}
 {{- end }}
@@ -70,12 +77,14 @@ securityContext:
   {{- if not .ctx.Values.openshift.enabled }}
   {{- $base = merge $base (.user | default dict) }}
   {{- end }}
-  {{- toYaml (mergeOverwrite $base (deepCopy .ctx.Values.global.podSecurityContext)) | nindent 2 }}
+  {{- toYaml (mergeOverwrite $base (deepCopy (.ctx.Values.global.podSecurityContext | default dict))) | nindent 2 }}
 {{- end }}
 
 {{/* Pod annotations: global.annotations, plus checksums of what the pod reads at start. */}}
 {{- define "acme.podAnnotations" -}}
 {{- $a := deepCopy (.ctx.Values.global.annotations | default dict) -}}
+{{/* A chart version change rolls every workload, even with unchanged images. */}}
+{{- $_ := set $a "acme.example/chart-version" .ctx.Chart.Version -}}
 {{- with .ctx.Values.global.caBundle }}
 {{- $_ := set $a "checksum/ca-bundle" (sha256sum .) -}}
 {{- end }}
@@ -95,14 +104,14 @@ capabilities:
   drop: ["ALL"]
 {{- end }}
 
-{{/* NO_PROXY: the chart's own services and the cluster, then global.proxy.noProxy. */}}
+{{/* NO_PROXY: the chart's own services and the cluster, then global.noProxy. */}}
 {{- define "acme.noProxy" -}}
 {{- $r := .Release.Name -}}
 {{- $own := list "localhost" "127.0.0.1" ".svc" ".cluster.local" -}}
 {{- range list "api" "web" "identity" "model" "postgres" "rabbitmq" "valkey" -}}
 {{- $own = append $own (printf "%s-%s" $r .) -}}
 {{- end -}}
-{{- with .Values.global.proxy.noProxy -}}
+{{- with .Values.global.noProxy -}}
 {{- $own = append $own . -}}
 {{- end -}}
 {{- join "," $own -}}
@@ -110,16 +119,15 @@ capabilities:
 
 {{/* Environment every container gets: the proxy and the CA bundle. */}}
 {{- define "acme.globalEnv" -}}
-{{- $p := .Values.global.proxy -}}
-{{- if or $p.http $p.https }}
+{{- if .Values.global.proxy }}
 - name: HTTP_PROXY
-  value: {{ $p.http | quote }}
+  value: {{ .Values.global.proxy | quote }}
 - name: http_proxy
-  value: {{ $p.http | quote }}
+  value: {{ .Values.global.proxy | quote }}
 - name: HTTPS_PROXY
-  value: {{ $p.https | quote }}
+  value: {{ .Values.global.proxy | quote }}
 - name: https_proxy
-  value: {{ $p.https | quote }}
+  value: {{ .Values.global.proxy | quote }}
 - name: NO_PROXY
   value: {{ include "acme.noProxy" . | quote }}
 - name: no_proxy
@@ -283,7 +291,8 @@ One of Acme's five services as a Deployment: ctx, component, replicas, env (rend
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "acme.name" . }}
+  {{/* The indexer and its database share a name across kinds, with distinct selectors. */}}
+  name: {{ if eq .component "indexer" }}{{ $ctx.Release.Name }}-postgres{{ else }}{{ include "acme.name" . }}{{ end }}
   labels:
     {{- include "acme.componentLabels" . | nindent 4 }}
 spec:
@@ -304,7 +313,43 @@ spec:
         {{- include "acme.stableLabels" . | nindent 8 }}
       {{- include "acme.podAnnotations" (dict "ctx" $ctx) | nindent 6 }}
     spec:
-      {{- include "acme.podSpec" (dict "ctx" $ctx) | nindent 6 }}
+      {{- include "acme.podSpec" . | nindent 6 }}
+      initContainers:
+        - name: wait-bootstrap
+          image: {{ include "acme.image" (dict "ctx" $ctx "name" .component) }}
+          # Kubelet can take a minute to refresh an optional Secret volume. Allow three minutes.
+          command:
+            - sh
+            - -ec
+            - |
+              if ! timeout 180 sh -c 'until test -s /bootstrap/key; do sleep 2; done'; then
+                echo "Secret {{ $ctx.Release.Name }}-bootstrap-{{ $ctx.Release.Revision }} has no readable, nonempty key" >&2
+                exit 1
+              fi
+          volumeMounts:
+            - name: bootstrap
+              mountPath: /bootstrap
+              readOnly: true
+          securityContext:
+            {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}
+          resources:
+            {{- toYaml $ctx.Values.resources | nindent 12 }}
+      {{- if ne .component "web" }}
+        - name: wait-postgres
+          image: {{ include "acme.image" (dict "ctx" $ctx "name" .component) }}
+          command: ["node", "wait-postgres.ts"]
+          securityContext:
+            {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}
+          resources:
+            {{- toYaml $ctx.Values.resources | nindent 12 }}
+          env:
+            {{- include "acme.postgresEnv" $ctx | nindent 12 }}
+            {{- include "acme.globalEnv" $ctx | nindent 12 }}
+          {{- with include "acme.caVolumeMount" $ctx }}
+          volumeMounts:
+            {{- . | nindent 12 }}
+          {{- end }}
+      {{- end }}
       containers:
         - name: {{ .component }}
           image: {{ include "acme.image" (dict "ctx" $ctx "name" .component) }}
@@ -331,8 +376,10 @@ spec:
           volumeMounts:
             {{- . | nindent 12 }}
           {{- end }}
-      {{- with include "acme.caVolume" $ctx }}
       volumes:
-        {{- . | nindent 8 }}
-      {{- end }}
+        - name: bootstrap
+          secret:
+            secretName: {{ $ctx.Release.Name }}-bootstrap-{{ $ctx.Release.Revision }}
+            optional: true
+        {{- include "acme.caVolume" $ctx | nindent 8 }}
 {{- end }}

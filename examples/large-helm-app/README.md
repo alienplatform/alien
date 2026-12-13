@@ -1,15 +1,11 @@
 # large-helm-app
 
-> **Note:** this folder holds the product without its Alien integration yet. `alien init` adds
-> `alien.yaml`, the operator dependency in `chart/Chart.yaml` and the pull secret in
-> `chart/values.yaml` (the files listed under `alien_files` in `example.yaml`).
-
 Acme's documents product, shipped as one Helm chart into a Kubernetes cluster the customer already
 runs: the stand-in for a large enterprise install. A signed-in user adds a document; a model
 reads it, says in one sentence what it is about, and makes it searchable.
 
-- `src/`: Acme's five services, in one TypeScript codebase on Node 22. One Dockerfile with one
-  build target per service.
+- `src/`: Acme's five services, in one TypeScript codebase on Node 22. Each service has a named
+  Dockerfile target and starts from its own image.
 - `model/`: `acme/model`, a small model that runs on CPU, for a try-out with no account and for
   sites with no internet.
 - `chart/`: Acme's chart, named `acme`. One namespace, no cluster-scoped objects.
@@ -55,24 +51,118 @@ The services' tests run against real Postgres with pgvector, RabbitMQ, Valkey an
 with a small OpenAI-compatible stub as the model:
 
 ```sh
-cd src && npm ci && npm test
+(cd src && npm ci && npm test)
 ```
 
 The chart's checks render it with every setting below and check each workload (needs `helm`):
 
 ```sh
-cd src && npm ci && cd .. && ./test-chart.sh
+(cd src && npm ci) && ./test-chart.sh
 ```
 
-## Install
+## Release with Alien
 
-Build Acme's six images and push them where the cluster can pull. `REGISTRY` is your registry:
+Not released yet: the `alien` CLI that does this replaces today's `alien`, whose `alien init`
+starts a new project from a template instead. This section describes it ahead of that release.
+
+Registration runs at Helm hook weight `-80` and creates the pull Secret. Pre-install hooks
+that need it must have a weight greater than `-80`. Acme's migration uses the default weight `0`.
+
+Start in a clean copy of this folder in its own Git repository. Use Bash, Docker with Buildx,
+Helm 3, kubectl, jq and the Alien CLI that supports Helm releases. The cluster needs a default
+StorageClass. For a plain Helm install instead, skip to [Install with Helm](#install-with-helm).
+
+Sign in outside the project and approve the code in your browser. Then initialize the project.
+`alien.yaml` already lists all six builds, the four images to copy and the values file.
+`alien init` replaces the example root key ID with yours and adds the operator dependency and
+pull secret. It also lets Helm package the operator dependency by removing the archive exclusion
+from `chart/.helmignore`. Review and commit those changes.
 
 ```sh
-REGISTRY=registry.example.com
-for service in api web worker indexer scheduler; do
-  docker build --target "$service" -t "$REGISTRY/acme/$service:1" src
-  docker push "$REGISTRY/acme/$service:1"
+(cd .. && alien login)
+alien init --non-interactive --values install.yaml
+git diff
+git add alien.yaml chart
+git commit -m "Initialize Acme"
+alien release --json
+alien links create --group Acme
+```
+
+Run the printed Helm install command on the target cluster and wait for the scheduler to start.
+Keep the enrollment code private.
+Set `NAMESPACE` to the namespace from that command. For a private CA, add
+`--set-file global.caBundle="$CA_FILE"` to the install command.
+
+```sh
+kubectl -n "$NAMESPACE" get pods
+kubectl -n "$NAMESPACE" wait --for=condition=complete job -l acme.example/batch=acme-1 --timeout=120s
+kubectl -n "$NAMESPACE" get events --field-selector involvedObject.kind=Pod,reason=Pulled | grep acme-batch-1-
+helm -n "$NAMESPACE" history acme
+helm -n "$NAMESPACE" get values acme -a -o json | jq -e '.images.postgres.tag == "pg16"'
+```
+
+Wait for Healthy in the dashboard. Check the running web service, then change its health response
+and publish a second release. The operator applies it automatically.
+
+```sh
+health="/api/v1/namespaces/$NAMESPACE/services/acme-web:http/proxy/healthz"
+kubectl get --raw "$health" | grep -x ok
+sed -i.bak 's/send(res, 200, "ok")/send(res, 200, "ok updated")/' src/lib/service.ts
+rm src/lib/service.ts.bak
+git add src/lib/service.ts
+git commit -m "Show the new release in the health response"
+alien release --json
+```
+
+Wait for the new release to show Healthy, then check the same endpoint again.
+
+```sh
+kubectl get --raw "$health" | grep -x 'ok updated'
+helm -n "$NAMESPACE" history acme
+kubectl -n "$NAMESPACE" get configmap acme-release -o jsonpath='{.data.revision}{"\n"}'
+kubectl -n "$NAMESPACE" get events --field-selector involvedObject.kind=Job,reason=Completed
+kubectl -n "$NAMESPACE" wait --for=condition=complete job -l acme.example/batch=acme-2 --timeout=120s
+kubectl -n "$NAMESPACE" get events --field-selector involvedObject.kind=Pod,reason=Pulled | grep acme-batch-2-
+kubectl -n "$NAMESPACE" get pods
+```
+
+Expect revision 2 and one successful migration Job per revision.
+
+### Publish the same commit again
+
+Alien assigns a new chart version to each release. This chart puts that version on every long-running
+workload’s pod template, so even the same commit rolls all ten workloads. The five Node services also use a
+new bootstrap Secret for each revision. Expect a brief interruption while the databases restart.
+The [smaller chart](../helm-chart/README.md#add-alien) shows how to check an unchanged
+release that keeps its pods.
+
+```sh
+git status --short
+alien release --json
+```
+
+Wait for revision 3 to be deployed and the dashboard to show Healthy on the newest release.
+Check that the web response is unchanged and each revision has one completed migration.
+
+```sh
+helm -n "$NAMESPACE" history acme
+kubectl get --raw "$health" | grep -x 'ok updated'
+kubectl -n "$NAMESPACE" get events --field-selector involvedObject.kind=Job,reason=Completed
+kubectl -n "$NAMESPACE" wait --for=condition=complete job -l acme.example/batch=acme-3 --timeout=120s
+kubectl -n "$NAMESPACE" get pods
+```
+
+Continue to [Remove](#remove).
+
+## Install with Helm
+
+Start from the chart before `alien init`. Set `REGISTRY` to a registry the cluster can pull from
+and `NAMESPACE` to the namespace for this install. Run the following in Bash.
+
+```sh
+for name in api web worker indexer scheduler; do
+  docker build --target "$name" -t "$REGISTRY/acme/$name:1" src
+  docker push "$REGISTRY/acme/$name:1"
 done
 docker build -t "$REGISTRY/acme/model:1" model
 docker push "$REGISTRY/acme/model:1"
@@ -80,7 +170,7 @@ docker push "$REGISTRY/acme/model:1"
 
 Each image is its own value, `images.<name>`: `registry`, `repository`, `tag` and `digest`. A
 digest pins the image when set, else the tag; an empty tag on Acme's images is the chart's
-`appVersion`. Point Acme's six at your registry:
+`appVersion`. Point all six Acme images at your registry:
 
 ```sh
 images=()
@@ -93,23 +183,27 @@ Both Dockerfiles build for `linux/amd64` and `linux/arm64`, as do the four third
 
 ### Try it with the model in the chart
 
-The namespace enforces Pod Security `restricted`, as many clusters do:
+The chart requires `publicUrl`. The supplied `install.yaml` sets it for port forwarding.
+For a new namespace, create it and enforce Pod Security `restricted`. Skip the first two
+commands when using an existing namespace.
 
 ```sh
-kubectl create namespace acme
-kubectl label namespace acme pod-security.kubernetes.io/enforce=restricted
-helm install acme ./chart --namespace acme \
+kubectl create namespace "$NAMESPACE"
+kubectl label namespace "$NAMESPACE" pod-security.kubernetes.io/enforce=restricted
+helm install acme ./chart --namespace "$NAMESPACE" -f install.yaml \
   "${images[@]}" \
   --wait --timeout 10m
-kubectl -n acme get pods
+kubectl -n "$NAMESPACE" get pods
+kubectl -n "$NAMESPACE" wait --for=condition=complete job -l acme.example/batch=acme-1 --timeout=120s
+kubectl -n "$NAMESPACE" get events --field-selector involvedObject.kind=Pod,reason=Pulled | grep acme-batch-1-
 ```
 
 Sign in as the test user `test@acme.example`. Its password is generated into the Secret
 `acme-identity`:
 
 ```sh
-kubectl -n acme get secret acme-identity -o jsonpath='{.data.password}' | base64 -d; echo
-kubectl -n acme port-forward service/acme-web 8080:80
+kubectl -n "$NAMESPACE" get secret acme-identity -o jsonpath='{.data.password}' | base64 -d; echo
+kubectl -n "$NAMESPACE" port-forward service/acme-web 8080:80
 ```
 
 Open <http://localhost:8080>, sign in, and add a document. Within seconds its row shows `ready`
@@ -121,8 +215,8 @@ Setting `model.url` to any OpenAI-compatible endpoint uses it, and the in-chart 
 The key goes in a Secret:
 
 ```sh
-kubectl -n acme create secret generic acme-model --from-literal=apiKey="$OPENAI_API_KEY"
-helm install acme ./chart --namespace acme \
+kubectl -n "$NAMESPACE" create secret generic acme-model --from-literal=apiKey="$OPENAI_API_KEY"
+helm install acme ./chart --namespace "$NAMESPACE" -f install.yaml \
   "${images[@]}" \
   --set model.url=https://api.openai.com/v1 \
   --set model.chatModel=gpt-4o-mini \
@@ -135,7 +229,8 @@ helm install acme ./chart --namespace acme \
 
 ## Settings for enterprise clusters
 
-Every workload takes these, so one value fixes them all.
+Supply shared settings at install time. Alien reserves these values for the environment admin,
+so leave them out of the release.
 
 ### A registry mirror: `global.imageRegistry`
 
@@ -173,10 +268,8 @@ and install with `--set global.imageRegistry="$MIRROR"`. To pin Acme's images by
 ```yaml
 # enterprise.yaml
 global:
-  proxy:
-    http: http://proxy.example.com:3128
-    https: http://proxy.example.com:3128
-    noProxy: .example.com
+  proxy: http://proxy.example.com:3128
+  noProxy: .example.com
   caBundle: |
     -----BEGIN CERTIFICATE-----
     ...
@@ -184,10 +277,10 @@ global:
 ```
 
 ```sh
-helm install acme ./chart --namespace acme -f enterprise.yaml ...
+helm install acme ./chart --namespace "$NAMESPACE" -f install.yaml -f enterprise.yaml ...
 ```
 
-Every workload gets `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` (the chart's own services,
+Every long-running workload gets `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` (the chart's own services,
 `.svc`, `.cluster.local` and `localhost` are always in it), and the bundle mounted at
 `/etc/acme/ca/ca.crt`. Acme's services trust it through `NODE_EXTRA_CA_CERTS` and send their model
 calls through the proxy; Dex trusts it through `SSL_CERT_DIR`.
@@ -199,9 +292,9 @@ two volumes' claims; `global.podSecurityContext` is merged over every pod's secu
 `global.priorityClassName` names every pod's PriorityClass.
 Set the labels and annotations at the first install: Kubernetes refuses a change to a StatefulSet's
 volume claims, so changing them later means deleting the two StatefulSets with
-`kubectl -n acme delete statefulset acme-postgres acme-rabbitmq --cascade=orphan` before the
+`kubectl -n "$NAMESPACE" delete statefulset acme-postgres acme-rabbitmq --cascade=orphan` before the
 upgrade (the volumes and their data stay), and relabelling the existing claims with
-`kubectl -n acme label pvc`.
+`kubectl -n "$NAMESPACE" label pvc`.
 
 Every pod runs as non-root with the `RuntimeDefault` seccomp profile, no added capabilities and no
 privilege escalation, and every container's root filesystem is read-only (Acme's six images and the
@@ -212,9 +305,9 @@ them.
 
 ### Network policies
 
-`networkPolicy.enabled` (on by default) gives every pod a NetworkPolicy: each takes connections only
+`networkPolicy.enabled` (on by default) gives each internal service a NetworkPolicy: each takes connections only
 from the chart's pods that use it. The api has no sign-in of its own, so only the web reaches it;
-Postgres takes the api, indexer and scheduler; RabbitMQ the api, worker, indexer and scheduler;
+Postgres takes the api, worker, indexer and scheduler; RabbitMQ the api, worker, indexer and scheduler;
 Valkey the web and scheduler; the model the api and worker; Dex the web. worker, indexer and
 scheduler take none. The web takes connections from anywhere, for the Ingress, the Route or a
 port-forward. They are enforced only where the cluster's network plugin enforces NetworkPolicy.
@@ -270,46 +363,106 @@ one, since the web and scheduler start every key with `<namespace>/<release>:`. 
 Postgres needs the `vector` extension created in its database once, by an admin:
 `create extension vector;`.
 
-## Update
+## Update with Helm
 
-Build every service again with a new tag, push, and upgrade. Only the workloads whose image
-changed restart, and a new version of the chart alone restarts nothing: Postgres and RabbitMQ keep
-their pods. Each Deployment starts one new pod and stops an old one only once the new one is
-ready. Documents, the generated passwords and signed-in sessions stay:
+The pre-install and pre-upgrade Job uses the API image to simulate migration time. It sleeps
+for five seconds by default. The services apply the schema under a database lock once Postgres
+exists. To exercise a long migration, set `migration.sleepSeconds=605` and choose a Helm timeout
+longer than the migration. Successful hooks are deleted. Inspect a failed Job before retrying.
+
+The indexer Deployment and Postgres StatefulSet both have the name `acme-postgres`. Use the kind
+as well as the name when inspecting them. Each service has its own ServiceAccount. The bootstrap
+Job and scheduler mount API tokens. The bootstrap Job fills a new Secret for the revision. The five
+Node services wait for its key. All except web also wait for Postgres.
+
+On startup the scheduler submits a short batch Job. The scheduler can create, get, list
+and delete Jobs in this namespace. Use a dedicated namespace because creating Jobs allows
+a service to run pods there. The batch pod runs without an API token and pulls the same
+image as the scheduler. Kubernetes removes the Job ten minutes after it finishes,
+even if you uninstall first.
+
+Each new chart version changes a pod annotation and restarts every workload, including the
+databases. Expect a brief interruption and sign in again after Valkey restarts. Documents and
+queued messages use persistent storage. To try an update with the same images, package a new
+chart version.
 
 ```sh
-for service in api web worker indexer scheduler; do
-  docker build --target "$service" -t "$REGISTRY/acme/$service:2" src
-  docker push "$REGISTRY/acme/$service:2"
-done
-docker build -t "$REGISTRY/acme/model:2" model
-docker push "$REGISTRY/acme/model:2"
-helm upgrade acme ./chart --namespace acme --reuse-values \
-  $(for name in api web worker indexer scheduler model; do echo --set "images.$name.tag=2"; done) \
-  --wait --timeout 10m
+helm package chart --version 0.2.0
+helm upgrade acme ./acme-0.2.0.tgz --namespace "$NAMESPACE" --reuse-values --wait --timeout 10m
+helm -n "$NAMESPACE" history acme
+kubectl -n "$NAMESPACE" get events --field-selector involvedObject.kind=Job,reason=Completed
+kubectl -n "$NAMESPACE" wait --for=condition=complete job -l acme.example/batch=acme-2 --timeout=120s
+kubectl -n "$NAMESPACE" get events --field-selector involvedObject.kind=Pod,reason=Pulled | grep acme-batch-2-
 ```
 
 ## Remove
 
 ```sh
-helm uninstall acme --namespace acme
+helm uninstall acme --namespace "$NAMESPACE" --wait
 ```
 
-This keeps the data and nothing else: the two volumes `data-acme-postgres-0` (documents and their
+Helm leaves failed hook Jobs behind. If the first install failed during migration, inspect
+the Job and its events before removing it. For revision 1, run the following after uninstall.
+
+```sh
+kubectl -n "$NAMESPACE" delete job acme-migrate-1
+```
+
+Helm can stop the operator before all application pods have exited. Completed batch Jobs
+and their pods remain until their ten-minute cleanup. With Alien, the app namespace keeps
+`acme-pull`. The operator namespace keeps its ServiceAccount and the identity, launch, state
+and pull Secrets for reinstall.
+
+With either install method, the default settings leave the app namespace
+with two PersistentVolumeClaims, `data-acme-postgres-0` (documents and their
 embeddings) and `data-acme-rabbitmq-0` (messages not yet processed), and the four generated Secrets
 `acme-postgres`, `acme-rabbitmq`, `acme-valkey` (their passwords) and `acme-identity` (the test
 user's password and the web's client secret). Valkey and the model keep no volume: sessions are
-lost, and the models are inside `acme/model`. The pods stop within a minute of the command. A
-mistaken uninstall loses nothing else: installing again with the same release name finds all of
-them.
+lost, and the models are inside `acme/model`. Reinstall with the same release name to reuse the
+claims and passwords.
 
-To erase everything:
+To erase just the app data and passwords after uninstall, delete the four Secrets and both claims.
 
 ```sh
-helm uninstall acme --namespace acme
-kubectl -n acme delete secret -l app.kubernetes.io/instance=acme
-kubectl -n acme delete pvc -l app.kubernetes.io/instance=acme
-kubectl delete namespace acme
+kubectl -n "$NAMESPACE" delete secret acme-postgres acme-rabbitmq acme-valkey acme-identity
+kubectl -n "$NAMESPACE" delete pvc data-acme-postgres-0 data-acme-rabbitmq-0
+```
+
+### Erase a disposable Alien install
+
+Only do this after uninstall if both namespaces belong exclusively to this example. Check
+the namespace names first. With the default install in `acme`, the operator runs in
+`acme-acme-operator`. Adjust the first line below if your operator namespace differs.
+Deleting these namespaces removes the remaining Secrets, ServiceAccounts and claims and
+forgets the operator identity. The storage class determines whether the underlying volumes
+are deleted. Back up any data you need first. A fresh install after erasure needs a new setup link.
+
+Helm also keeps a cluster-wide ValidatingAdmissionPolicy and its binding. They prevent
+ServiceAccounts from creating long-lived token Secrets. Check the names and labels with
+your cluster admin before deleting anything.
+
+```sh
+OPERATOR_NAMESPACE=acme-acme-operator
+kubectl -n "$NAMESPACE" get pvc,secret,job,serviceaccount
+kubectl -n "$OPERATOR_NAMESPACE" get secret,serviceaccount
+policy="$OPERATOR_NAMESPACE-no-token-secrets"
+kubectl get validatingadmissionpolicy "$policy" --show-labels
+kubectl get validatingadmissionpolicybinding "$policy" --show-labels
+```
+
+After confirming the contents, delete the app namespace first.
+
+```sh
+kubectl delete namespace "$NAMESPACE"
+kubectl delete namespace "$OPERATOR_NAMESPACE"
+```
+
+Only after both namespaces are gone, have the cluster admin remove the binding and policy
+if they belong exclusively to this install.
+
+```sh
+kubectl delete validatingadmissionpolicybinding "$policy"
+kubectl delete validatingadmissionpolicy "$policy"
 ```
 
 ## Argo CD and other renderers
@@ -321,16 +474,15 @@ connections. There, create the Secrets once and point the chart at them:
 
 ```sh
 for name in postgres rabbitmq valkey; do
-  kubectl -n acme create secret generic "acme-$name-password" \
+  kubectl -n "$NAMESPACE" create secret generic "acme-$name-password" \
     --from-literal=password="$(openssl rand -hex 24)"
 done
 password=$(openssl rand -hex 12)
-kubectl -n acme create secret generic acme-identity-own \
+kubectl -n "$NAMESPACE" create secret generic acme-identity-own \
   --from-literal=clientSecret="$(openssl rand -hex 24)" \
   --from-literal=password="$password" \
   --from-literal=hash="$(htpasswd -nbBC 10 '' "$password" | cut -d: -f2)"
 ```
 
 and set `postgres.existingSecret=acme-postgres-password`, `rabbitmq.existingSecret=acme-rabbitmq-password`,
-`valkey.existingSecret=acme-valkey-password` and `identity.existingSecret=acme-identity-own`. The
-chart then generates no Secret.
+`valkey.existingSecret=acme-valkey-password` and `identity.existingSecret=acme-identity-own`. The chart then uses your passwords. The bootstrap Job still populates its own key.

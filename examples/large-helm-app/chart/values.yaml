@@ -1,33 +1,16 @@
-# Settings every workload takes, so one change reaches them all.
-global:
-  # A registry that replaces the registry of every image, Acme's and third party (a mirror).
-  # The repository path, tag and digest stay as they are.
-  imageRegistry: ""
-  # Outbound HTTP(S) proxy, as HTTP_PROXY, HTTPS_PROXY and NO_PROXY in every workload. The
-  # chart's own services, .svc, .cluster.local and localhost are always added to NO_PROXY.
-  proxy:
-    http: ""
-    https: ""
-    noProxy: ""
-  # PEM certificates of a private certificate authority, trusted by every workload in addition
-  # to the public ones (Node reads it through NODE_EXTRA_CA_CERTS, Dex through SSL_CERT_DIR).
-  caBundle: ""
-  # Added to every object and every pod.
-  labels: {}
-  # Added to every pod and to the volumes' claims.
-  annotations: {}
-  # Merged over each pod's own securityContext, in every pod (for example fsGroupChangePolicy or
-  # supplementalGroups). Every pod already runs as non-root with the RuntimeDefault seccomp profile.
-  podSecurityContext: {}
-  # A PriorityClass for every pod. Empty uses the cluster's default.
-  priorityClassName: ""
+# The installer supplies shared settings such as the proxy and CA bundle.
+global: {}
 
 # Secrets for pulling the images from a private registry, used by every pod.
 imagePullSecrets: []
 
 # The address users open: the web, with Dex under /dex. Sign-in only works from this address.
-# The default fits `kubectl port-forward service/acme-web 8080:80`.
-publicUrl: http://localhost:8080
+# install.yaml fits `kubectl port-forward service/acme-web 8080:80`.
+publicUrl: ""
+
+migration:
+  # Long schema changes can keep the pre-upgrade hook running for over ten minutes.
+  sleepSeconds: 5
 
 # Every image the chart runs, each set on its own: <registry>/<repository>, pinned by digest when
 # one is set, else by tag. Acme's own are built from src/ (one target per service) and model/; an
@@ -66,7 +49,7 @@ logLevel: info
 # Resources of Acme's five services. Small, so the whole product fits a kind or k3s cluster.
 resources:
   requests:
-    cpu: 25m
+    cpu: 50m
     memory: 64Mi
   limits:
     memory: 192Mi
@@ -98,14 +81,14 @@ model:
 
 # A small CPU-only model in the chart (acme/model: llama.cpp with Qwen2.5-0.5B-Instruct and
 # bge-small-en-v1.5), for a try-out with no account and for sites with no internet. On by default,
-# so the chart installs with nothing set; model.url, when set, wins.
+# model.url, when set, wins.
 localModel:
   enabled: true
   threads: 2
   resources:
     requests:
-      cpu: 500m
-      memory: 768Mi
+      cpu: 50m
+      memory: 64Mi
     limits:
       memory: 1536Mi
 
@@ -126,7 +109,7 @@ identity:
   existingSecret: ""
   resources:
     requests:
-      cpu: 25m
+      cpu: 50m
       memory: 64Mi
     limits:
       memory: 128Mi
@@ -151,7 +134,7 @@ postgres:
   resources:
     requests:
       cpu: 50m
-      memory: 128Mi
+      memory: 256Mi
     limits:
       memory: 512Mi
 
@@ -169,7 +152,7 @@ rabbitmq:
   resources:
     requests:
       cpu: 50m
-      memory: 192Mi
+      memory: 256Mi
     limits:
       memory: 512Mi
 
@@ -182,8 +165,8 @@ valkey:
   existingSecret: ""
   resources:
     requests:
-      cpu: 25m
-      memory: 32Mi
+      cpu: 50m
+      memory: 64Mi
     limits:
       memory: 128Mi
 

@@ -4,6 +4,7 @@
 import { hostname } from "node:os"
 import { connectValkey } from "./lib/cache.ts"
 import { connectPool, migrate } from "./lib/db.ts"
+import { submitBatchJob } from "./lib/kubernetes.ts"
 import { Broker } from "./lib/queue.ts"
 import { env, envInt, log, onShutdown, serve, start, waitFor } from "./lib/service.ts"
 
@@ -77,6 +78,8 @@ onShutdown(server, async () => {
 
 start(async () => {
   await waitFor("postgres", () => migrate(pool))
+  // Batch schedulers launch short-lived workers outside the Helm release.
+  if (process.env.BATCH_JOB) await submitBatchJob(process.env.BATCH_JOB)
   schemaReady = true
   await broker.connect()
   valkey = await connectValkey()

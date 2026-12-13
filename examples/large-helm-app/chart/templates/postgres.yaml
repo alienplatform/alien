@@ -36,7 +36,7 @@ spec:
       {{- include "acme.podAnnotations" $c | nindent 6 }}
     spec:
       # The image's postgres user; fsGroup lets it own the volume. On OpenShift the cluster picks both.
-      {{- include "acme.podSpec" (dict "ctx" . "user" (dict "runAsUser" 999 "runAsGroup" 999 "fsGroup" 999)) | nindent 6 }}
+      {{- include "acme.podSpec" (dict "ctx" . "component" $c.component "user" (dict "runAsUser" 999 "runAsGroup" 999 "fsGroup" 999)) | nindent 6 }}
       containers:
         - name: postgres
           image: {{ include "acme.image" (dict "ctx" . "name" "postgres") }}

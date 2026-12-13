@@ -53,6 +53,8 @@ git init --quiet && git add -A && git commit --quiet -m "Acme's product"
 
 ## Install
 
+For automatic updates, skip to [Add Alien](#add-alien) from a clean copy instead.
+
 You need `docker`, `helm`, `kubectl` and a cluster. `registry.example.com` stands for a registry
 your cluster can pull from: use yours.
 
@@ -81,7 +83,7 @@ kill $forward
 
 ## Update
 
-Build a new image and upgrade. Postgres keeps its data and its generated password:
+For the plain Helm install, build a new image and upgrade. Postgres keeps its data and its generated password:
 
 <!-- verify -->
 ```sh
@@ -110,27 +112,127 @@ kubectl delete namespace acme
 Not released yet: the `alien` CLI that does this replaces today's `alien`, whose `alien init`
 starts a new project from a template instead. This section describes it ahead of that release.
 
-You need `alien`. Sign in: `alien login` shows a code and opens the browser; enter the code there
-and choose your workspace:
+Start from the clean repository in [Get it](#get-it). You need Docker with Buildx, the Alien
+CLI, Bash, Helm 3, kubectl and a cluster with a default StorageClass. From outside the
+project directory, sign in and approve the code in your browser.
 
 <!-- verify -->
 ```sh
 alien login
 ```
 
-`alien init` writes `alien.yaml`, adds the operator chart, served from your workspace, as a
-dependency in `chart/Chart.yaml`, and adds its pull secret to `chart/values.yaml`. The address it
-writes is your workspace's own. Read the diff and commit it:
+Return to the project directory. Review the image builds, operator dependency and pull
+Secret before committing.
 
 <!-- verify -->
 ```sh
-alien init
+alien init --non-interactive
 git diff
-git add -A && git commit --quiet -m "Alien"
+cat alien.yaml
+git add alien.yaml chart
+git commit -m "Initialize Acme"
 ```
 
-Your workspace does not serve the operator chart yet, so `helm dependency build` cannot pull it
-until that lands. Installing through an Alien release comes with `alien release`.
+### Publish and install with Alien
+
+```sh
+alien release --json
+alien links create --group Acme
+```
+
+Run the printed Helm install command on your cluster. Keep the enrollment code private.
+Set `NAMESPACE` to the namespace from that command. For a private CA, add
+`--set-file global.caBundle="$CA_FILE"` to the install command.
+
+Wait for Healthy in the dashboard. Check the running API, then change its health response
+and publish a second release. The operator applies it automatically.
+
+```sh
+health="/api/v1/namespaces/$NAMESPACE/services/acme-api:http/proxy/healthz"
+kubectl get --raw "$health" | grep -x ok
+sed -i.bak 's/send(res, 200, "ok")/send(res, 200, "ok updated")/' api/server.ts
+rm api/server.ts.bak
+sed -i.bak 's/await res.text(), "ok"/await res.text(), "ok updated"/' api/server.test.ts
+rm api/server.test.ts.bak
+git add api/server.ts api/server.test.ts
+git commit -m "Show the new release in the health response"
+alien release --json
+```
+
+Wait for the new release to show Healthy, then check the same endpoint again.
+
+```sh
+kubectl get --raw "$health" | grep -x 'ok updated'
+helm -n "$NAMESPACE" history acme
+```
+
+Publish once more with the same files. Save the pod identities and restart counts first.
+
+```sh
+workloads() {
+  kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/instance=acme \
+    -o custom-columns=NAME:.metadata.name,UID:.metadata.uid,RESTARTS:'.status.containerStatuses[*].restartCount' \
+    --sort-by=.metadata.name
+}
+before=$(workloads)
+alien release --json
+```
+
+Wait for revision 3 to be deployed and the dashboard to show Healthy on the newest release.
+The API and Postgres pods should be unchanged. Expect no output from `diff` in Bash.
+
+```sh
+helm -n "$NAMESPACE" history acme
+after=$(workloads)
+diff -u <(echo "$before") <(echo "$after")
+```
+
+Remove the install. Helm can stop the operator before the API pod exits.
+The database claim, password and pull Secret remain in the app namespace.
+Helm also keeps the operator namespace with its ServiceAccount, identity, state, launch and
+pull Secrets so a reinstall can reuse the identity.
+
+```sh
+helm uninstall acme --namespace "$NAMESPACE" --wait
+kubectl -n "$NAMESPACE" get pvc,secret
+```
+
+### Erase a disposable Alien install
+
+Only do this after uninstall if both namespaces belong exclusively to this example. Check
+the namespace names first. With the default install in `acme`, the operator runs in
+`acme-acme-operator`. Adjust the first line below if your operator namespace differs.
+Deleting these namespaces removes the remaining Secrets, ServiceAccounts and claims and
+forgets the operator identity. The storage class determines whether the underlying volumes
+are deleted. Back up any data you need first. A fresh install after erasure needs a new setup link.
+
+Helm also keeps a cluster-wide ValidatingAdmissionPolicy and its binding. They prevent
+ServiceAccounts from creating long-lived token Secrets. Check the names and labels with
+your cluster admin before deleting anything.
+
+```sh
+OPERATOR_NAMESPACE=acme-acme-operator
+kubectl -n "$NAMESPACE" get pvc,secret,job,serviceaccount
+kubectl -n "$OPERATOR_NAMESPACE" get secret,serviceaccount
+policy="$OPERATOR_NAMESPACE-no-token-secrets"
+kubectl get validatingadmissionpolicy "$policy" --show-labels
+kubectl get validatingadmissionpolicybinding "$policy" --show-labels
+```
+
+After confirming the contents, delete the app namespace first.
+
+```sh
+kubectl delete namespace "$NAMESPACE"
+kubectl delete namespace "$OPERATOR_NAMESPACE"
+```
+
+Only after both namespaces are gone, have the cluster admin remove the binding and policy
+if they belong exclusively to this install.
+
+```sh
+kubectl delete validatingadmissionpolicybinding "$policy"
+kubectl delete validatingadmissionpolicy "$policy"
+```
 
 Have a setup link? [Install the release with Terraform](terraform/README.md).
 

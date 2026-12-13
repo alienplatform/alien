@@ -12,7 +12,7 @@ port-forward). worker, indexer and scheduler serve only their probes, which come
   "scheduler" list
 }}
 {{- if not .Values.postgres.external.host }}
-{{- $_ := set $clients "postgres" (list "api" "indexer" "scheduler") }}
+{{- $_ := set $clients "postgres" (list "api" "indexer" "scheduler" "worker") }}
 {{- end }}
 {{- if not .Values.rabbitmq.external.host }}
 {{- $_ := set $clients "rabbitmq" (list "api" "worker" "indexer" "scheduler") }}

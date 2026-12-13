@@ -37,7 +37,7 @@ spec:
       {{- include "acme.podAnnotations" $c | nindent 6 }}
     spec:
       # The image's valkey user. On OpenShift the cluster picks it.
-      {{- include "acme.podSpec" (dict "ctx" . "user" (dict "runAsUser" 999 "runAsGroup" 1000)) | nindent 6 }}
+      {{- include "acme.podSpec" (dict "ctx" . "component" $c.component "user" (dict "runAsUser" 999 "runAsGroup" 1000)) | nindent 6 }}
       containers:
         - name: valkey
           image: {{ include "acme.image" (dict "ctx" . "name" "valkey") }}
