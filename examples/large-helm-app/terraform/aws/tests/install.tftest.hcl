@@ -107,3 +107,25 @@ run "cluster_before_install" {
     error_message = "Look for the operator's pull Secret once the cluster exists."
   }
 }
+
+run "account_rules" {
+  command = plan
+  variables {
+    iam_role_path            = "/team/"
+    iam_name_prefix          = "team-"
+    iam_permissions_boundary = "example-boundary"
+    tags                     = { owner = "Acme", Installation = "other" }
+  }
+  assert {
+    condition     = kubernetes_storage_class_v1.gp3.parameters.tagSpecification_1 == "Installation=northwind" && kubernetes_storage_class_v1.gp3.parameters.tagSpecification_2 == "owner=Acme"
+    error_message = "Tag the RabbitMQ disk and preserve the installation tag used during destroy."
+  }
+}
+
+run "invalid_prefix" {
+  command = plan
+  variables {
+    iam_name_prefix = "team/path"
+  }
+  expect_failures = [var.iam_name_prefix]
+}

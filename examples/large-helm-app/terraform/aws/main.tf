@@ -1,7 +1,7 @@
 provider "aws" {
   region = var.region
   default_tags {
-    tags = { Installation = var.name }
+    tags = merge(var.tags, { Installation = var.name })
   }
 }
 
@@ -32,15 +32,19 @@ module "vpc" {
 }
 
 locals {
-  vpc_id  = var.vpc_id == null ? module.vpc[0].vpc_id : var.vpc_id
-  subnets = var.vpc_id == null ? module.vpc[0].private_subnets : var.private_subnet_ids
+  extra_tags = { for key, value in var.tags : key => value if key != "Installation" }
+  vpc_id     = var.vpc_id == null ? module.vpc[0].vpc_id : var.vpc_id
+  subnets    = var.vpc_id == null ? module.vpc[0].private_subnets : var.private_subnet_ids
 }
 
 module "eks-pod-identity" {
   source  = "terraform-aws-modules/eks-pod-identity/aws"
   version = "2.12.0"
 
-  name                      = "${var.name}-ebs"
+  name                      = "${var.iam_name_prefix}${var.name}-ebs"
+  path                      = var.iam_role_path
+  permissions_boundary_arn  = var.iam_permissions_boundary
+  policy_name_prefix        = var.iam_name_prefix == "" ? "AmazonEKS_" : var.iam_name_prefix
   attach_aws_ebs_csi_policy = true
 }
 
@@ -49,6 +53,10 @@ module "eks" {
   version = "21.30.2"
 
   name                                     = var.name
+  iam_role_name                            = "${var.iam_name_prefix}${var.name}-cluster"
+  iam_role_path                            = var.iam_role_path
+  iam_role_permissions_boundary            = var.iam_permissions_boundary
+  tags                                     = local.extra_tags
   kubernetes_version                       = "1.35"
   vpc_id                                   = local.vpc_id
   subnet_ids                               = local.subnets
@@ -75,10 +83,13 @@ module "eks" {
 
   eks_managed_node_groups = {
     acme = {
-      instance_types = ["t3.large"]
-      min_size       = 1
-      desired_size   = 1
-      max_size       = 2
+      iam_role_name                 = "${var.iam_name_prefix}acme-eks-node-group"
+      iam_role_path                 = var.iam_role_path
+      iam_role_permissions_boundary = var.iam_permissions_boundary
+      instance_types                = ["t3.large"]
+      min_size                      = 1
+      desired_size                  = 1
+      max_size                      = 2
     }
   }
 }

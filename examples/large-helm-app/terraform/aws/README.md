@@ -59,6 +59,15 @@ vpc_id             = "vpc-01abcdef23456789a"
 private_subnet_ids = ["subnet-01abcdef23456789a", "subnet-02abcdef23456789a"]
 ```
 
+Optional account settings apply to new resources.
+
+| Input | Default | Use |
+| --- | --- | --- |
+| `iam_role_path` | `/` | Path for the cluster, node and EBS roles and the EBS policy. |
+| `iam_permissions_boundary` | `null` | ARN of an existing permissions boundary for all three roles. |
+| `iam_name_prefix` | `""` | Up to nine characters, including any separator, for role and policy names. |
+| `tags` | `{}` | Extra AWS tags, including on RabbitMQ's disk. The installation name always sets `Installation`. |
+
 ## Install and check
 
 Run these commands in Bash. At the hidden prompt, paste the value of

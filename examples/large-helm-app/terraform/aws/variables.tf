@@ -55,3 +55,29 @@ variable "final_snapshot" {
   type    = bool
   default = true
 }
+
+variable "iam_role_path" {
+  type    = string
+  default = "/"
+}
+
+variable "iam_permissions_boundary" {
+  type    = string
+  default = null
+}
+
+variable "iam_name_prefix" {
+  type     = string
+  default  = ""
+  nullable = false
+  validation {
+    condition     = can(regex("^[A-Za-z0-9+=,.@_-]{0,9}$", var.iam_name_prefix))
+    error_message = "Use up to nine IAM name characters so the generated cluster role fits even with a 20-character installation name."
+  }
+}
+
+variable "tags" {
+  type     = map(string)
+  default  = {}
+  nullable = false
+}

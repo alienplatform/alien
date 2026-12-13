@@ -31,11 +31,13 @@ resource "kubernetes_storage_class_v1" "gp3" {
     annotations = { "storageclass.kubernetes.io/is-default-class" = "true" }
   }
   storage_provisioner = "ebs.csi.aws.com"
-  parameters = {
+  parameters = merge({
     type               = "gp3"
     encrypted          = "true"
     tagSpecification_1 = "Installation=${var.name}"
-  }
+    }, {
+    for index, key in keys(local.extra_tags) : "tagSpecification_${index + 2}" => "${key}=${local.extra_tags[key]}"
+  })
   volume_binding_mode = "WaitForFirstConsumer"
   reclaim_policy      = "Delete"
   depends_on          = [module.eks]
