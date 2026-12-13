@@ -181,6 +181,28 @@ helm uninstall acme --namespace "$NAMESPACE" --wait
 kubectl -n "$NAMESPACE" get pvc,secret
 ```
 
+### Erase a disposable Alien install
+
+Only do this after uninstall if both namespaces belong exclusively to this example. Check
+the namespace names first. With the default install in `acme`, the operator runs in
+`acme-acme-operator`. Adjust the first line below if your operator namespace differs.
+Deleting these namespaces removes the remaining Secrets, ServiceAccounts and claims and
+forgets the operator identity. The storage class determines whether the underlying volumes
+are deleted. Back up any data you need first.
+
+```sh
+OPERATOR_NAMESPACE=acme-acme-operator
+kubectl -n "$NAMESPACE" get pvc,secret,job,serviceaccount
+kubectl -n "$OPERATOR_NAMESPACE" get secret,serviceaccount
+```
+
+After confirming the contents, delete the app namespace first.
+
+```sh
+kubectl delete namespace "$NAMESPACE"
+kubectl delete namespace "$OPERATOR_NAMESPACE"
+```
+
 ## Argo CD and other renderers
 
 The chart generates Postgres's password once and reads it back from the cluster on every

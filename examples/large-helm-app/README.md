@@ -418,11 +418,33 @@ user's password and the web's client secret). Valkey and the model keep no volum
 lost, and the models are inside `acme/model`. Reinstall with the same release name to reuse the
 claims and passwords.
 
-To permanently erase those claims and passwords after uninstall, run the following in the same namespace.
+To erase just the app data and passwords after uninstall, delete the four Secrets and both claims.
 
 ```sh
-kubectl -n "$NAMESPACE" delete secret -l app.kubernetes.io/instance=acme
-kubectl -n "$NAMESPACE" delete pvc -l app.kubernetes.io/instance=acme
+kubectl -n "$NAMESPACE" delete secret acme-postgres acme-rabbitmq acme-valkey acme-identity
+kubectl -n "$NAMESPACE" delete pvc data-acme-postgres-0 data-acme-rabbitmq-0
+```
+
+### Erase a disposable Alien install
+
+Only do this after uninstall if both namespaces belong exclusively to this example. Check
+the namespace names first. With the default install in `acme`, the operator runs in
+`acme-acme-operator`. Adjust the first line below if your operator namespace differs.
+Deleting these namespaces removes the remaining Secrets, ServiceAccounts and claims and
+forgets the operator identity. The storage class determines whether the underlying volumes
+are deleted. Back up any data you need first.
+
+```sh
+OPERATOR_NAMESPACE=acme-acme-operator
+kubectl -n "$NAMESPACE" get pvc,secret,job,serviceaccount
+kubectl -n "$OPERATOR_NAMESPACE" get secret,serviceaccount
+```
+
+After confirming the contents, delete the app namespace first.
+
+```sh
+kubectl delete namespace "$NAMESPACE"
+kubectl delete namespace "$OPERATOR_NAMESPACE"
 ```
 
 ## Argo CD and other renderers
