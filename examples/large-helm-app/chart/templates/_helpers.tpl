@@ -40,6 +40,10 @@ the registry. A digest pins it; else the tag, which on Acme's own images default
 */}}
 {{- define "acme.image" -}}
 {{- $i := get .ctx.Values.images .name -}}
+{{/* Only supported Postgres versions can open the data volume, even when pinned by digest. */}}
+{{- if and (eq .name "postgres") (not (has $i.tag (list "pg16"))) -}}
+{{- fail "unsupported Postgres tag, expected pg16" -}}
+{{- end -}}
 {{- $ref := $i.repository | required (printf "images.%s.repository must be set" .name) -}}
 {{- with .ctx.Values.global.imageRegistry | default $i.registry -}}
 {{- $ref = printf "%s/%s" . $ref -}}
@@ -48,7 +52,7 @@ the registry. A digest pins it; else the tag, which on Acme's own images default
 {{- printf "%s@%s" $ref $i.digest -}}
 {{- else -}}
 {{- $tag := $i.tag | toString -}}
-{{- if has .name (list "api" "web" "worker" "indexer" "scheduler" "model") -}}
+{{- if has .name (list "app" "model") -}}
 {{- $tag = $tag | default .ctx.Chart.AppVersion -}}
 {{- end -}}
 {{- printf "%s:%s" $ref ($tag | required (printf "images.%s.tag or images.%s.digest must be set" .name .name)) -}}
@@ -60,6 +64,9 @@ the registry. A digest pins it; else the tag, which on Acme's own images default
 {{- with .ctx.Values.imagePullSecrets }}
 imagePullSecrets:
   {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- if .component }}
+serviceAccountName: {{ include "acme.name" . }}
 {{- end }}
 automountServiceAccountToken: false
 {{- with .ctx.Values.global.priorityClassName }}
@@ -76,6 +83,8 @@ securityContext:
 {{/* Pod annotations: global.annotations, plus checksums of what the pod reads at start. */}}
 {{- define "acme.podAnnotations" -}}
 {{- $a := deepCopy (.ctx.Values.global.annotations | default dict) -}}
+{{/* A chart version change rolls every workload, even with unchanged images. */}}
+{{- $_ := set $a "acme.example/chart-version" .ctx.Chart.Version -}}
 {{- with .ctx.Values.global.caBundle }}
 {{- $_ := set $a "checksum/ca-bundle" (sha256sum .) -}}
 {{- end }}
@@ -283,7 +292,8 @@ One of Acme's five services as a Deployment: ctx, component, replicas, env (rend
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "acme.name" . }}
+  {{/* The indexer and its database share a name across kinds, with distinct selectors. */}}
+  name: {{ if eq .component "indexer" }}{{ $ctx.Release.Name }}-postgres{{ else }}{{ include "acme.name" . }}{{ end }}
   labels:
     {{- include "acme.componentLabels" . | nindent 4 }}
 spec:
@@ -304,10 +314,28 @@ spec:
         {{- include "acme.stableLabels" . | nindent 8 }}
       {{- include "acme.podAnnotations" (dict "ctx" $ctx) | nindent 6 }}
     spec:
-      {{- include "acme.podSpec" (dict "ctx" $ctx) | nindent 6 }}
+      {{- include "acme.podSpec" . | nindent 6 }}
+      {{- if ne .component "web" }}
+      initContainers:
+        - name: wait-postgres
+          image: {{ include "acme.image" (dict "ctx" $ctx "name" "app") }}
+          command: ["node", "wait-postgres.ts"]
+          securityContext:
+            {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}
+          resources:
+            {{- toYaml $ctx.Values.resources | nindent 12 }}
+          env:
+            {{- include "acme.postgresEnv" $ctx | nindent 12 }}
+            {{- include "acme.globalEnv" $ctx | nindent 12 }}
+          {{- with include "acme.caVolumeMount" $ctx }}
+          volumeMounts:
+            {{- . | nindent 12 }}
+          {{- end }}
+      {{- end }}
       containers:
         - name: {{ .component }}
-          image: {{ include "acme.image" (dict "ctx" $ctx "name" .component) }}
+          image: {{ include "acme.image" (dict "ctx" $ctx "name" "app") }}
+          command: ["node", "{{ .component }}.ts"]
           securityContext:
             {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}
           ports:

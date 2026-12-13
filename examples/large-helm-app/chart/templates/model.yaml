@@ -41,7 +41,7 @@ spec:
         {{- include "acme.stableLabels" $c | nindent 8 }}
       {{- include "acme.podAnnotations" $c | nindent 6 }}
     spec:
-      {{- include "acme.podSpec" (dict "ctx" .) | nindent 6 }}
+      {{- include "acme.podSpec" (dict "ctx" . "component" $c.component) | nindent 6 }}
       containers:
         {{- range $i, $role := list "chat" "embeddings" }}
         - name: {{ $role }}

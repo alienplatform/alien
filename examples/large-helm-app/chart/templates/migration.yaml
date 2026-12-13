@@ -1,0 +1,41 @@
+{{- $c := dict "ctx" . "component" "migrate" }}
+{{/* Release metadata and migration history both identify an install by its Helm revision. */}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-release
+  labels:
+    {{- include "acme.labels" . | nindent 4 }}
+data:
+  revision: {{ .Release.Revision | quote }}
+  {{/* A site must supply its sign-in address before the chart can render. */}}
+  publicUrl: {{ required "publicUrl must be set" .Values.publicUrl | quote }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}-migrate-{{ .Release.Revision }}
+  labels:
+    {{- include "acme.componentLabels" $c | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        {{- include "acme.stableLabels" $c | nindent 8 }}
+      {{- include "acme.podAnnotations" $c | nindent 6 }}
+    spec:
+      {{- include "acme.podSpec" (dict "ctx" .) | nindent 6 }}
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: {{ include "acme.image" (dict "ctx" . "name" "app") }}
+          command: ["sleep"]
+          args: [{{ .Values.migration.sleepSeconds | quote }}]
+          securityContext:
+            {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
