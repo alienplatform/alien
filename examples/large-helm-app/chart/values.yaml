@@ -26,7 +26,7 @@ global:
 imagePullSecrets: []
 
 # The address users open: the web, with Dex under /dex. Sign-in only works from this address.
-# The default fits `kubectl port-forward service/acme-web 8080:80`.
+# install.yaml fits `kubectl port-forward service/acme-web 8080:80`.
 publicUrl: ""
 
 migration:
@@ -34,7 +34,7 @@ migration:
   sleepSeconds: 5
 
 # Every image the chart runs, each set on its own: <registry>/<repository>, pinned by digest when
-# one is set, else by tag. Acme's own are built from src/ (one target per service) and model/; an
+# one is set, else by tag. Acme's own are built from src/ (one command per service) and model/; an
 # empty tag on them is the chart's appVersion.
 images:
   app: { registry: "", repository: acme/app, tag: "", digest: "" }
