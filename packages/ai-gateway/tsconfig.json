@@ -1,8 +1,0 @@
-{
-  "extends": "@alienplatform/typescript-config/base.json",
-  "compilerOptions": {
-    "allowArbitraryExtensions": true,
-    "allowImportingTsExtensions": true
-  },
-  "include": ["src/**/*", "tests/**/*", "scripts/**/*.ts"]
-}

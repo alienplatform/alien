@@ -1,3 +1,0 @@
-name = "basic-worker-ts"
-description = "Start with one TypeScript worker and no infrastructure."
-language = "TypeScript"
