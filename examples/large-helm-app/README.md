@@ -123,7 +123,33 @@ kubectl -n "$NAMESPACE" get events --field-selector involvedObject.kind=Pod,reas
 kubectl -n "$NAMESPACE" get pods
 ```
 
-Expect revision 2 and one successful migration Job per revision. See [Remove](#remove) to uninstall.
+Expect revision 2 and one successful migration Job per revision.
+
+### Publish the same commit again
+
+Alien assigns a new chart version to each release. This chart puts that version on every long-running
+workload’s pod template, so even the same commit rolls all ten workloads. The five Node services also use a
+new bootstrap Secret for each revision. Expect a brief interruption while the databases restart.
+The [smaller chart](../helm-chart/README.md#add-alien) shows how to check an unchanged
+release that keeps its pods.
+
+```sh
+git status --short
+alien release --json
+```
+
+Wait for revision 3 to be deployed and the dashboard to show Healthy on the newest release.
+Check that the web response is unchanged and each revision has one completed migration.
+
+```sh
+helm -n "$NAMESPACE" history acme
+kubectl get --raw "$health" | grep -x 'ok updated'
+kubectl -n "$NAMESPACE" get events --field-selector involvedObject.kind=Job,reason=Completed
+kubectl -n "$NAMESPACE" wait --for=condition=complete job -l acme.example/batch=acme-3 --timeout=120s
+kubectl -n "$NAMESPACE" get pods
+```
+
+Continue to [Remove](#remove).
 
 ## Install with Helm
 
@@ -200,7 +226,8 @@ helm install acme ./chart --namespace "$NAMESPACE" -f install.yaml \
 
 ## Settings for enterprise clusters
 
-Supply shared settings at install time. Alien reserves these values for the environment admin, so leave them out of the release.
+Supply shared settings at install time. Alien reserves these values for the environment admin,
+so leave them out of the release.
 
 ### A registry mirror: `global.imageRegistry`
 
@@ -378,14 +405,18 @@ the Job and its events before removing it. For revision 1, run the following aft
 kubectl -n "$NAMESPACE" delete job acme-migrate-1
 ```
 
-After a successful plain Helm install with the default settings, uninstall leaves the namespace
+Helm can stop the operator before all application pods have exited. Completed batch Jobs
+and their pods remain until their ten-minute cleanup. With Alien, the app namespace keeps
+`acme-pull`. The operator namespace keeps its ServiceAccount and the identity, launch, state
+and pull Secrets for reinstall.
+
+With either install method, the default settings leave the app namespace
 with two PersistentVolumeClaims, `data-acme-postgres-0` (documents and their
 embeddings) and `data-acme-rabbitmq-0` (messages not yet processed), and the four generated Secrets
 `acme-postgres`, `acme-rabbitmq`, `acme-valkey` (their passwords) and `acme-identity` (the test
 user's password and the web's client secret). Valkey and the model keep no volume: sessions are
-lost, and the models are inside `acme/model`. The pods stop within a minute of the command. A
-mistaken uninstall loses nothing else: installing again with the same release name finds all of
-them.
+lost, and the models are inside `acme/model`. Reinstall with the same release name to reuse the
+claims and passwords.
 
 To permanently erase those claims and passwords after uninstall, run the following in the same namespace.
 

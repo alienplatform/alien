@@ -171,7 +171,8 @@ after=$(workloads)
 diff -u <(echo "$before") <(echo "$after")
 ```
 
-Remove the install. The database claim, password and pull Secret remain in the app namespace.
+Remove the install. Helm can stop the operator before the API pod exits.
+The database claim, password and pull Secret remain in the app namespace.
 Helm also keeps the operator namespace with its ServiceAccount, identity, state, launch and
 pull Secrets so a reinstall can reuse the identity.
 
