@@ -85,12 +85,15 @@ alien release --json
 alien links create --group Acme
 ```
 
-Run the printed Helm install command on the target cluster. Keep its enrollment code private.
+Run the printed Helm install command on the target cluster and wait for the scheduler to start.
+Keep the enrollment code private.
 Set `NAMESPACE` to the namespace from that command. For a private CA, add
 `--set-file global.caBundle="$CA_FILE"` to the install command.
 
 ```sh
 kubectl -n "$NAMESPACE" get pods
+kubectl -n "$NAMESPACE" wait --for=condition=complete job -l acme.example/batch=acme-1 --timeout=120s
+kubectl -n "$NAMESPACE" get events --field-selector involvedObject.kind=Pod,reason=Pulled | grep acme-batch-1-
 helm -n "$NAMESPACE" history acme
 helm -n "$NAMESPACE" get values acme -a -o json | jq -e '.images.postgres.tag == "pg16"'
 ```
@@ -109,6 +112,8 @@ alien release --json
 helm -n "$NAMESPACE" history acme
 kubectl -n "$NAMESPACE" get configmap acme-release -o jsonpath='{.data.revision}{"\n"}'
 kubectl -n "$NAMESPACE" get events --field-selector involvedObject.kind=Job,reason=Completed
+kubectl -n "$NAMESPACE" wait --for=condition=complete job -l acme.example/batch=acme-2 --timeout=120s
+kubectl -n "$NAMESPACE" get events --field-selector involvedObject.kind=Pod,reason=Pulled | grep acme-batch-2-
 kubectl -n "$NAMESPACE" get pods
 ```
 
@@ -152,6 +157,8 @@ helm install acme ./chart --namespace "$NAMESPACE" -f install.yaml \
   "${images[@]}" \
   --wait --timeout 10m
 kubectl -n "$NAMESPACE" get pods
+kubectl -n "$NAMESPACE" wait --for=condition=complete job -l acme.example/batch=acme-1 --timeout=120s
+kubectl -n "$NAMESPACE" get events --field-selector involvedObject.kind=Pod,reason=Pulled | grep acme-batch-1-
 ```
 
 Sign in as the test user `test@acme.example`. Its password is generated into the Secret
@@ -328,9 +335,15 @@ exists. To exercise a long migration, set `migration.sleepSeconds=605` and choos
 longer than the migration. Successful hooks are deleted. Inspect a failed Job before retrying.
 
 The indexer Deployment and Postgres StatefulSet both have the name `acme-postgres`. Use the kind
-as well as the name when inspecting them. Each service has its own ServiceAccount. Only the
-bootstrap Job mounts an API token. It fills a new Secret for the revision, and the five Node
-services wait for its key. All except web also wait for Postgres.
+as well as the name when inspecting them. Each service has its own ServiceAccount. The bootstrap
+Job and scheduler mount API tokens. The bootstrap Job fills a new Secret for the revision. The five
+Node services wait for its key. All except web also wait for Postgres.
+
+On startup the scheduler submits a short batch Job. The scheduler can create, get, list
+and delete Jobs in this namespace. Use a dedicated namespace because creating Jobs allows
+a service to run pods there. The batch pod runs without an API token and pulls the same
+app image as the scheduler. Kubernetes removes the Job ten minutes after it finishes,
+even if you uninstall first.
 
 Each new chart version changes a pod annotation and restarts every workload, including the
 databases. Expect a brief interruption and sign in again after Valkey restarts. Documents and
@@ -342,6 +355,8 @@ helm package chart --version 0.2.0
 helm upgrade acme ./acme-0.2.0.tgz --namespace "$NAMESPACE" --reuse-values --wait --timeout 10m
 helm -n "$NAMESPACE" history acme
 kubectl -n "$NAMESPACE" get events --field-selector involvedObject.kind=Job,reason=Completed
+kubectl -n "$NAMESPACE" wait --for=condition=complete job -l acme.example/batch=acme-2 --timeout=120s
+kubectl -n "$NAMESPACE" get events --field-selector involvedObject.kind=Pod,reason=Pulled | grep acme-batch-2-
 ```
 
 ## Remove

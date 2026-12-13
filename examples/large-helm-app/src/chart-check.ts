@@ -540,7 +540,7 @@ test("each service has its own account and database clients wait for Postgres", 
     const name = pod.serviceAccountName
     assert.equal(name, "acme-" + component)
     assert.ok(objects.some(o => o.kind === "ServiceAccount" && o.metadata.name === name))
-    assert.equal(pod.automountServiceAccountToken, false)
+    assert.equal(pod.automountServiceAccountToken, component === "scheduler")
     names.add(name)
     const wait = pod.initContainers?.find((c: K8s) => c.name === "wait-postgres")
     if (["api", "worker", "indexer", "scheduler"].includes(component)) {
@@ -579,7 +579,7 @@ test("only the bootstrap Job can populate the mounted key", () => {
   for (const w of workloads(objects)) {
     const pod = template(w).spec
     const bootstrap = w.metadata.name === "acme-bootstrap-1"
-    assert.equal(pod.automountServiceAccountToken, bootstrap)
+    assert.equal(pod.automountServiceAccountToken, bootstrap || w.metadata.name === "acme-scheduler")
     if (bootstrap) assert.equal(pod.serviceAccountName, "acme-bootstrap")
     if (!["api", "web", "worker", "scheduler", "indexer"].includes(containers(w)[0].name)) continue
     const init = pod.initContainers[0]
@@ -587,4 +587,26 @@ test("only the bootstrap Job can populate the mounted key", () => {
     const volume = pod.volumes.find((v: K8s) => v.name === init.volumeMounts[0].name)
     assert.deepEqual(volume.secret, { secretName: "acme-bootstrap-1", optional: true })
   }
+})
+
+test("the scheduler submits a tokenless batch Job with the rewritten app image and pull secret", () => {
+  const digest = "sha256:" + "a".repeat(64)
+  const objects = render(...BASE, "--namespace", "team-a", "--set",
+    `images.app.digest=${digest},imagePullSecrets[0].name=acme-pull`)
+  const find = (kind: string) => objects.find(o => o.kind === kind && o.metadata.name === "acme-scheduler")
+  const scheduler = containers(find("Deployment"))[0]
+  const job = JSON.parse(scheduler.env.find((e: K8s) => e.name === "BATCH_JOB").value)
+  const pod = template(job).spec
+  assert.equal(pod.containers[0].image, scheduler.image)
+  assert.equal(pod.containers[0].imagePullPolicy, "Always")
+  assert.equal(pod.containers[0].image, `registry.example.com/acme/app@${digest}`)
+  assert.deepEqual(pod.imagePullSecrets, [{ name: "acme-pull" }])
+  assert.equal(pod.automountServiceAccountToken, false)
+  assert.deepEqual(find("Role").rules, [{
+    apiGroups: ["batch"], resources: ["jobs"], verbs: ["create", "get", "list", "delete"],
+  }])
+  assert.deepEqual(find("RoleBinding").subjects, [
+    { kind: "ServiceAccount", name: "acme-scheduler", namespace: "team-a" },
+  ])
+  assert.equal(find("RoleBinding").roleRef.name, "acme-scheduler")
 })
