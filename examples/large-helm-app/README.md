@@ -4,8 +4,8 @@ Acme's documents product, shipped as one Helm chart into a Kubernetes cluster th
 runs: the stand-in for a large enterprise install. A signed-in user adds a document; a model
 reads it, says in one sentence what it is about, and makes it searchable.
 
-- `src/`: Acme's five services, in one TypeScript codebase on Node 22. One image, with a separate
-  command for each service.
+- `src/`: Acme's five services, in one TypeScript codebase on Node 22. Each service has a named
+  Dockerfile target and starts from its own image.
 - `model/`: `acme/model`, a small model that runs on CPU, for a try-out with no account and for
   sites with no internet.
 - `chart/`: Acme's chart, named `acme`. One namespace, no cluster-scoped objects.
@@ -42,7 +42,7 @@ Every image the chart runs, and its licence:
 | `library/rabbitmq:4-alpine` | RabbitMQ 4 | MPL-2.0 |
 | `valkey/valkey:8-alpine` | Valkey 8 | BSD-3-Clause |
 | `dexidp/dex:v2.46.0` | Dex | Apache-2.0 |
-| `acme/app` | Acme's services, on `node:22-alpine` | Node.js: MIT; `pg`, `amqplib`, `ioredis`: MIT |
+| `acme/{api,web,worker,indexer,scheduler}` | Acme's services, on `node:22-alpine` | Node.js: MIT; `pg`, `amqplib`, `ioredis`: MIT |
 | `acme/model` | On `ggml-org/llama.cpp:server-b13119`, with the two models above | llama.cpp: MIT |
 
 ## Tests
@@ -70,7 +70,7 @@ Helm 3, kubectl, jq and the Alien CLI that supports Helm releases. The cluster n
 StorageClass. For a plain Helm install instead, skip to [Install with Helm](#install-with-helm).
 
 Sign in outside the project and approve the code in your browser. Then initialize the project.
-`alien.yaml` already lists both builds, the four images to copy and the values file.
+`alien.yaml` already lists all six builds, the four images to copy and the values file.
 `alien init` replaces the example root key ID with yours and adds the operator dependency and
 pull secret. It also lets Helm package the operator dependency by removing the archive exclusion
 from `chart/.helmignore`. Review and commit those changes.
@@ -125,19 +125,21 @@ Start from the chart before `alien init`. Set `REGISTRY` to a registry the clust
 and `NAMESPACE` to the namespace for this install. Run the following in Bash.
 
 ```sh
-docker build -t "$REGISTRY/acme/app:1" src
-docker push "$REGISTRY/acme/app:1"
+for name in api web worker indexer scheduler; do
+  docker build --target "$name" -t "$REGISTRY/acme/$name:1" src
+  docker push "$REGISTRY/acme/$name:1"
+done
 docker build -t "$REGISTRY/acme/model:1" model
 docker push "$REGISTRY/acme/model:1"
 ```
 
 Each image is its own value, `images.<name>`: `registry`, `repository`, `tag` and `digest`. A
 digest pins the image when set, else the tag; an empty tag on Acme's images is the chart's
-`appVersion`. Point both Acme images at your registry:
+`appVersion`. Point all six Acme images at your registry:
 
 ```sh
 images=()
-for name in app model; do
+for name in api web worker indexer scheduler model; do
   images+=(--set "images.$name.registry=$REGISTRY" --set "images.$name.tag=1")
 done
 ```
@@ -206,7 +208,7 @@ create` copies an image with its digest):
 | `docker.io/library/rabbitmq:4-alpine@sha256:c71e1fed771e837b535e8dc6f54f09b6048190b71e85003d02afc07e6542f0df` | `library/rabbitmq:4-alpine` |
 | `docker.io/valkey/valkey:8-alpine@sha256:bed06242130285d540e3ab29a3a4128b72a05aeef0753d89320d5c1bd9a3998f` | `valkey/valkey:8-alpine` |
 | `ghcr.io/dexidp/dex:v2.46.0@sha256:933fcd3f523338c847b88ef84a7145fb2fcb7b9917f08418612afeaaa2001777` | `dexidp/dex:v2.46.0` |
-| `$REGISTRY/acme/{app,model}:1` | `acme/<name>:1` |
+| `$REGISTRY/acme/{api,web,worker,indexer,scheduler,model}:1` | `acme/<name>:1` |
 
 ```sh
 MIRROR=mirror.example.com
@@ -217,13 +219,13 @@ for image in pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b
 done
 docker buildx imagetools create --tag "$MIRROR/dexidp/dex:v2.46.0" \
   ghcr.io/dexidp/dex:v2.46.0@sha256:933fcd3f523338c847b88ef84a7145fb2fcb7b9917f08418612afeaaa2001777
-for name in app model; do
+for name in api web worker indexer scheduler model; do
   docker buildx imagetools create --tag "$MIRROR/acme/$name:1" "$REGISTRY/acme/$name:1"
 done
 ```
 
 and install with `--set global.imageRegistry="$MIRROR"`. To pin Acme's images by digest too, set
-`images.<name>.digest` (for example `images.app.digest=sha256:...`).
+`images.<name>.digest` (for example `images.api.digest=sha256:...`).
 
 ### A proxy and a private certificate authority: `global.proxy`, `global.caBundle`
 
@@ -261,7 +263,7 @@ upgrade (the volumes and their data stay), and relabelling the existing claims w
 `kubectl -n "$NAMESPACE" label pvc`.
 
 Every pod runs as non-root with the `RuntimeDefault` seccomp profile, no added capabilities and no
-privilege escalation, and every container's root filesystem is read-only (Acme's two images and the
+privilege escalation, and every container's root filesystem is read-only (Acme's six images and the
 four third-party ones; each writes only to its volume or an `emptyDir`). Acme's images run as uid
 1000 (`acme/model`: 65532) and the chart sets no user for them. The third-party images need one:
 Postgres 999, RabbitMQ 100, Valkey 999, Dex 1001, with `fsGroup` on the two volumes so the user owns
@@ -329,7 +331,7 @@ Postgres needs the `vector` extension created in its database once, by an admin:
 
 ## Update with Helm
 
-The pre-install and pre-upgrade Job uses the app image to simulate migration time. It sleeps
+The pre-install and pre-upgrade Job uses the API image to simulate migration time. It sleeps
 for five seconds by default. The services apply the schema under a database lock once Postgres
 exists. To exercise a long migration, set `migration.sleepSeconds=605` and choose a Helm timeout
 longer than the migration. Successful hooks are deleted. Inspect a failed Job before retrying.
@@ -342,7 +344,7 @@ Node services wait for its key. All except web also wait for Postgres.
 On startup the scheduler submits a short batch Job. The scheduler can create, get, list
 and delete Jobs in this namespace. Use a dedicated namespace because creating Jobs allows
 a service to run pods there. The batch pod runs without an API token and pulls the same
-app image as the scheduler. Kubernetes removes the Job ten minutes after it finishes,
+image as the scheduler. Kubernetes removes the Job ten minutes after it finishes,
 even if you uninstall first.
 
 Each new chart version changes a pod annotation and restarts every workload, including the

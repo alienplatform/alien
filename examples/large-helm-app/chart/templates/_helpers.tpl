@@ -52,7 +52,7 @@ the registry. A digest pins it; else the tag, which on Acme's own images default
 {{- printf "%s@%s" $ref $i.digest -}}
 {{- else -}}
 {{- $tag := $i.tag | toString -}}
-{{- if has .name (list "app" "model") -}}
+{{- if has .name (list "api" "web" "worker" "indexer" "scheduler" "model") -}}
 {{- $tag = $tag | default .ctx.Chart.AppVersion -}}
 {{- end -}}
 {{- printf "%s:%s" $ref ($tag | required (printf "images.%s.tag or images.%s.digest must be set" .name .name)) -}}
@@ -317,7 +317,7 @@ spec:
       {{- include "acme.podSpec" . | nindent 6 }}
       initContainers:
         - name: wait-bootstrap
-          image: {{ include "acme.image" (dict "ctx" $ctx "name" "app") }}
+          image: {{ include "acme.image" (dict "ctx" $ctx "name" .component) }}
           # Kubelet can take a minute to refresh an optional Secret volume. Allow three minutes.
           command: ["sh", "-ec", "timeout 180 sh -c 'until test -s /bootstrap/key; do sleep 2; done'"]
           volumeMounts:
@@ -330,7 +330,7 @@ spec:
             {{- toYaml $ctx.Values.resources | nindent 12 }}
       {{- if ne .component "web" }}
         - name: wait-postgres
-          image: {{ include "acme.image" (dict "ctx" $ctx "name" "app") }}
+          image: {{ include "acme.image" (dict "ctx" $ctx "name" .component) }}
           command: ["node", "wait-postgres.ts"]
           securityContext:
             {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}
@@ -346,8 +346,7 @@ spec:
       {{- end }}
       containers:
         - name: {{ .component }}
-          image: {{ include "acme.image" (dict "ctx" $ctx "name" "app") }}
-          command: ["node", "{{ .component }}.ts"]
+          image: {{ include "acme.image" (dict "ctx" $ctx "name" .component) }}
           securityContext:
             {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}
           ports:

@@ -8,13 +8,41 @@ templates:
     chart: ./chart
     values: [./install.yaml]
 images:
-  app:
-    build: ./src
+  api:
+    build: { context: ./src, target: api }
     helm:
-      registry: images.app.registry
-      repository: images.app.repository
-      tag: images.app.tag
-      digest: images.app.digest
+      registry: images.api.registry
+      repository: images.api.repository
+      tag: images.api.tag
+      digest: images.api.digest
+  web:
+    build: { context: ./src, target: web }
+    helm:
+      registry: images.web.registry
+      repository: images.web.repository
+      tag: images.web.tag
+      digest: images.web.digest
+  worker:
+    build: { context: ./src, target: worker }
+    helm:
+      registry: images.worker.registry
+      repository: images.worker.repository
+      tag: images.worker.tag
+      digest: images.worker.digest
+  indexer:
+    build: { context: ./src, target: indexer }
+    helm:
+      registry: images.indexer.registry
+      repository: images.indexer.repository
+      tag: images.indexer.tag
+      digest: images.indexer.digest
+  scheduler:
+    build: { context: ./src, target: scheduler }
+    helm:
+      registry: images.scheduler.registry
+      repository: images.scheduler.repository
+      tag: images.scheduler.tag
+      digest: images.scheduler.digest
   model:
     build: ./model
     helm:

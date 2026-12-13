@@ -63,7 +63,7 @@ spec:
       restartPolicy: Never
       containers:
         - name: bootstrap
-          image: {{ include "acme.image" (dict "ctx" . "name" "app") }}
+          image: {{ include "acme.image" (dict "ctx" . "name" "api") }}
           command: ["node", "bootstrap.ts", {{ $secret | quote }}]
           securityContext:
             {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}

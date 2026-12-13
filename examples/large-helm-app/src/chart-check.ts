@@ -9,9 +9,10 @@ import { test } from "node:test"
 import { parseAllDocuments } from "yaml"
 
 const CHART = new URL("../chart", import.meta.url).pathname
-const OURS = ["api", "web", "worker", "indexer", "scheduler", "model"]
+const SERVICES = ["api", "web", "worker", "indexer", "scheduler"]
+const OURS = [...SERVICES, "model"]
 const VALUES = ["-f", new URL("../install.yaml", import.meta.url).pathname]
-const BASE = ["app", "model"].flatMap(name => [
+const BASE = OURS.flatMap(name => [
   "--set",
   `images.${name}.registry=registry.example.com`,
   "--set",
@@ -232,8 +233,26 @@ test("global settings reach every workload and every container", () => {
       "mirror.example.com:5000/valkey/valkey@sha256:bed06242130285d540e3ab29a3a4128b72a05aeef0753d89320d5c1bd9a3998f",
     ),
   )
-  assert.ok(images.includes("mirror.example.com:5000/acme/app:1"))
+  assert.ok(images.includes("mirror.example.com:5000/acme/api:1"))
   assert.equal(objects.find(o => o.metadata.name === "acme-ca-bundle").data["ca.crt"], ca)
+})
+
+test("each Node service starts its own release target without a chart command override", () => {
+  const config = parseAllDocuments(readFileSync(new URL("../alien.yaml", import.meta.url), "utf8"))[0].toJS()
+  const objects = render(...BASE)
+  for (const name of SERVICES) {
+    const { build, helm } = config.images[name]
+    assert.deepEqual(build, { context: "./src", target: name })
+    for (const field of ["registry", "repository", "tag", "digest"]) {
+      assert.equal(helm[field], `images.${name}.${field}`)
+    }
+    const service = objects.find(o => o.kind === "Deployment" && o.metadata.labels["app.kubernetes.io/component"] === name)
+    const container = containers(service)[0]
+    assert.equal(container.image, `registry.example.com/acme/${name}:1`)
+    assert.equal(container.command, undefined)
+    assert.equal(container.args, undefined)
+  }
+  assert.equal(config.images.model.build, "./model")
 })
 
 test("each image is set on its own: a digest pins it, else the tag, else Acme's appVersion", () => {
@@ -242,13 +261,13 @@ test("each image is set on its own: a digest pins it, else the tag, else Acme's 
     containers(workloads(objects).find(w => w.kind === kind && w.metadata.name === name))[0].image
   const objects = render(
     "--set",
-    "images.app.registry=r.example.com",
+    "images.api.registry=r.example.com",
     "--set",
-    "images.app.repository=team/api",
+    "images.api.repository=team/api",
     "--set",
-    "images.app.tag=7",
+    "images.api.tag=7",
     "--set",
-    `images.app.digest=${digest}`,
+    `images.api.digest=${digest}`,
     "--set",
     "images.model.tag=7",
     "--set",
@@ -259,7 +278,7 @@ test("each image is set on its own: a digest pins it, else the tag, else Acme's 
   )?.[1]
   assert.equal(image(objects, "acme-api"), `r.example.com/team/api@${digest}`)
   assert.equal(image(objects, "acme-model"), "acme/model:7")
-  assert.equal(image(render(), "acme-worker"), `acme/app:${appVersion}`)
+  assert.equal(image(render(), "acme-worker"), `acme/worker:${appVersion}`)
   assert.equal(image(objects, "acme-postgres", "StatefulSet"), "docker.io/pgvector/pgvector:pg16")
   assert.match(
     renderFails(...BASE, "--set", "images.valkey.digest=", "--set", "images.valkey.tag="),
@@ -527,7 +546,7 @@ test("the migration runs before each revision and can take over ten minutes", ()
   const job = objects.find(o => o.kind === "Job" && o.metadata.name === "acme-migrate-1")
   assert.equal(job.metadata.annotations["helm.sh/hook"], "pre-install,pre-upgrade")
   assert.equal(job.metadata.annotations["helm.sh/hook-delete-policy"], "before-hook-creation,hook-succeeded")
-  assert.equal(containers(job)[0].image, "registry.example.com/acme/app:1")
+  assert.equal(containers(job)[0].image, "registry.example.com/acme/api:1")
   assert.deepEqual(containers(job)[0].args, ["605"])
 })
 
@@ -544,7 +563,7 @@ test("each service has its own account and database clients wait for Postgres", 
     names.add(name)
     const wait = pod.initContainers?.find((c: K8s) => c.name === "wait-postgres")
     if (["api", "worker", "indexer", "scheduler"].includes(component)) {
-      assert.equal(wait.image, "registry.example.com/acme/app:1")
+      assert.equal(wait.image, `registry.example.com/acme/${component}:1`)
       assert.equal(wait.env.find((e: K8s) => e.name === "PGHOST").value, "acme-postgres")
     } else assert.equal(wait, undefined)
   }
@@ -589,17 +608,17 @@ test("only the bootstrap Job can populate the mounted key", () => {
   }
 })
 
-test("the scheduler submits a tokenless batch Job with the rewritten app image and pull secret", () => {
+test("the scheduler submits a tokenless batch Job with the rewritten scheduler image and pull secret", () => {
   const digest = "sha256:" + "a".repeat(64)
   const objects = render(...BASE, "--namespace", "team-a", "--set",
-    `images.app.digest=${digest},imagePullSecrets[0].name=acme-pull`)
+    `images.scheduler.digest=${digest},imagePullSecrets[0].name=acme-pull`)
   const find = (kind: string) => objects.find(o => o.kind === kind && o.metadata.name === "acme-scheduler")
   const scheduler = containers(find("Deployment"))[0]
   const job = JSON.parse(scheduler.env.find((e: K8s) => e.name === "BATCH_JOB").value)
   const pod = template(job).spec
   assert.equal(pod.containers[0].image, scheduler.image)
   assert.equal(pod.containers[0].imagePullPolicy, "Always")
-  assert.equal(pod.containers[0].image, `registry.example.com/acme/app@${digest}`)
+  assert.equal(pod.containers[0].image, `registry.example.com/acme/scheduler@${digest}`)
   assert.deepEqual(pod.imagePullSecrets, [{ name: "acme-pull" }])
   assert.equal(pod.automountServiceAccountToken, false)
   assert.deepEqual(find("Role").rules, [{

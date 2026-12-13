@@ -51,7 +51,7 @@ spec:
       restartPolicy: Never
       containers:
         - name: batch
-          image: {{ include "acme.image" (dict "ctx" .ctx "name" "app") }}
+          image: {{ include "acme.image" (dict "ctx" .ctx "name" "scheduler") }}
           imagePullPolicy: Always
           command: ["node", "-e", "console.log('batch complete')"]
           securityContext:

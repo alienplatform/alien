@@ -32,7 +32,7 @@ spec:
       restartPolicy: Never
       containers:
         - name: migrate
-          image: {{ include "acme.image" (dict "ctx" . "name" "app") }}
+          image: {{ include "acme.image" (dict "ctx" . "name" "api") }}
           command: ["sleep"]
           args: [{{ .Values.migration.sleepSeconds | quote }}]
           securityContext:
