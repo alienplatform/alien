@@ -68,7 +68,7 @@ imagePullSecrets:
 {{- if .component }}
 serviceAccountName: {{ include "acme.name" . }}
 {{- end }}
-automountServiceAccountToken: false
+automountServiceAccountToken: {{ .token | default false }}
 {{- with .ctx.Values.global.priorityClassName }}
 priorityClassName: {{ . }}
 {{- end }}
@@ -315,8 +315,20 @@ spec:
       {{- include "acme.podAnnotations" (dict "ctx" $ctx) | nindent 6 }}
     spec:
       {{- include "acme.podSpec" . | nindent 6 }}
-      {{- if ne .component "web" }}
       initContainers:
+        - name: wait-bootstrap
+          image: {{ include "acme.image" (dict "ctx" $ctx "name" "app") }}
+          # Kubelet can take a minute to refresh an optional Secret volume. Allow three minutes.
+          command: ["sh", "-ec", "timeout 180 sh -c 'until test -s /bootstrap/key; do sleep 2; done'"]
+          volumeMounts:
+            - name: bootstrap
+              mountPath: /bootstrap
+              readOnly: true
+          securityContext:
+            {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}
+          resources:
+            {{- toYaml $ctx.Values.resources | nindent 12 }}
+      {{- if ne .component "web" }}
         - name: wait-postgres
           image: {{ include "acme.image" (dict "ctx" $ctx "name" "app") }}
           command: ["node", "wait-postgres.ts"]
@@ -359,8 +371,10 @@ spec:
           volumeMounts:
             {{- . | nindent 12 }}
           {{- end }}
-      {{- with include "acme.caVolume" $ctx }}
       volumes:
-        {{- . | nindent 8 }}
-      {{- end }}
+        - name: bootstrap
+          secret:
+            secretName: {{ $ctx.Release.Name }}-bootstrap-{{ $ctx.Release.Revision }}
+            optional: true
+        {{- include "acme.caVolume" $ctx | nindent 8 }}
 {{- end }}

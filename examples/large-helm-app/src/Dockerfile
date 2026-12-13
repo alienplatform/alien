@@ -11,7 +11,7 @@ ENV NODE_ENV=production
 COPY package.json package-lock.json ./
 COPY --from=deps /app/node_modules ./node_modules
 COPY lib ./lib
-COPY api.ts web.ts worker.ts indexer.ts scheduler.ts wait-postgres.ts ./
+COPY api.ts web.ts worker.ts indexer.ts scheduler.ts wait-postgres.ts bootstrap.ts ./
 # Numeric, so Kubernetes can check runAsNonRoot without a runAsUser in the chart.
 USER 1000:1000
 EXPOSE 8080

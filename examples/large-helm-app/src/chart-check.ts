@@ -55,6 +55,7 @@ test("renders with the example address, using the in-chart model", () => {
       .sort(),
     [
       "acme-api",
+      "acme-bootstrap-1",
       "acme-identity",
       "acme-migrate-1",
       "acme-model",
@@ -97,6 +98,8 @@ test("no cluster-scoped objects", () => {
     "Deployment",
     "Job",
     "NetworkPolicy",
+    "Role",
+    "RoleBinding",
     "Secret",
     "Service",
     "ServiceAccount",
@@ -268,7 +271,7 @@ test("global.priorityClassName reaches every workload's pods", () => {
   for (const w of workloads(render(...BASE)))
     assert.equal(template(w).spec.priorityClassName, undefined, w.metadata.name)
   const objects = render(...BASE, "--set", "global.priorityClassName=acme-high")
-  assert.equal(workloads(objects).length, 11)
+  assert.equal(workloads(objects).length, 12)
   for (const w of workloads(objects))
     assert.equal(template(w).spec.priorityClassName, "acme-high", w.metadata.name)
 })
@@ -329,7 +332,7 @@ test("generated Secrets are kept on uninstall; existingSecret replaces each", ()
   )
   assert.deepEqual(
     own.filter(o => o.kind === "Secret").map(s => s.metadata.name),
-    ["acme-identity-config"],
+    ["acme-bootstrap-1", "acme-identity-config"],
   )
   const refs = new Set<string>()
   for (const w of workloads(own))
@@ -362,7 +365,7 @@ test("external Postgres, RabbitMQ, Valkey and model replace the in-chart ones", 
     workloads(objects)
       .map(w => w.metadata.name)
       .sort(),
-    ["acme-api", "acme-identity", "acme-migrate-1", "acme-postgres", "acme-scheduler", "acme-web", "acme-worker"],
+    ["acme-api", "acme-bootstrap-1", "acme-identity", "acme-migrate-1", "acme-postgres", "acme-scheduler", "acme-web", "acme-worker"],
   )
   const api = containers(workloads(objects).find(w => w.metadata.name === "acme-api"))[0]
   const env = Object.fromEntries(
@@ -560,4 +563,28 @@ test("the copied Postgres image has a supported vendor tag and a separate digest
   const objects = render("--set", `${helm.tag}=${tag},${helm.digest}=${digest}`)
   const db = objects.find(o => o.kind === "StatefulSet" && o.metadata.name === "acme-postgres")
   assert.equal(containers(db)[0].image, `docker.io/pgvector/pgvector@${digest}`)
+})
+
+test("only the bootstrap Job can populate the mounted key", () => {
+  const objects = render(...BASE, "--namespace", "team-a")
+  const find = (kind: string) => objects.find(o => o.kind === kind && o.metadata.name === "acme-bootstrap")
+  assert.deepEqual(find("Role").rules, [{
+    apiGroups: [""], resources: ["secrets"], resourceNames: ["acme-bootstrap-1"], verbs: ["patch"],
+  }])
+  assert.deepEqual(find("RoleBinding").subjects, [
+    { kind: "ServiceAccount", name: "acme-bootstrap", namespace: "team-a" },
+  ])
+  assert.equal(find("RoleBinding").roleRef.name, "acme-bootstrap")
+  assert.equal(objects.find(o => o.kind === "Secret" && o.metadata.name === "acme-bootstrap-1").data, undefined)
+  for (const w of workloads(objects)) {
+    const pod = template(w).spec
+    const bootstrap = w.metadata.name === "acme-bootstrap-1"
+    assert.equal(pod.automountServiceAccountToken, bootstrap)
+    if (bootstrap) assert.equal(pod.serviceAccountName, "acme-bootstrap")
+    if (!["api", "web", "worker", "scheduler", "indexer"].includes(containers(w)[0].name)) continue
+    const init = pod.initContainers[0]
+    assert.equal(init.name, "wait-bootstrap")
+    const volume = pod.volumes.find((v: K8s) => v.name === init.volumeMounts[0].name)
+    assert.deepEqual(volume.secret, { secretName: "acme-bootstrap-1", optional: true })
+  }
 })

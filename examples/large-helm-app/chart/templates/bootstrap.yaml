@@ -1,0 +1,71 @@
+{{/* Bootstrap Jobs often create Secrets. RBAC can limit patch to one name, but cannot limit create. */}}
+{{- $c := dict "ctx" . "component" "bootstrap" }}
+{{- $name := include "acme.name" $c }}
+{{- $secret := printf "%s-%d" $name .Release.Revision }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $secret }}
+  labels:
+    {{- include "acme.componentLabels" $c | nindent 4 }}
+type: Opaque
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "acme.componentLabels" $c | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "acme.componentLabels" $c | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: [{{ $secret | quote }}]
+    verbs: ["patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "acme.componentLabels" $c | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $secret }}
+  labels:
+    {{- include "acme.componentLabels" $c | nindent 4 }}
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        {{- include "acme.stableLabels" $c | nindent 8 }}
+      {{- include "acme.podAnnotations" $c | nindent 6 }}
+    spec:
+      {{- include "acme.podSpec" (merge (dict "token" true) $c) | nindent 6 }}
+      restartPolicy: Never
+      containers:
+        - name: bootstrap
+          image: {{ include "acme.image" (dict "ctx" . "name" "app") }}
+          command: ["node", "bootstrap.ts", {{ $secret | quote }}]
+          securityContext:
+            {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
