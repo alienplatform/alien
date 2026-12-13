@@ -62,8 +62,8 @@ The chart's checks render it with every setting below and check each workload (n
 
 ## Release with Alien
 
-> **Known issue** The migration can start before registration creates the pull Secret. If the Job
-> shows `ImagePullBackOff`, the Alien install cannot finish. You can try plain Helm separately.
+Registration runs at Helm hook weight `-80` and creates the pull Secret. Pre-install hooks
+that need it must have a weight greater than `-80`. Acme's migration uses the default weight `0`.
 
 Start in a clean copy of this folder in its own Git repository. Use Bash, Docker with Buildx,
 Helm 3, kubectl, jq and the Alien CLI that supports Helm releases. The cluster needs a default
@@ -98,17 +98,23 @@ helm -n "$NAMESPACE" history acme
 helm -n "$NAMESPACE" get values acme -a -o json | jq -e '.images.postgres.tag == "pg16"'
 ```
 
-Wait for the environment to show Healthy in the dashboard. Publish a change to the log level.
-The operator upgrades the release. Wait for Healthy again and check the revision and hook events.
+Wait for Healthy in the dashboard. Check the running API, then change its health response
+and publish a second release. The operator applies it automatically.
 
 ```sh
-echo 'logLevel: debug' >> install.yaml
-git add install.yaml
-git commit -m "Enable debug logging"
+health="/api/v1/namespaces/$NAMESPACE/services/acme-api:http/proxy/healthz"
+kubectl get --raw "$health" | grep -x ok
+sed -i.bak 's/send(res, 200, "ok")/send(res, 200, "ok updated")/' src/lib/service.ts
+rm src/lib/service.ts.bak
+git add src/lib/service.ts
+git commit -m "Show the new release in the health response"
 alien release --json
 ```
 
+Wait for the new release to show Healthy, then check the same endpoint again.
+
 ```sh
+kubectl get --raw "$health" | grep -x 'ok updated'
 helm -n "$NAMESPACE" history acme
 kubectl -n "$NAMESPACE" get configmap acme-release -o jsonpath='{.data.revision}{"\n"}'
 kubectl -n "$NAMESPACE" get events --field-selector involvedObject.kind=Job,reason=Completed

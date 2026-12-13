@@ -51,7 +51,9 @@ cd acme
 git init --quiet && git add -A && git commit --quiet -m "Acme's product"
 ```
 
-## Install
+## Install with Helm
+
+For automatic updates, skip to [Add Alien](#add-alien) from a clean copy instead.
 
 You need `docker`, `helm`, `kubectl` and a cluster. `registry.example.com` stands for a registry
 your cluster can pull from: use yours.
@@ -79,7 +81,7 @@ curl -fsS localhost:8080/items | grep '"first"'
 kill $forward
 ```
 
-## Update
+## Update with Helm
 
 Build a new image and upgrade. Postgres keeps its data and its generated password:
 
@@ -107,30 +109,53 @@ kubectl delete namespace acme
 
 ## Add Alien
 
-Not released yet: the `alien` CLI that does this replaces today's `alien`, whose `alien init`
-starts a new project from a template instead. This section describes it ahead of that release.
+Start from the clean repository in [Get it](#get-it). You need Docker with Buildx, the Alien
+CLI, Helm 3, kubectl and a cluster with a default StorageClass. Sign in and approve the code
+in your browser. Review the image builds, operator dependency and pull Secret before committing.
 
-You need `alien`. Sign in: `alien login` shows a code and opens the browser; enter the code there
-and choose your workspace:
-
-<!-- verify -->
 ```sh
-alien login
-```
-
-`alien init` writes `alien.yaml`, adds the operator chart, served from your workspace, as a
-dependency in `chart/Chart.yaml`, and adds its pull secret to `chart/values.yaml`. The address it
-writes is your workspace's own. Read the diff and commit it:
-
-<!-- verify -->
-```sh
-alien init
+(cd .. && alien login)
+alien init --non-interactive
 git diff
-git add -A && git commit --quiet -m "Alien"
+cat alien.yaml
+git add alien.yaml chart
+git commit -m "Initialize Acme"
+alien release --json
+alien links create --group Acme
 ```
 
-Your workspace does not serve the operator chart yet, so `helm dependency build` cannot pull it
-until that lands. Installing through an Alien release comes with `alien release`.
+Run the printed Helm install command on your cluster. Keep the enrollment code private.
+Set `NAMESPACE` to the namespace from that command. For a private CA, add
+`--set-file global.caBundle="$CA_FILE"` to the install command.
+
+Wait for Healthy in the dashboard. Check the running API, then change its health response
+and publish a second release. The operator applies it automatically.
+
+```sh
+health="/api/v1/namespaces/$NAMESPACE/services/acme-api:http/proxy/healthz"
+kubectl get --raw "$health" | grep -x ok
+sed -i.bak 's/send(res, 200, "ok")/send(res, 200, "ok updated")/' api/server.ts
+rm api/server.ts.bak
+sed -i.bak 's/await res.text(), "ok"/await res.text(), "ok updated"/' api/server.test.ts
+rm api/server.test.ts.bak
+git add api/server.ts api/server.test.ts
+git commit -m "Show the new release in the health response"
+alien release --json
+```
+
+Wait for the new release to show Healthy, then check the same endpoint again.
+
+```sh
+kubectl get --raw "$health" | grep -x 'ok updated'
+helm -n "$NAMESPACE" history acme
+```
+
+Remove the install. The database claim and password remain for a reinstall.
+
+```sh
+helm uninstall acme --namespace "$NAMESPACE" --wait
+kubectl -n "$NAMESPACE" get pvc,secret
+```
 
 ## Argo CD and other renderers
 
