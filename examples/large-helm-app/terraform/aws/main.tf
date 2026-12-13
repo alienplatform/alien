@@ -19,16 +19,19 @@ module "vpc" {
   version = "6.9.0"
   count   = var.vpc_id == null ? 1 : 0
 
-  name                 = var.name
-  cidr                 = "10.40.0.0/16"
-  azs                  = slice(data.aws_availability_zones.available[0].names, 0, 2)
-  private_subnets      = ["10.40.0.0/20", "10.40.16.0/20"]
-  public_subnets       = ["10.40.32.0/24", "10.40.33.0/24"]
-  private_subnet_tags  = { "kubernetes.io/role/internal-elb" = "1" }
-  public_subnet_tags   = { "kubernetes.io/role/elb" = "1" }
-  enable_nat_gateway   = true
-  single_nat_gateway   = true
-  enable_dns_hostnames = true
+  name                          = var.name
+  cidr                          = "10.40.0.0/16"
+  azs                           = slice(data.aws_availability_zones.available[0].names, 0, 2)
+  private_subnets               = ["10.40.0.0/20", "10.40.16.0/20"]
+  public_subnets                = ["10.40.32.0/24", "10.40.33.0/24"]
+  private_subnet_tags           = { "kubernetes.io/role/internal-elb" = "1" }
+  public_subnet_tags            = { "kubernetes.io/role/elb" = "1" }
+  enable_nat_gateway            = true
+  single_nat_gateway            = true
+  enable_dns_hostnames          = true
+  manage_default_network_acl    = false
+  manage_default_route_table    = false
+  manage_default_security_group = false
 }
 
 locals {

@@ -46,6 +46,8 @@ namespace = "globex"
 ```
 
 By default the root creates a VPC with two private and two public subnets.
+The example leaves the VPC’s default security group as AWS created it and attaches nothing to it. If your policy requires an empty group, remove its rules after apply.
+
 To reuse a VPC, add both inputs below. Use private subnets in at least two
 availability zones in the selected region, with VPC DNS resolution and
 hostnames enabled and outbound access to AWS services, the registries and
