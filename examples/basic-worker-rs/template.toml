@@ -1,3 +1,0 @@
-name = "basic-worker-rs"
-description = "Start with one Rust worker and no infrastructure."
-language = "Rust"

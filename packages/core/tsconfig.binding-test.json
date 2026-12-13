@@ -1,5 +1,0 @@
-{
-  "extends": "./tsconfig.json",
-  "include": ["src/__tests__/platform-binding-serialization.test.ts"],
-  "exclude": ["node_modules"]
-}

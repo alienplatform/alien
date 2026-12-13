@@ -1,3 +1,0 @@
-name = "remote-worker-ts"
-description = "Run a private worker near sensitive data, internal services, or specialized compute."
-language = "TypeScript"
