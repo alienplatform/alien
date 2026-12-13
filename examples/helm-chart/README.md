@@ -110,7 +110,7 @@ kubectl delete namespace acme
 ## Add Alien
 
 Start from the clean repository in [Get it](#get-it). You need Docker with Buildx, the Alien
-CLI, Helm 3, kubectl and a cluster with a default StorageClass. Sign in and approve the code
+CLI, Bash, Helm 3, kubectl and a cluster with a default StorageClass. Sign in and approve the code
 in your browser. Review the image builds, operator dependency and pull Secret before committing.
 
 ```sh
@@ -150,7 +150,30 @@ kubectl get --raw "$health" | grep -x 'ok updated'
 helm -n "$NAMESPACE" history acme
 ```
 
-Remove the install. The database claim and password remain for a reinstall.
+Publish once more with the same files. Save the pod identities and restart counts first.
+
+```sh
+workloads() {
+  kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/instance=acme \
+    -o custom-columns=NAME:.metadata.name,UID:.metadata.uid,RESTARTS:'.status.containerStatuses[*].restartCount' \
+    --sort-by=.metadata.name
+}
+before=$(workloads)
+alien release --json
+```
+
+Wait for revision 3 to be deployed and the dashboard to show Healthy on the newest release.
+The API and Postgres pods should be unchanged. Expect no output from `diff` in Bash.
+
+```sh
+helm -n "$NAMESPACE" history acme
+after=$(workloads)
+diff -u <(echo "$before") <(echo "$after")
+```
+
+Remove the install. The database claim, password and pull Secret remain in the app namespace.
+Helm also keeps the operator namespace with its ServiceAccount, identity, state, launch and
+pull Secrets so a reinstall can reuse the identity.
 
 ```sh
 helm uninstall acme --namespace "$NAMESPACE" --wait
