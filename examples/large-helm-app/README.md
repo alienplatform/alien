@@ -350,7 +350,15 @@ kubectl -n "$NAMESPACE" get events --field-selector involvedObject.kind=Job,reas
 helm uninstall acme --namespace "$NAMESPACE"
 ```
 
-With the default chart, the namespace remains with two PersistentVolumeClaims, `data-acme-postgres-0` (documents and their
+Helm leaves failed hook Jobs behind. If the first install failed during migration, inspect
+the Job and its events before removing it. For revision 1, run the following after uninstall.
+
+```sh
+kubectl -n "$NAMESPACE" delete job acme-migrate-1
+```
+
+After a successful plain Helm install with the default settings, uninstall leaves the namespace
+with two PersistentVolumeClaims, `data-acme-postgres-0` (documents and their
 embeddings) and `data-acme-rabbitmq-0` (messages not yet processed), and the four generated Secrets
 `acme-postgres`, `acme-rabbitmq`, `acme-valkey` (their passwords) and `acme-identity` (the test
 user's password and the web's client secret). Valkey and the model keep no volume: sessions are
