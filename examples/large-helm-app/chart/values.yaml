@@ -1,26 +1,5 @@
-# Settings every workload takes, so one change reaches them all.
-global:
-  # A registry that replaces the registry of every image, Acme's and third party (a mirror).
-  # The repository path, tag and digest stay as they are.
-  imageRegistry: ""
-  # Outbound HTTP(S) proxy, as HTTP_PROXY, HTTPS_PROXY and NO_PROXY in every workload. The
-  # chart's own services, .svc, .cluster.local and localhost are always added to NO_PROXY.
-  proxy:
-    http: ""
-    https: ""
-    noProxy: ""
-  # PEM certificates of a private certificate authority, trusted by every workload in addition
-  # to the public ones (Node reads it through NODE_EXTRA_CA_CERTS, Dex through SSL_CERT_DIR).
-  caBundle: ""
-  # Added to every object and every pod.
-  labels: {}
-  # Added to every pod and to the volumes' claims.
-  annotations: {}
-  # Merged over each pod's own securityContext, in every pod (for example fsGroupChangePolicy or
-  # supplementalGroups). Every pod already runs as non-root with the RuntimeDefault seccomp profile.
-  podSecurityContext: {}
-  # A PriorityClass for every pod. Empty uses the cluster's default.
-  priorityClassName: ""
+# The installer supplies shared settings such as the proxy and CA bundle.
+global: {}
 
 # Secrets for pulling the images from a private registry, used by every pod.
 imagePullSecrets: []

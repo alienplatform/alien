@@ -77,7 +77,7 @@ securityContext:
   {{- if not .ctx.Values.openshift.enabled }}
   {{- $base = merge $base (.user | default dict) }}
   {{- end }}
-  {{- toYaml (mergeOverwrite $base (deepCopy .ctx.Values.global.podSecurityContext)) | nindent 2 }}
+  {{- toYaml (mergeOverwrite $base (deepCopy (.ctx.Values.global.podSecurityContext | default dict))) | nindent 2 }}
 {{- end }}
 
 {{/* Pod annotations: global.annotations, plus checksums of what the pod reads at start. */}}
@@ -104,14 +104,14 @@ capabilities:
   drop: ["ALL"]
 {{- end }}
 
-{{/* NO_PROXY: the chart's own services and the cluster, then global.proxy.noProxy. */}}
+{{/* NO_PROXY: the chart's own services and the cluster, then global.noProxy. */}}
 {{- define "acme.noProxy" -}}
 {{- $r := .Release.Name -}}
 {{- $own := list "localhost" "127.0.0.1" ".svc" ".cluster.local" -}}
 {{- range list "api" "web" "identity" "model" "postgres" "rabbitmq" "valkey" -}}
 {{- $own = append $own (printf "%s-%s" $r .) -}}
 {{- end -}}
-{{- with .Values.global.proxy.noProxy -}}
+{{- with .Values.global.noProxy -}}
 {{- $own = append $own . -}}
 {{- end -}}
 {{- join "," $own -}}
@@ -119,16 +119,15 @@ capabilities:
 
 {{/* Environment every container gets: the proxy and the CA bundle. */}}
 {{- define "acme.globalEnv" -}}
-{{- $p := .Values.global.proxy -}}
-{{- if or $p.http $p.https }}
+{{- if .Values.global.proxy }}
 - name: HTTP_PROXY
-  value: {{ $p.http | quote }}
+  value: {{ .Values.global.proxy | quote }}
 - name: http_proxy
-  value: {{ $p.http | quote }}
+  value: {{ .Values.global.proxy | quote }}
 - name: HTTPS_PROXY
-  value: {{ $p.https | quote }}
+  value: {{ .Values.global.proxy | quote }}
 - name: https_proxy
-  value: {{ $p.https | quote }}
+  value: {{ .Values.global.proxy | quote }}
 - name: NO_PROXY
   value: {{ include "acme.noProxy" . | quote }}
 - name: no_proxy

@@ -152,6 +152,11 @@ test("Acme's Deployments roll one new pod at a time and keep the old one until i
   }
 })
 
+test("the release leaves shared settings to the installer", () => {
+  const values = parseAllDocuments(readFileSync(join(CHART, "values.yaml"), "utf8"))[0].toJS()
+  assert.deepEqual(values.global, {})
+})
+
 test("global settings reach every workload and every container", () => {
   const ca = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
   const objects = render(
@@ -159,11 +164,9 @@ test("global settings reach every workload and every container", () => {
     "--set",
     "global.imageRegistry=mirror.example.com:5000",
     "--set",
-    "global.proxy.http=http://proxy:3128",
+    "global.proxy=http://proxy:3128",
     "--set",
-    "global.proxy.https=http://proxy:3128",
-    "--set",
-    "global.proxy.noProxy=.corp",
+    "global.noProxy=.corp",
     "--set-string",
     `global.caBundle=${ca}`,
     "--set",

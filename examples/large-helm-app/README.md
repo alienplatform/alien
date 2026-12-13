@@ -98,11 +98,11 @@ helm -n "$NAMESPACE" history acme
 helm -n "$NAMESPACE" get values acme -a -o json | jq -e '.images.postgres.tag == "pg16"'
 ```
 
-Wait for Healthy in the dashboard. Check the running API, then change its health response
+Wait for Healthy in the dashboard. Check the running web service, then change its health response
 and publish a second release. The operator applies it automatically.
 
 ```sh
-health="/api/v1/namespaces/$NAMESPACE/services/acme-api:http/proxy/healthz"
+health="/api/v1/namespaces/$NAMESPACE/services/acme-web:http/proxy/healthz"
 kubectl get --raw "$health" | grep -x ok
 sed -i.bak 's/send(res, 200, "ok")/send(res, 200, "ok updated")/' src/lib/service.ts
 rm src/lib/service.ts.bak
@@ -200,7 +200,7 @@ helm install acme ./chart --namespace "$NAMESPACE" -f install.yaml \
 
 ## Settings for enterprise clusters
 
-Every long-running workload takes these, so one value fixes them all.
+Supply shared settings at install time. Alien reserves these values for the environment admin, so leave them out of the release.
 
 ### A registry mirror: `global.imageRegistry`
 
@@ -238,10 +238,8 @@ and install with `--set global.imageRegistry="$MIRROR"`. To pin Acme's images by
 ```yaml
 # enterprise.yaml
 global:
-  proxy:
-    http: http://proxy.example.com:3128
-    https: http://proxy.example.com:3128
-    noProxy: .example.com
+  proxy: http://proxy.example.com:3128
+  noProxy: .example.com
   caBundle: |
     -----BEGIN CERTIFICATE-----
     ...
@@ -370,7 +368,7 @@ kubectl -n "$NAMESPACE" get events --field-selector involvedObject.kind=Pod,reas
 ## Remove
 
 ```sh
-helm uninstall acme --namespace "$NAMESPACE"
+helm uninstall acme --namespace "$NAMESPACE" --wait
 ```
 
 Helm leaves failed hook Jobs behind. If the first install failed during migration, inspect
