@@ -109,6 +109,9 @@ kubectl delete namespace acme
 
 ## Add Alien
 
+Not released yet: the `alien` CLI that does this replaces today's `alien`, whose `alien init`
+starts a new project from a template instead. This section describes it ahead of that release.
+
 Start from the clean repository in [Get it](#get-it). You need Docker with Buildx, the Alien
 CLI, Bash, Helm 3, kubectl and a cluster with a default StorageClass. From outside the
 project directory, sign in and approve the code in your browser.
