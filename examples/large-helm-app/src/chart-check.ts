@@ -1,7 +1,7 @@
 // Renders the chart with `helm template` and checks what the README and the enterprise settings
 // promise for every workload. Run by ../test-chart.sh; needs helm.
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawnSync } from "node:child_process"
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -606,6 +606,14 @@ test("only the bootstrap Job can populate the mounted key", () => {
     const volume = pod.volumes.find((v: K8s) => v.name === init.volumeMounts[0].name)
     assert.deepEqual(volume.secret, { secretName: "acme-bootstrap-1", optional: true })
   }
+})
+
+test("a bootstrap timeout names the missing Secret and key", () => {
+  const api = render().find(o => o.kind === "Deployment" && o.metadata.name === "acme-api")
+  const [shell, flags, script] = template(api).spec.initContainers[0].command
+  const result = spawnSync(shell, [flags, `timeout() { return 124; }\n${script}`], { encoding: "utf8" })
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /Secret acme-bootstrap-1.*key/)
 })
 
 test("the scheduler submits a tokenless batch Job with the rewritten scheduler image and pull secret", () => {

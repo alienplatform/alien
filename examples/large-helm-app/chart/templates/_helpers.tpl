@@ -319,7 +319,14 @@ spec:
         - name: wait-bootstrap
           image: {{ include "acme.image" (dict "ctx" $ctx "name" .component) }}
           # Kubelet can take a minute to refresh an optional Secret volume. Allow three minutes.
-          command: ["sh", "-ec", "timeout 180 sh -c 'until test -s /bootstrap/key; do sleep 2; done'"]
+          command:
+            - sh
+            - -ec
+            - |
+              if ! timeout 180 sh -c 'until test -s /bootstrap/key; do sleep 2; done'; then
+                echo "Secret {{ $ctx.Release.Name }}-bootstrap-{{ $ctx.Release.Revision }} has no readable, nonempty key" >&2
+                exit 1
+              fi
           volumeMounts:
             - name: bootstrap
               mountPath: /bootstrap
