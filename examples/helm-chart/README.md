@@ -51,7 +51,7 @@ cd acme
 git init --quiet && git add -A && git commit --quiet -m "Acme's product"
 ```
 
-## Install with Helm
+## Install
 
 For automatic updates, skip to [Add Alien](#add-alien) from a clean copy instead.
 
@@ -81,9 +81,9 @@ curl -fsS localhost:8080/items | grep '"first"'
 kill $forward
 ```
 
-## Update with Helm
+## Update
 
-Build a new image and upgrade. Postgres keeps its data and its generated password:
+For the plain Helm install, build a new image and upgrade. Postgres keeps its data and its generated password:
 
 <!-- verify -->
 ```sh
@@ -110,16 +110,29 @@ kubectl delete namespace acme
 ## Add Alien
 
 Start from the clean repository in [Get it](#get-it). You need Docker with Buildx, the Alien
-CLI, Bash, Helm 3, kubectl and a cluster with a default StorageClass. Sign in and approve the code
-in your browser. Review the image builds, operator dependency and pull Secret before committing.
+CLI, Bash, Helm 3, kubectl and a cluster with a default StorageClass. From outside the
+project directory, sign in and approve the code in your browser.
 
+<!-- verify -->
 ```sh
-(cd .. && alien login)
+alien login
+```
+
+Return to the project directory. Review the image builds, operator dependency and pull
+Secret before committing.
+
+<!-- verify -->
+```sh
 alien init --non-interactive
 git diff
 cat alien.yaml
 git add alien.yaml chart
 git commit -m "Initialize Acme"
+```
+
+### Publish and install with Alien
+
+```sh
 alien release --json
 alien links create --group Acme
 ```
