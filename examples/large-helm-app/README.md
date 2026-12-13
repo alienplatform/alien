@@ -62,6 +62,9 @@ The chart's checks render it with every setting below and check each workload (n
 
 ## Release with Alien
 
+> **Known issue** The migration can start before registration creates the pull Secret. If the Job
+> shows `ImagePullBackOff`, the Alien install cannot finish. You can try plain Helm separately.
+
 Start in a clean copy of this folder in its own Git repository. Use Bash, Docker with Buildx,
 Helm 3, kubectl, jq and the Alien CLI that supports Helm releases. The cluster needs a default
 StorageClass. For a plain Helm install instead, skip to [Install with Helm](#install-with-helm).
