@@ -204,8 +204,9 @@ kubectl -n "$NAMESPACE" get pvc,secret
 ### Erase a disposable Alien install
 
 Only do this after uninstall if both namespaces belong exclusively to this example. Check
-the namespace names first. With the default install in `acme`, the operator runs in
-`acme-acme-operator`. Adjust the first line below if your operator namespace differs.
+the namespace names first. With the default install in `$NAMESPACE` (`acme-production`), the
+operator runs in `$NAMESPACE-acme-operator`. Adjust the first line below if your operator
+namespace differs.
 Deleting these namespaces removes the remaining Secrets, ServiceAccounts and claims and
 forgets the operator identity. The storage class determines whether the underlying volumes
 are deleted. Back up any data you need first. A fresh install after erasure needs a new setup link.
@@ -216,7 +217,7 @@ your cluster admin before deleting anything.
 
 <!-- verify -->
 ```sh
-OPERATOR_NAMESPACE=acme-acme-operator
+OPERATOR_NAMESPACE="$NAMESPACE-acme-operator"
 kubectl -n "$NAMESPACE" get pvc,secret,job,serviceaccount
 kubectl -n "$OPERATOR_NAMESPACE" get secret,serviceaccount
 policy="$OPERATOR_NAMESPACE-no-token-secrets"
