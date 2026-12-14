@@ -87,8 +87,8 @@ pub enum DevicesCommand {
         /// The project, when the directory isn't linked to one.
         #[arg(long)]
         project: Option<String>,
-        /// Key type for this device and the recovery key: `ecdsa-p256` (default) or
-        /// `ecdsa-p256+mldsa65`.
+        /// Key type for this device and the recovery key: `ecdsa-p256+mldsa65` (default for
+        /// a software key) or `ecdsa-p256` (default for a Secure Enclave, TPM or YubiKey key).
         #[arg(long, value_parser = crate::signing::parse_algorithm)]
         algorithm: Option<Algorithm>,
     },
@@ -111,7 +111,7 @@ pub enum DevicesCommand {
     AddCi {
         /// The repository, as OWNER/REPO.
         repository: String,
-        /// Key type: `ecdsa-p256` (default) or `ecdsa-p256+mldsa65`.
+        /// Key type: `ecdsa-p256+mldsa65` (default) or `ecdsa-p256`.
         #[arg(long, value_parser = crate::signing::parse_algorithm)]
         algorithm: Option<Algorithm>,
     },
@@ -122,7 +122,7 @@ pub enum DevicesCommand {
         /// Write the key to this file (mode 0600) instead of printing it.
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Key type: `ecdsa-p256` (default) or `ecdsa-p256+mldsa65`.
+        /// Key type: `ecdsa-p256+mldsa65` (default) or `ecdsa-p256`.
         #[arg(long, value_parser = crate::signing::parse_algorithm)]
         algorithm: Option<Algorithm>,
     },
@@ -147,8 +147,8 @@ pub enum DevicesCommand {
     },
     /// Restore signing with the recovery code when every admin device is lost
     Recover {
-        /// Key type for this device when it has no key yet: `ecdsa-p256` (default) or
-        /// `ecdsa-p256+mldsa65`.
+        /// Key type for this device when it has no key yet: `ecdsa-p256+mldsa65` (default
+        /// for a software key) or `ecdsa-p256` (default for a Secure Enclave, TPM or YubiKey key).
         #[arg(long, value_parser = crate::signing::parse_algorithm)]
         algorithm: Option<Algorithm>,
     },
@@ -1288,7 +1288,7 @@ async fn add_ci(ctx: &ExecutionMode, repository: &str, algorithm: Option<Algorit
     // The CLI pin is checked before anything changes, so a release that
     // doesn't verify leaves no key stored and no list published.
     pin_cli(&current_dir()?)?;
-    let key = new_ci_key(algorithm.unwrap_or(Algorithm::EcdsaP256))?;
+    let key = new_ci_key(algorithm.unwrap_or(crate::signing::CI_KEY_ALGORITHM))?;
     let who_can = store_ci_key(repository, &key)?;
     println!(
         "Trusting GitHub Actions in {repository} to sign releases of {}.",
@@ -1367,7 +1367,7 @@ async fn add_key(
             ),
         }));
     }
-    let key = new_ci_key(algorithm.unwrap_or(Algorithm::EcdsaP256))?;
+    let key = new_ci_key(algorithm.unwrap_or(crate::signing::CI_KEY_ALGORITHM))?;
     eprintln!(
         "Trusting a new key, {name}, to sign releases of {}.",
         admin.chain.project()

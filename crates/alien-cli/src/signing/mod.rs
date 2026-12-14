@@ -182,8 +182,8 @@ impl SigningHome {
 
     /// This machine's device key, created on the first hardware backend it
     /// has, or as a software key when it has none. `algorithm` is the key
-    /// type asked for (default `ecdsa-p256`); an existing key of another type
-    /// is refused rather than used.
+    /// type asked for (default: the backend's, see [`Backend::default_algorithm`]);
+    /// an existing key of another type is refused rather than used.
     pub fn device_or_create(
         &self,
         algorithm: Option<Algorithm>,
@@ -201,10 +201,19 @@ impl SigningHome {
             }
             return Ok(device);
         }
-        let backend = Backend::detect().unwrap_or(Backend::Software);
+        self.create_device(Backend::detect().unwrap_or(Backend::Software), algorithm)
+    }
+
+    /// Create this machine's device key on `backend`: `algorithm`, or the
+    /// backend's default type.
+    fn create_device(
+        &self,
+        backend: Backend,
+        algorithm: Option<Algorithm>,
+    ) -> Result<(DeviceRecord, DeviceKey)> {
         let key = DeviceKey::create(
             backend,
-            algorithm.unwrap_or(Algorithm::EcdsaP256),
+            algorithm.unwrap_or(backend.default_algorithm()),
             &self.device_dir(),
         )?;
         if backend == Backend::Software {
@@ -222,6 +231,10 @@ impl SigningHome {
         Ok((record, key))
     }
 }
+
+/// Key type of a new CI key (`add-ci`, `add-key`) when none is asked for.
+/// A rotated key keeps the old key's type unless asked otherwise.
+pub const CI_KEY_ALGORITHM: Algorithm = Algorithm::EcdsaP256MlDsa65;
 
 /// `--algorithm`: a key type by the name keys carry.
 pub fn parse_algorithm(name: &str) -> std::result::Result<Algorithm, String> {
@@ -817,6 +830,11 @@ mod tests {
         for asked in [None, Some(Algorithm::EcdsaP256)] {
             let (_, device) = home.device_or_create(asked).unwrap();
             assert_eq!(device.public_key, key.public_key);
+            // A P-256 key made before the default changed still signs, as
+            // P-256 (no type prefix on the signature).
+            let signature = device.sign(b"statement").unwrap();
+            assert!(!signature.contains(':'), "{signature}");
+            key.public_key.verify(b"statement", &signature).unwrap();
         }
         let error = home
             .device_or_create(Some(Algorithm::EcdsaP256MlDsa65))
@@ -826,6 +844,37 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    #[test]
+    fn a_new_software_device_key_is_composite() {
+        let root = tempfile::tempdir().unwrap();
+        let home = SigningHome {
+            root: root.path().to_path_buf(),
+        };
+        let (record, key) = home.create_device(Backend::Software, None).unwrap();
+        assert_eq!(record.backend, Backend::Software);
+        assert_eq!(key.public_key.algorithm(), Algorithm::EcdsaP256MlDsa65);
+        let signature = key.sign(b"statement").unwrap();
+        assert!(signature.starts_with("ecdsa-p256+mldsa65:"), "{signature}");
+        key.public_key.verify(b"statement", &signature).unwrap();
+        // The next run finds and keeps it.
+        let (_, again) = home.device_or_create(None).unwrap();
+        assert_eq!(again.public_key, key.public_key);
+        // Asked for, P-256 is still made.
+        let other = tempfile::tempdir().unwrap();
+        let home = SigningHome {
+            root: other.path().to_path_buf(),
+        };
+        let (_, key) = home
+            .create_device(Backend::Software, Some(Algorithm::EcdsaP256))
+            .unwrap();
+        assert_eq!(key.public_key.algorithm(), Algorithm::EcdsaP256);
+    }
+
+    #[test]
+    fn new_ci_keys_are_composite() {
+        assert_eq!(CI_KEY_ALGORITHM, Algorithm::EcdsaP256MlDsa65);
     }
 
     #[test]

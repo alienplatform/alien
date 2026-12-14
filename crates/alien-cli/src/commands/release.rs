@@ -117,7 +117,8 @@ pub struct ReleaseArgs {
     pub json: bool,
 
     /// Key type for this device's signing key when it has none yet:
-    /// `ecdsa-p256` (default) or `ecdsa-p256+mldsa65`.
+    /// `ecdsa-p256+mldsa65` (default for a software key) or `ecdsa-p256`
+    /// (default for a Secure Enclave, TPM or YubiKey key).
     #[arg(long, value_parser = crate::signing::parse_algorithm)]
     pub signing_algorithm: Option<alien_signing::Algorithm>,
 

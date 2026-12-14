@@ -679,6 +679,11 @@ async fn signing_from_first_release_to_recovery() {
     );
     let v1 = chain(&world.manager, &fingerprint).await;
     assert_eq!(v1.current().version, 1);
+    // Her device key is in the TPM, so it is P-256 without --algorithm, and
+    // so is the recovery key.
+    for signer in &v1.current().body.signers {
+        assert!(signer.key.starts_with("ecdsa-p256:"), "{}", signer.key);
+    }
     // Running it again changes nothing.
     let again = ok(world.run_in_terminal(&alice, &app, &["devices", "init"], &[]));
     assert!(
@@ -1249,6 +1254,18 @@ async fn rotating_a_key_keeps_what_runs_and_revoke_keeps_nothing() {
         ],
     ));
     let ci_key = std::fs::read_to_string(&ci_file).unwrap();
+    // Software device keys, the recovery key and CI keys are P-256 +
+    // ML-DSA-65 without --algorithm.
+    let list = chain(&world.manager, &fingerprint).await;
+    assert_eq!(list.current().body.signers.len(), 3);
+    for signer in &list.current().body.signers {
+        assert!(
+            signer.key.starts_with("ecdsa-p256+mldsa65:"),
+            "{}: {}",
+            signer.id,
+            signer.key
+        );
+    }
     ok(world.run_ci(&app, &ci_key, RELEASE));
     let releases = release_statements(&world.manager).await;
     assert_eq!(releases.len(), 1);
