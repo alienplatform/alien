@@ -1,0 +1,79 @@
+# When Greptile approves a pull request, rerun the "Required approval" check of its head. The org ruleset runs
+# that check only on pull_request and merge_group, so the run the ruleset reads is the one from the last push,
+# which ran before the review and failed; the review's own run does not count. This reruns that run, and it
+# passes now. The ruleset cannot run on a review, so every repository it covers carries this file.
+#
+# GitHub gives a review of a fork's pull request a read-only token, whatever `permissions` asks for, so this job
+# fails there and the pull request stays blocked. A maintainer then reruns the head's failed "Required approval" run by hand.
+name: Approval rerun
+
+on:
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  actions: write
+
+jobs:
+  rerun:
+    name: Rerun the approval check
+    if: github.event.review.state == 'approved' && github.event.review.user.login == 'greptile-apps[bot]'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - name: Rerun the head's approval check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEWER: ${{ github.event.review.user.login }}
+          REVIEWER_ID: ${{ github.event.review.user.id }}
+          STATE: ${{ github.event.review.state }}
+          REVIEWED: ${{ github.event.review.commit_id }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          login='greptile-apps[bot]' id=165735046
+          if [[ $REVIEWER != "$login" || $REVIEWER_ID != "$id" || $STATE != approved ]]; then
+            echo "not an approval by Greptile: nothing to rerun"
+            exit 0
+          fi
+          if [[ ! $PR_HEAD =~ ^[0-9a-f]{40}$ ]]; then
+            echo "could not read the pull request's head ($PR_HEAD)"
+            exit 1
+          fi
+          if [[ $REVIEWED != "$PR_HEAD" ]]; then
+            echo "the approval is of $REVIEWED, not the head $PR_HEAD: the check would refuse it, nothing to rerun"
+            exit 0
+          fi
+          # The newest pull_request run of the check on this head, per workflow: the ruleset's run and, in the
+          # repository that holds the check's file, that repository's own run of it are separate workflows.
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?event=pull_request&head_sha=$PR_HEAD&per_page=100" | jq -r '
+            [ .workflow_runs[] | select(.name == "Required approval") ]
+            | group_by(.workflow_id) | map(max_by(.created_at))
+            | .[] | "\(.id) \(.status) \(.conclusion)"')
+          if [[ -z $runs ]]; then
+            echo "no Required approval run on $PR_HEAD (this branch is not under the ruleset): nothing to rerun"
+            exit 0
+          fi
+          # A run still going may have read the reviews before this approval, and nothing reruns it when it
+          # then fails: wait for it to finish and judge its result. The check is one API read, so minutes is long.
+          # One budget for all runs, inside the job's five minutes.
+          wait_seconds=${WAIT_SECONDS:-240} poll_seconds=${POLL_SECONDS:-10} waited=0
+          while read -r run_id status conclusion; do
+            while [[ $status != completed ]]; do
+              if (( waited >= wait_seconds )); then
+                echo "run $run_id is still $status after ${waited} s: rerun it by hand once it ends"
+                exit 1
+              fi
+              echo "run $run_id is $status; waiting for its result"
+              sleep "$poll_seconds"
+              waited=$((waited + poll_seconds))
+              now=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" </dev/null | jq -r '"\(.status) \(.conclusion)"')
+              read -r status conclusion <<<"$now"
+            done
+            if [[ $conclusion == success ]]; then
+              echo "run $run_id already passed"
+            else
+              gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/rerun" </dev/null >/dev/null
+              echo "reran run $run_id ($conclusion) of $PR_HEAD"
+            fi
+          done <<<"$runs"

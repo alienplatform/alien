@@ -1,3 +1,0 @@
-name = "event-pipeline-ts"
-description = "Process events and data close to the systems that produce them."
-language = "TypeScript"

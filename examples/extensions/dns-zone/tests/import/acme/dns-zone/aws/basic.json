@@ -1,4 +1,0 @@
-{
-  "resource": { "id": "zone", "domain": "internal.acme.dev" },
-  "importData": { "zoneId": "Z123" }
-}

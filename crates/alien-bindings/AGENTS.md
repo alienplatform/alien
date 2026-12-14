@@ -1,3 +1,0 @@
-- Don't expose provider-internal types to users — transform to public types from `alien-core`.
-- Don't add platform-specific logic in traits — put it in `providers/`.
-- See `tests/AGENTS.md` for integration tests.

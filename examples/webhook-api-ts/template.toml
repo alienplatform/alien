@@ -1,3 +1,0 @@
-name = "webhook-api-ts"
-description = "Expose an HTTPS service that runs beside private data or infrastructure."
-language = "TypeScript"

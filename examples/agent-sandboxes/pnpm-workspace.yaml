@@ -1,3 +1,0 @@
-packages:
-  - control-plane
-  - data-plane/*
