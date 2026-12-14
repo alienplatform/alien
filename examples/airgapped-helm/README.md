@@ -2,7 +2,7 @@
 
 Acme's documents product, packaged as one Helm chart for a Kubernetes cluster with no internet
 access. A signed-in user adds a document; the bundled CPU model reads it, summarizes it in one
-sentence, and makes it searchable—with zero external model APIs and zero outbound internet access.
+sentence, and makes it searchable, with no external model API and no outbound internet access.
 
 Every container and initContainer image (Acme's six images and all four third-party images) is
 read from `chart/values.yaml` and declared in `alien.yaml`. `alien release` bundles them all by

@@ -1,3 +1,4 @@
+description: A documents product with five services, a model, Postgres, RabbitMQ and Valkey in one Helm chart, the stand-in for a large enterprise install
 runs_on: [kubernetes]
 where: [aws, gcp, azure, on_prem]
 packaging: [helm]
