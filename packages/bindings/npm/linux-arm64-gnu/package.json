@@ -14,5 +14,10 @@
   ],
   "libc": [
     "glibc"
-  ]
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alienplatform/alien.git",
+    "directory": "packages/bindings/npm/linux-arm64-gnu"
+  }
 }
