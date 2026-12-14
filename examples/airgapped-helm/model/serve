@@ -1,0 +1,17 @@
+#!/bin/sh
+# serve chat|embeddings [PORT]: one llama.cpp server for one of the two baked-in models.
+set -eu
+port="${2:-8080}"
+threads="${LLAMA_THREADS:-2}"
+case "${1:-}" in
+  chat)
+    exec /app/llama-server --model /models/chat.gguf --alias chat --host 0.0.0.0 --port "$port" \
+      --threads "$threads" --ctx-size 4096 --parallel 1 --no-webui ;;
+  embeddings)
+    exec /app/llama-server --model /models/embeddings.gguf --alias embeddings --embeddings \
+      --pooling cls --host 0.0.0.0 --port "$port" --threads "$threads" --ctx-size 512 --parallel 1 \
+      --no-webui ;;
+  *)
+    echo "usage: serve chat|embeddings [port]" >&2
+    exit 2 ;;
+esac
