@@ -122,7 +122,20 @@ SITE_REGISTRY="https://registry.internal/acme"
 docker login registry.internal
 ```
 
-For a private CA on the site registry, export `SSL_CERT_FILE="/path/to/site-ca.pem"`.
+For a private CA on the site registry, export `SSL_CERT_FILE="/path/to/site-ca.pem"`. If your site
+registry requires authentication to pull images, create the `acme-pull` image pull Secret in both
+`$NAMESPACE` and `$OPERATOR_NAMESPACE` before installing:
+
+```sh
+kubectl create namespace "$NAMESPACE"
+kubectl create namespace "$OPERATOR_NAMESPACE"
+kubectl -n "$NAMESPACE" create secret generic acme-pull \
+  --type=kubernetes.io/dockerconfigjson \
+  --from-file=.dockerconfigjson="$HOME/.docker/config.json"
+kubectl -n "$OPERATOR_NAMESPACE" create secret generic acme-pull \
+  --type=kubernetes.io/dockerconfigjson \
+  --from-file=.dockerconfigjson="$HOME/.docker/config.json"
+```
 
 ### Load the site registry and install the chart
 
