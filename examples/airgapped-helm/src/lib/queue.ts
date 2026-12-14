@@ -1,7 +1,7 @@
 import amqp from "amqplib"
 import { env, envInt, log, waitFor } from "./service.ts"
 
-export const EXCHANGE = "acme"
+export type QueueName = "worker" | "indexer"
 
 /** What each routing key carries. */
 export interface Messages {
@@ -12,9 +12,26 @@ export interface Messages {
 export type RoutingKey = keyof Messages
 
 /** The queues and what they take. Every service declares all of them, so start order is free. */
-const QUEUES: Record<string, RoutingKey[]> = {
-  "acme.worker": ["document.created"],
-  "acme.indexer": ["document.embedded", "document.deleted"],
+const QUEUE_BINDINGS: Record<QueueName, RoutingKey[]> = {
+  worker: ["document.created"],
+  indexer: ["document.embedded", "document.deleted"],
+}
+
+/**
+ * Derive the RabbitMQ exchange and queue names for an install. Defaults to "acme" when
+ * RABBITMQ_PREFIX is unset so local tests keep working; the chart sets
+ * "<namespace>-<release>" so installs sharing an external broker and vhost stay isolated.
+ */
+export function rabbitmqNames(prefix?: string) {
+  const raw = prefix ?? process.env.RABBITMQ_PREFIX
+  const normalized = (raw ?? "acme").trim() || "acme"
+  return {
+    exchange: normalized,
+    queues: {
+      worker: `${normalized}.worker`,
+      indexer: `${normalized}.indexer`,
+    } satisfies Record<QueueName, string>,
+  }
 }
 
 export type Consumer = <K extends RoutingKey>(key: K, message: Messages[K]) => Promise<void>
@@ -25,10 +42,18 @@ export type Consumer = <K extends RoutingKey>(key: K, message: Messages[K]) => P
  * The password comes from RABBITMQ_PASSWORD and is never part of a URL.
  */
 export class Broker {
+  private readonly exchange: string
+  private readonly queues: Record<QueueName, string>
   private channel: amqp.ConfirmChannel | undefined
   private connection: amqp.ChannelModel | undefined
   private consumers: { queue: string; handle: Consumer }[] = []
   private closing = false
+
+  constructor(prefix?: string) {
+    const names = rabbitmqNames(prefix)
+    this.exchange = names.exchange
+    this.queues = names.queues
+  }
 
   get ready() {
     return this.channel !== undefined
@@ -39,8 +64,9 @@ export class Broker {
     await this.attach(connection, channel)
   }
 
-  async consume(queue: string, handle: Consumer) {
-    if (!(queue in QUEUES)) throw new Error(`unknown queue ${queue}`)
+  async consume(role: QueueName, handle: Consumer) {
+    const queue = this.queues[role]
+    if (!queue) throw new Error(`unknown queue ${role}`)
     this.consumers.push({ queue, handle })
     if (this.channel) await this.startConsumer(this.channel, queue, handle)
   }
@@ -48,7 +74,7 @@ export class Broker {
   async publish<K extends RoutingKey>(key: K, message: Messages[K]) {
     const channel = this.channel
     if (!channel) throw new Error("rabbitmq not connected")
-    channel.publish(EXCHANGE, key, Buffer.from(JSON.stringify(message)), {
+    channel.publish(this.exchange, key, Buffer.from(JSON.stringify(message)), {
       persistent: true,
       contentType: "application/json",
     })
@@ -74,10 +100,11 @@ export class Broker {
     })
     try {
       const channel = await connection.createConfirmChannel()
-      await channel.assertExchange(EXCHANGE, "topic", { durable: true })
-      for (const [queue, keys] of Object.entries(QUEUES)) {
+      await channel.assertExchange(this.exchange, "topic", { durable: true })
+      for (const [role, keys] of Object.entries(QUEUE_BINDINGS) as [QueueName, RoutingKey[]][]) {
+        const queue = this.queues[role]
         await channel.assertQueue(queue, { durable: true })
-        for (const key of keys) await channel.bindQueue(queue, EXCHANGE, key)
+        for (const key of keys) await channel.bindQueue(queue, this.exchange, key)
       }
       // One message at a time per consumer: the model is the slow part, and a crash returns one.
       await channel.prefetch(1)

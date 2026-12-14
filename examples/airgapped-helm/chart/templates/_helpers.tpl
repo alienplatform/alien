@@ -227,6 +227,8 @@ data:
   value: {{ $e.user | quote }}
 - name: RABBITMQ_VHOST
   value: {{ $e.vhost | quote }}
+- name: RABBITMQ_PREFIX
+  value: {{ printf "%s-%s" .Release.Namespace .Release.Name | quote }}
 - name: RABBITMQ_PASSWORD
   valueFrom:
     secretKeyRef:

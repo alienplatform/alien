@@ -440,6 +440,23 @@ test("web and scheduler prefix their Valkey keys with the namespace and release"
   ])
 })
 
+test("RabbitMQ services prefix their exchange and queues with the namespace and release", () => {
+  const objects = render(...BASE, "--namespace", "team-a", "--set", "model.url=u")
+  const prefixes = workloads(objects).flatMap(w =>
+    containers(w).flatMap(c =>
+      (c.env ?? [])
+        .filter((e: K8s) => e.name === "RABBITMQ_PREFIX")
+        .map((e: K8s) => [w.metadata.name, e.value]),
+    ),
+  )
+  assert.deepEqual(prefixes.sort(), [
+    ["acme-api", "team-a-acme"],
+    ["acme-postgres", "team-a-acme"],
+    ["acme-scheduler", "team-a-acme"],
+    ["acme-worker", "team-a-acme"],
+  ])
+})
+
 test("Ingress routes the public address to the web", () => {
   const ingress = render(
     ...BASE,

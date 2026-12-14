@@ -180,6 +180,19 @@ health="/api/v1/namespaces/$NAMESPACE/services/acme-web:http/proxy/healthz"
 kubectl get --raw "$health" | grep -x ok
 ```
 
+### Open and sign in
+
+Sign in as the test user `test@acme.example`. Its password is generated into the Secret
+`acme-identity`:
+
+```sh
+kubectl -n "$NAMESPACE" get secret acme-identity -o jsonpath='{.data.password}' | base64 -d; echo
+kubectl -n "$NAMESPACE" port-forward svc/acme-web 8080:80
+```
+
+Open <http://localhost:8080>, sign in with `test@acme.example` and the password above, and add a
+document. Within seconds its row shows `ready` and the local model's summary.
+
 ## 4. Update offline
 
 On the connected machine, change the health response, commit, and publish a second release:

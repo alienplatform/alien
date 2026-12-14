@@ -9,6 +9,7 @@ import { promisify } from "node:util"
 import { Redis } from "ioredis"
 import pg from "pg"
 import { migrate } from "./lib/db.ts"
+import { Broker, rabbitmqNames } from "./lib/queue.ts"
 
 function required(name: string) {
   const value = process.env[name]
@@ -911,5 +912,67 @@ describe("web", () => {
       body: "text=x",
     })
     assert.equal(forged.status, 401)
+  })
+})
+
+describe("rabbitmq prefix isolation", () => {
+  test("distinct prefixes produce distinct exchange and queue names and isolate messages", async () => {
+    assert.deepEqual(rabbitmqNames(undefined), {
+      exchange: "acme",
+      queues: { worker: "acme.worker", indexer: "acme.indexer" },
+    })
+
+    const namesA = rabbitmqNames("team-a-acme")
+    const namesB = rabbitmqNames("team-b-acme")
+    assert.notEqual(namesA.exchange, namesB.exchange)
+    assert.notEqual(namesA.queues.worker, namesB.queues.worker)
+    assert.notEqual(namesA.queues.indexer, namesB.queues.indexer)
+    assert.deepEqual(namesA, {
+      exchange: "team-a-acme",
+      queues: { worker: "team-a-acme.worker", indexer: "team-a-acme.indexer" },
+    })
+    assert.deepEqual(namesB, {
+      exchange: "team-b-acme",
+      queues: { worker: "team-b-acme.worker", indexer: "team-b-acme.indexer" },
+    })
+
+    const savedEnv = {
+      RABBITMQ_HOST: process.env.RABBITMQ_HOST,
+      RABBITMQ_PORT: process.env.RABBITMQ_PORT,
+      RABBITMQ_USER: process.env.RABBITMQ_USER,
+      RABBITMQ_PASSWORD: process.env.RABBITMQ_PASSWORD,
+    }
+    process.env.RABBITMQ_HOST = "127.0.0.1"
+    process.env.RABBITMQ_PORT = RABBITMQ_PORT
+    process.env.RABBITMQ_USER = "acme"
+    process.env.RABBITMQ_PASSWORD = "rabbit-test"
+
+    const brokerA = new Broker("team-a-acme")
+    const brokerB = new Broker("team-b-acme")
+    const receivedA: number[] = []
+    const receivedB: number[] = []
+    try {
+      await Promise.all([brokerA.connect(), brokerB.connect()])
+      await brokerA.consume("worker", async (_key, message) => {
+        receivedA.push(message.id)
+      })
+      await brokerB.consume("worker", async (_key, message) => {
+        receivedB.push(message.id)
+      })
+
+      await brokerA.publish("document.created", { id: 101, text: "only for team A" })
+      await eventually("team-a broker receives its message", async () =>
+        receivedA.includes(101) ? true : undefined,
+      )
+      await sleep(250)
+      assert.deepEqual(receivedA, [101])
+      assert.deepEqual(receivedB, [], "team-b broker must not receive team-a messages")
+    } finally {
+      await Promise.all([brokerA.close(), brokerB.close()])
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+    }
   })
 })

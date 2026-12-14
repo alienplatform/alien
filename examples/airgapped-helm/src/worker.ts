@@ -17,7 +17,7 @@ onShutdown(server, () => broker.close())
 
 start(async () => {
   await broker.connect()
-  await broker.consume("acme.worker", async (key, message) => {
+  await broker.consume("worker", async (key, message) => {
     if (key !== "document.created") throw new Error(`unexpected key ${key}`)
     const { id, text } = message as { id: number; text: string }
     log("info", `worker document=${id} calling the model`)

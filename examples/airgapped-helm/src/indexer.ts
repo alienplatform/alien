@@ -27,7 +27,7 @@ start(async () => {
   await waitFor("postgres", () => migrate(pool))
   schemaReady = true
   await broker.connect()
-  await broker.consume("acme.indexer", async (key, message) => {
+  await broker.consume("indexer", async (key, message) => {
     if (key === "document.embedded") {
       const { id, embedding, model, answer } = message as Messages["document.embedded"]
       // A document deleted while the worker had it stays deleted.
