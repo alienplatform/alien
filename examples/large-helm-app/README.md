@@ -74,16 +74,14 @@ StorageClass. For a plain Helm install instead, skip to [Install with Helm](#ins
 
 Sign in outside the project and approve the code in your browser. Then initialize the project.
 `alien.yaml` already lists all six builds, the four images to copy and the values file.
-`alien init` replaces the example root key ID with yours and adds the operator dependency and
-pull secret. It also lets Helm package the operator dependency by removing the archive exclusion
-from `chart/.helmignore`. Review and commit those changes.
+`alien init` replaces the example root key ID with yours, adds the operator dependency and
+pull secret, removes the archive exclusion from `chart/.helmignore`, and commits those changes.
+Review the commit before releasing.
 
 ```sh
 (cd .. && alien login)
 alien init --non-interactive --values install.yaml
-git diff
-git add alien.yaml chart
-git commit -m "Initialize Acme"
+git show --stat
 alien release --json
 alien links create --group Acme
 ```

@@ -121,16 +121,14 @@ project directory, sign in and approve the code in your browser.
 alien login
 ```
 
-Return to the project directory. Review the image builds, operator dependency and pull
-Secret before committing.
+Return to the project directory. `alien init` writes and commits `alien.yaml`, the operator
+dependency and the pull Secret; review the commit before releasing.
 
 <!-- verify -->
 ```sh
 alien init --non-interactive
-git diff
+git show --stat
 cat alien.yaml
-git add alien.yaml chart
-git commit -m "Initialize Acme"
 ```
 
 ### Publish and install with Alien
