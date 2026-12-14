@@ -1,0 +1,12 @@
+{{- range $name := list "api" "web" "worker" "indexer" "scheduler" "identity" "model" "postgres" "rabbitmq" "valkey" }}
+{{- if and (eq $name "model") (not (include "acme.localModel" $)) }}{{ continue }}{{ end }}
+{{- if and (has $name (list "postgres" "rabbitmq" "valkey")) (get $.Values $name).external.host }}{{ continue }}{{ end }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $.Release.Name }}-{{ $name }}
+  labels:
+    {{- include "acme.componentLabels" (dict "ctx" $ "component" $name) | nindent 4 }}
+automountServiceAccountToken: false
+{{- end }}

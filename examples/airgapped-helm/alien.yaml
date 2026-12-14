@@ -1,0 +1,80 @@
+version: 1
+name: acme
+# alien init replaces this example key ID with yours.
+root: sha256:0000000000000000000000000000000000000000000000000000000000000000
+cli: acmectl
+templates:
+  helm:
+    chart: ./chart
+    values: [./install.yaml]
+images:
+  api:
+    build: { context: ./src, target: api }
+    helm:
+      registry: images.api.registry
+      repository: images.api.repository
+      tag: images.api.tag
+      digest: images.api.digest
+  web:
+    build: { context: ./src, target: web }
+    helm:
+      registry: images.web.registry
+      repository: images.web.repository
+      tag: images.web.tag
+      digest: images.web.digest
+  worker:
+    build: { context: ./src, target: worker }
+    helm:
+      registry: images.worker.registry
+      repository: images.worker.repository
+      tag: images.worker.tag
+      digest: images.worker.digest
+  indexer:
+    build: { context: ./src, target: indexer }
+    helm:
+      registry: images.indexer.registry
+      repository: images.indexer.repository
+      tag: images.indexer.tag
+      digest: images.indexer.digest
+  scheduler:
+    build: { context: ./src, target: scheduler }
+    helm:
+      registry: images.scheduler.registry
+      repository: images.scheduler.repository
+      tag: images.scheduler.tag
+      digest: images.scheduler.digest
+  model:
+    build: ./model
+    helm:
+      registry: images.model.registry
+      repository: images.model.repository
+      tag: images.model.tag
+      digest: images.model.digest
+  postgres:
+    from: docker.io/pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
+    helm:
+      registry: images.postgres.registry
+      repository: images.postgres.repository
+      tag: images.postgres.tag
+      digest: images.postgres.digest
+  rabbitmq:
+    from: docker.io/library/rabbitmq:4-alpine@sha256:c71e1fed771e837b535e8dc6f54f09b6048190b71e85003d02afc07e6542f0df
+    helm:
+      registry: images.rabbitmq.registry
+      repository: images.rabbitmq.repository
+      tag: images.rabbitmq.tag
+      digest: images.rabbitmq.digest
+  valkey:
+    from: docker.io/valkey/valkey:8-alpine@sha256:bed06242130285d540e3ab29a3a4128b72a05aeef0753d89320d5c1bd9a3998f
+    helm:
+      registry: images.valkey.registry
+      repository: images.valkey.repository
+      tag: images.valkey.tag
+      digest: images.valkey.digest
+  dex:
+    from: ghcr.io/dexidp/dex:v2.46.0@sha256:933fcd3f523338c847b88ef84a7145fb2fcb7b9917f08418612afeaaa2001777
+    helm:
+      registry: images.dex.registry
+      repository: images.dex.repository
+      tag: images.dex.tag
+      digest: images.dex.digest

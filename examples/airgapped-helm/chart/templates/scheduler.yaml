@@ -1,0 +1,61 @@
+{{- if lt (int .Values.scheduler.intervalSeconds) 10 }}
+{{- fail "scheduler.intervalSeconds must be at least 10" }}
+{{- end }}
+{{- $interval := printf "- name: SCHEDULER_INTERVAL_SECONDS\n  value: %s" (.Values.scheduler.intervalSeconds | toString | quote) }}
+{{- $env := printf "%s\n%s\n%s\n%s" (include "acme.postgresEnv" .) (include "acme.rabbitmqEnv" .) (include "acme.valkeyEnv" .) (include "acme.modelEnv" .) }}
+{{- $batch := dict "ctx" . "component" "batch" }}
+{{- $job := include "acme.batchJob" $batch | fromYaml | toJson | quote }}
+{{- $env = printf "%s\n%s\n- name: BATCH_JOB\n  value: %s" $env $interval $job }}
+{{ include "acme.service" (dict "ctx" . "component" "scheduler" "replicas" 1 "env" $env "token" true) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Name }}-scheduler
+  labels:
+    {{- include "acme.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Name }}-scheduler
+  labels:
+    {{- include "acme.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Release.Name }}-scheduler
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Release.Name }}-scheduler
+
+{{- define "acme.batchJob" }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: {{ .ctx.Release.Name }}-batch-{{ .ctx.Release.Revision }}-
+  labels:
+    {{- include "acme.componentLabels" . | nindent 4 }}
+    acme.example/batch: {{ .ctx.Release.Name }}-{{ .ctx.Release.Revision }}
+spec:
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      {{- include "acme.podSpec" (dict "ctx" .ctx) | nindent 6 }}
+      restartPolicy: Never
+      containers:
+        - name: batch
+          image: {{ include "acme.image" (dict "ctx" .ctx "name" "scheduler") }}
+          imagePullPolicy: Always
+          command: ["node", "-e", "console.log('batch complete')"]
+          securityContext:
+            {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}
+          resources:
+            {{- toYaml .ctx.Values.resources | nindent 12 }}
+{{- end }}
