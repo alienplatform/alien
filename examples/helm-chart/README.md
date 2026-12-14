@@ -133,6 +133,7 @@ cat alien.yaml
 
 ### Publish and install with Alien
 
+<!-- verify -->
 ```sh
 alien release --json
 alien links create --group Acme
@@ -145,6 +146,7 @@ Set `NAMESPACE` to the namespace from that command. For a private CA, add
 Wait for Healthy in the dashboard. Check the running API, then change its health response
 and publish a second release. The operator applies it automatically.
 
+<!-- verify -->
 ```sh
 health="/api/v1/namespaces/$NAMESPACE/services/acme-api:http/proxy/healthz"
 kubectl get --raw "$health" | grep -x ok
@@ -159,6 +161,7 @@ alien release --json
 
 Wait for the new release to show Healthy, then check the same endpoint again.
 
+<!-- verify -->
 ```sh
 kubectl get --raw "$health" | grep -x 'ok updated'
 helm -n "$NAMESPACE" history acme
@@ -166,6 +169,7 @@ helm -n "$NAMESPACE" history acme
 
 Publish once more with the same files. Save the pod identities and restart counts first.
 
+<!-- verify -->
 ```sh
 workloads() {
   kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/instance=acme \
@@ -179,6 +183,7 @@ alien release --json
 Wait for revision 3 to be deployed and the dashboard to show Healthy on the newest release.
 The API and Postgres pods should be unchanged. Expect no output from `diff` in Bash.
 
+<!-- verify -->
 ```sh
 helm -n "$NAMESPACE" history acme
 after=$(workloads)
@@ -190,6 +195,7 @@ The database claim, password and pull Secret remain in the app namespace.
 Helm also keeps the operator namespace with its ServiceAccount, identity, state, launch and
 pull Secrets so a reinstall can reuse the identity.
 
+<!-- verify -->
 ```sh
 helm uninstall acme --namespace "$NAMESPACE" --wait
 kubectl -n "$NAMESPACE" get pvc,secret
@@ -208,6 +214,7 @@ Helm also keeps a cluster-wide ValidatingAdmissionPolicy and its binding. They p
 ServiceAccounts from creating long-lived token Secrets. Check the names and labels with
 your cluster admin before deleting anything.
 
+<!-- verify -->
 ```sh
 OPERATOR_NAMESPACE=acme-acme-operator
 kubectl -n "$NAMESPACE" get pvc,secret,job,serviceaccount
@@ -219,6 +226,7 @@ kubectl get validatingadmissionpolicybinding "$policy" --show-labels
 
 After confirming the contents, delete the app namespace first.
 
+<!-- verify -->
 ```sh
 kubectl delete namespace "$NAMESPACE"
 kubectl delete namespace "$OPERATOR_NAMESPACE"
@@ -227,6 +235,7 @@ kubectl delete namespace "$OPERATOR_NAMESPACE"
 Only after both namespaces are gone, have the cluster admin remove the binding and policy
 if they belong exclusively to this install.
 
+<!-- verify -->
 ```sh
 kubectl delete validatingadmissionpolicybinding "$policy"
 kubectl delete validatingadmissionpolicy "$policy"
