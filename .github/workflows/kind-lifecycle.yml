@@ -104,6 +104,7 @@ jobs:
           cargo test --locked -p alien-infra --features all-platforms --lib kubernetes_broker_kind --no-run
           cargo test --locked -p alien-manager --lib kind_ --no-run
           cargo test --locked -p alien-infra --features all-platforms --test kubernetes_service_account_refresh_kind --no-run
+          cargo test --locked -p alien-infra --features all-platforms --test kubernetes_rollout_fail_fast_kind --no-run
 
       # A second disposable cluster, deleted before the main one starts. Kind's kindnet enforces
       # NetworkPolicy, so this cluster replaces it with a CNI that only wires pods: the node
@@ -321,6 +322,19 @@ jobs:
         run: |
           cargo test --locked -p alien-infra --features all-platforms \
             --test kubernetes_service_account_refresh_kind -- --ignored --nocapture
+
+      - name: A crash-looping rollout fails within minutes, a slow starter succeeds
+        env:
+          KUBECONFIG_CONTEXT: kind-alien-product-lifecycle
+        run: |
+          export KUBECONFIG="$RUNNER_TEMP/rollout.kubeconfig"
+          kind get kubeconfig --name alien-product-lifecycle > "$KUBECONFIG"
+          export ALIEN_ROLLOUT_KIND_CONTEXT="$KUBECONFIG_CONTEXT"
+          export ALIEN_ROLLOUT_KIND_NAMESPACE=alien-rollout-ci
+          kubectl create namespace "$ALIEN_ROLLOUT_KIND_NAMESPACE"
+          trap 'kubectl delete namespace "$ALIEN_ROLLOUT_KIND_NAMESPACE" --ignore-not-found; rm -f "$KUBECONFIG"' EXIT
+          cargo test --locked -p alien-infra --features all-platforms \
+            --test kubernetes_rollout_fail_fast_kind -- --ignored --nocapture --test-threads=1
 
       - name: Product Remote Operator Helm and Terraform lifecycle
         env:
