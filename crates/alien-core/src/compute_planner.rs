@@ -77,6 +77,10 @@ pub struct ComputePoolPlan {
     /// Validation errors for supplied deployment settings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
+    /// Daemon room failures of a settled pool ([`DaemonRoom::settled_pools`]), which the
+    /// deployment logs and goes ahead with. Not part of the API.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 /// Data disk sizes a deployment may choose for one pool, in whole GiB. A fixed
@@ -213,22 +217,35 @@ pub fn plan_compute_with_room(
         selected_settings,
         previous_state,
         room,
-        &HashSet::new(),
+        &DaemonRoom::default(),
     )
 }
 
-/// [`plan_compute_with_room`] for a caller that knows the deployment's input values.
-/// `enabled_gates` holds the inputs known to turn their gated resources on: a daemon or
-/// container behind one of them counts toward what each machine must hold. A workload behind
-/// any other gate is skipped, since it may be off.
+/// What a caller that knows the deployment tells the planner about the daemons' room on each
+/// machine ([`check_pool_daemon_room`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DaemonRoom {
+    /// Inputs known to turn their gated resources on: a daemon or container behind one of them
+    /// counts toward what each machine must hold. A workload behind any other gate is skipped,
+    /// since it may be off.
+    pub enabled_gates: HashSet<String>,
+    /// Pools that run today and that the release changes nothing for that the daemon rule
+    /// counts. Their automatic machine is not moved to make room for the daemons, and a
+    /// daemon rule failure is reported in [`ComputePoolPlan::warnings`] instead of `errors`.
+    pub settled_pools: HashSet<String>,
+}
+
+/// [`plan_compute_with_room`] for a caller that knows the deployment's input values and
+/// installed state, as [`DaemonRoom`] describes.
 pub fn plan_compute_with_gates(
     stack: &Stack,
     platform: Platform,
     selected_settings: Option<&crate::ComputeSettings>,
     previous_state: Option<&StackState>,
     room: Option<&dyn MachineRoom>,
-    enabled_gates: &HashSet<String>,
+    daemon_room: &DaemonRoom,
 ) -> Result<ComputePlan, ErrorData> {
+    let enabled_gates = &daemon_room.enabled_gates;
     let mut resolved_stack = stack.clone();
     crate::container_resources::resolve_container_resources(
         &mut resolved_stack,
@@ -430,9 +447,12 @@ pub fn plan_compute_with_gates(
         let mut recommended = pick(&sizing)?;
         // Daemons take room on every machine. When the automatic machine cannot hold them next
         // to the containers, pick again sized for that. A machine that holds them is kept, so
-        // only a pick the capacity check would refuse moves.
+        // only a pick the capacity check would refuse moves. A settled pool keeps its machine:
+        // a release that changes nothing on it does not replace its machines.
         let load = &group.machine_load;
+        let settled = daemon_room.settled_pools.contains(&pool_id);
         if machine_override.is_none()
+            && !settled
             && recommended
                 .machine()
                 .and_then(|machine| instance_catalog::find_instance_type(platform, machine))
@@ -504,15 +524,20 @@ pub fn plan_compute_with_gates(
         );
         // Only workloads assigned to the pool give it real demand; a declared pool without
         // them carries just its machine profile.
+        let mut warnings = Vec::new();
         if let Some(workload_requirements) = &group.workload_requirements {
-            if let Err(message) = check_pool_capacity(
-                platform,
-                &pool_id,
-                &selected_choice,
-                workload_requirements,
-                &group.machine_load,
-            ) {
+            if let Err(message) =
+                check_pool_capacity(platform, &pool_id, &selected_choice, workload_requirements)
+            {
                 errors.push(message);
+            } else if let Err(message) =
+                check_pool_daemon_room(platform, &pool_id, &selected_choice, &group.machine_load)
+            {
+                if settled {
+                    warnings.push(message);
+                } else {
+                    errors.push(message);
+                }
             }
         }
         let selected_data_disk_gib = selected.and_then(ComputePoolSelection::data_disk_gib);
@@ -559,6 +584,7 @@ pub fn plan_compute_with_gates(
             machines,
             data_disk,
             errors,
+            warnings,
         });
     }
 
@@ -637,6 +663,8 @@ struct PlannedGroup {
 pub struct PoolMachineLoad {
     /// Daemons that run on every machine of the pool.
     pub daemons: Vec<String>,
+    /// Containers that place replicas on the pool.
+    pub containers: Vec<String>,
     /// CPU the daemons request on each machine.
     pub daemon_cpu: f64,
     /// Memory the daemons request on each machine.
@@ -662,6 +690,7 @@ impl PoolMachineLoad {
         if workload.desired_replicas <= 0.0 {
             return;
         }
+        self.containers.push(workload.id.clone());
         if self
             .largest_cpu_replica
             .as_ref()
@@ -773,15 +802,11 @@ pub fn generated_pool_scale_policy(
 /// Rejects a selection whose largest fleet cannot hold the workloads at their desired replica
 /// counts after reserving host resources. It also checks that one replica fits;
 /// arbitrary multi-replica packing can still require runtime validation.
-///
-/// Daemons in `load` run on every machine: each machine must hold them plus the largest
-/// container replica, and the fleet must hold the containers in what the daemons leave.
 pub fn check_pool_capacity(
     platform: Platform,
     pool_id: &str,
     selection: &ComputePoolSelection,
     requirements: &WorkloadRequirements,
-    load: &PoolMachineLoad,
 ) -> std::result::Result<(), String> {
     let Some(spec) = selection
         .machine()
@@ -815,9 +840,31 @@ pub fn check_pool_capacity(
             requirements.total_memory_bytes_at_desired as f64 / GIB,
         ));
     }
+    Ok(())
+}
+
+/// Rejects a selection whose machines cannot hold the daemons in `load`, which run on every
+/// machine: each machine must hold them plus the largest container replica, and the fleet must
+/// hold the containers in what the daemons leave.
+pub fn check_pool_daemon_room(
+    platform: Platform,
+    pool_id: &str,
+    selection: &ComputePoolSelection,
+    load: &PoolMachineLoad,
+) -> std::result::Result<(), String> {
     if load.daemons.is_empty() {
         return Ok(());
     }
+    let Some(spec) = selection
+        .machine()
+        .and_then(|machine| instance_catalog::find_instance_type(platform, machine))
+    else {
+        return Ok(());
+    };
+    let machines = selection.max_size();
+    let per_machine_cpu = instance_catalog::allocatable_cpu(spec);
+    let per_machine_memory = instance_catalog::allocatable_memory_bytes(spec);
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     let daemons = load
         .daemons
         .iter()
@@ -859,6 +906,17 @@ pub fn check_pool_capacity(
         load.container_cpu_at_desired,
         load.container_memory_bytes_at_desired as f64 / GIB,
     ))
+}
+
+/// The workloads each pool's daemon rule counts ([`PoolMachineLoad`]), by pool id.
+pub fn pool_machine_loads(
+    stack: &Stack,
+    enabled_gates: &HashSet<String>,
+) -> Result<HashMap<String, PoolMachineLoad>, ErrorData> {
+    Ok(collect_workload_groups(stack, enabled_gates)?
+        .into_iter()
+        .map(|(pool_id, group)| (pool_id, group.machine_load))
+        .collect())
 }
 
 fn collect_workload_groups(
@@ -904,6 +962,7 @@ fn collect_workload_groups(
     for (pool_id, workloads) in groups {
         let mut machine_load = loads.remove(&pool_id).unwrap_or_default();
         machine_load.daemons.sort();
+        machine_load.containers.sort();
         let requirements = aggregate_workloads(&workloads);
         let requires_failure_domain = workloads
             .iter()
@@ -3604,14 +3663,17 @@ mod tests {
     ) -> Vec<String> {
         let settings: ComputeSettings =
             serde_json::from_value(serde_json::json!({ "pools": { "general": pool } })).unwrap();
-        let enabled_gates = enabled_gates.iter().map(|gate| gate.to_string()).collect();
+        let daemon_room = DaemonRoom {
+            enabled_gates: enabled_gates.iter().map(|gate| gate.to_string()).collect(),
+            ..Default::default()
+        };
         let plan = plan_compute_with_gates(
             stack,
             Platform::Aws,
             Some(&settings),
             None,
             None,
-            &enabled_gates,
+            &daemon_room,
         )
         .unwrap();
         plan.pools
@@ -3697,6 +3759,56 @@ mod tests {
             plan.pools[0].errors.is_empty(),
             "{:?}",
             plan.pools[0].errors
+        );
+    }
+
+    /// A settled pool only warns about daemon room, and keeps refusing what the fleet and
+    /// one-replica checks refuse.
+    #[test]
+    fn a_settled_pool_warns_about_daemon_room_and_still_refuses_a_fleet_too_small() {
+        let plan = |stack: &Stack, pool: serde_json::Value| {
+            let settings: ComputeSettings =
+                serde_json::from_value(serde_json::json!({ "pools": { "general": pool } }))
+                    .unwrap();
+            let daemon_room = DaemonRoom {
+                settled_pools: ["general".to_string()].into(),
+                ..Default::default()
+            };
+            plan_compute_with_gates(
+                stack,
+                Platform::Aws,
+                Some(&settings),
+                None,
+                None,
+                &daemon_room,
+            )
+            .unwrap()
+            .pools
+            .into_iter()
+            .find(|pool| pool.pool_id == "general")
+            .unwrap()
+        };
+        let stack = daemon_fit_stack(vec![
+            daemon("agent", "2", "1Gi"),
+            container("api", "2", "2Gi", 1),
+        ]);
+        let pool = plan(&stack, fixed(2, "m7i.xlarge"));
+        assert!(pool.errors.is_empty(), "{:?}", pool.errors);
+        assert_eq!(pool.warnings.len(), 1, "{:?}", pool.warnings);
+        assert!(pool.warnings[0].starts_with("Pool 'general' needs 4.00 vCPU"));
+
+        let stack = daemon_fit_stack(vec![
+            daemon("agent", "2", "1Gi"),
+            container("api", "2", "2Gi", 4),
+        ]);
+        let pool = plan(&stack, fixed(2, "m7i.xlarge"));
+        assert_eq!(pool.warnings, Vec::<String>::new());
+        assert_eq!(pool.errors.len(), 1, "{:?}", pool.errors);
+        assert!(
+            pool.errors[0]
+                .starts_with("Pool 'general' is too small for its workloads: 2 x m7i.xlarge"),
+            "{:?}",
+            pool.errors
         );
     }
 

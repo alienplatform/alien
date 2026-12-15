@@ -1842,7 +1842,12 @@ mod tests {
             stack
         }
 
-        fn config(worker_enabled: Option<bool>) -> DeploymentConfig {
+        const CAPACITY_REFUSAL: &str = "Pool 'general' needs 4.00 vCPU and 3.0 GiB on each machine (daemons 'agent': 2.00 vCPU, 1.0 GiB; largest container replica 'worker': 2.00 vCPU, 2.0 GiB) but machine type m7g.xlarge has 3.50 vCPU";
+
+        fn config_with_machine(
+            machine: Option<&str>,
+            worker_enabled: Option<bool>,
+        ) -> DeploymentConfig {
             let mut config = DeploymentConfig::builder()
                 .stack_settings(StackSettings {
                     compute: Some(ComputeSettings {
@@ -1851,7 +1856,7 @@ mod tests {
                             "general".to_string(),
                             ComputePoolSelection::Fixed {
                                 machines: 2,
-                                machine: None,
+                                machine: machine.map(str::to_string),
                                 failure_domains: None,
                                 data_disk_gib: None,
                             },
@@ -1896,6 +1901,61 @@ mod tests {
         /// Setup's plan (no input values, as registration), recorded as installed, then the
         /// first deployment's preparation of the same release with `worker_enabled`.
         async fn first_deployment(worker_enabled: bool) -> (String, Result<DeploymentStepResult>) {
+            first_deployment_on(None, worker_enabled).await
+        }
+
+        async fn first_deployment_on(
+            machine_choice: Option<&str>,
+            worker_enabled: bool,
+        ) -> (String, Result<DeploymentStepResult>) {
+            first_deployment_of(machine_choice, false, worker_enabled).await
+        }
+
+        async fn first_deployment_of(
+            machine_choice: Option<&str>,
+            declares_pool: bool,
+            worker_enabled: bool,
+        ) -> (String, Result<DeploymentStepResult>) {
+            prepare(Case {
+                machine_choice,
+                declares_pool,
+                worker_enabled,
+                ..Case::default()
+            })
+            .await
+        }
+
+        #[derive(Default)]
+        struct Case<'a> {
+            /// The deployment's saved machine, or `None` for Automatic.
+            machine_choice: Option<&'a str>,
+            /// The release's cluster already declares the pool as setup materialized it, with
+            /// the worker placed on it: the cluster mutation then has nothing to change.
+            declares_pool: bool,
+            worker_enabled: bool,
+            /// The deployment ran before: the agent runs, and the worker has this status.
+            worker_status: Option<ResourceStatus>,
+            /// The release adds a 2 vCPU daemon `logs` on the pool.
+            adds_logs_daemon: bool,
+            /// The worker declares a CPU range and the deployment saved a choice in it.
+            worker_cpu_choice: bool,
+            /// The deployment failed and the user asked for a retry: the failed status
+            /// accepts it first, then the preparation runs again.
+            retry: bool,
+        }
+
+        /// Setup's plan (no input values, as registration), recorded as installed, then the
+        /// preparation of the case's release.
+        async fn prepare(case: Case<'_>) -> (String, Result<DeploymentStepResult>) {
+            let Case {
+                machine_choice,
+                declares_pool,
+                worker_enabled,
+                worker_status,
+                adds_logs_daemon,
+                worker_cpu_choice,
+                retry,
+            } = case;
             let server = httpmock::MockServer::start_async().await;
             server
                 .mock_async(|when, then| {
@@ -1911,7 +1971,7 @@ mod tests {
             }));
             let state = StackState::with_resource_prefix(Platform::Aws, "test".to_string());
             let setup = alien_preflights::runner::PreflightRunner::new()
-                .apply_mutations(source(), &state, &config(None))
+                .apply_mutations(source(), &state, &config_with_machine(machine_choice, None))
                 .await
                 .expect("setup plans the stack");
             let mut installed = state;
@@ -1928,33 +1988,120 @@ mod tests {
                     installed.resources.insert(id.clone(), resource);
                 }
             }
+            if let Some(worker_status) = worker_status {
+                for (id, status) in [
+                    ("agent", ResourceStatus::Running),
+                    ("worker", worker_status),
+                ] {
+                    let entry = &setup.resources[id];
+                    let mut resource = StackResourceState::new_pending(
+                        entry.config.resource_type().to_string(),
+                        entry.config.clone(),
+                        Some(ResourceLifecycle::Live),
+                        entry.dependencies.clone(),
+                    );
+                    resource.status = status;
+                    resource.internal_state = Some(serde_json::json!({ "state": "ready" }));
+                    installed.resources.insert(id.to_string(), resource);
+                }
+            }
+            let mut release_stack = source();
+            if adds_logs_daemon {
+                let logs = Daemon::new("logs".to_string())
+                    .code(DaemonCode::Image {
+                        image: "test:latest".to_string(),
+                    })
+                    .cpu(ResourceSpec {
+                        min: "2".to_string(),
+                        desired: "2".to_string(),
+                    })
+                    .memory(ResourceSpec {
+                        min: "1Gi".to_string(),
+                        desired: "1Gi".to_string(),
+                    })
+                    .cluster("compute".to_string())
+                    .permissions("agent".to_string())
+                    .build();
+                let mut entry = release_stack.resources["agent"].clone();
+                entry.config = alien_core::Resource::new(logs);
+                release_stack.resources.insert("logs".to_string(), entry);
+            }
+            let mut config = config_with_machine(machine_choice, Some(worker_enabled));
+            if worker_cpu_choice {
+                release_stack
+                    .resources
+                    .get_mut("worker")
+                    .unwrap()
+                    .config
+                    .downcast_mut::<Container>()
+                    .unwrap()
+                    .resource_choices = Some(alien_core::ContainerResourceChoices {
+                    cpu: Some(alien_core::ResourceChoiceRange {
+                        min: "1".into(),
+                        max: "2".into(),
+                        default: "2".into(),
+                    }),
+                    memory: None,
+                });
+                config.stack_settings.compute.as_mut().unwrap().containers =
+                    serde_json::from_value(serde_json::json!({ "worker": { "cpu": 2 } })).unwrap();
+            }
+            if declares_pool {
+                release_stack.resources.get_mut("compute").unwrap().config =
+                    setup.resources["compute"].config.clone();
+                let worker = release_stack
+                    .resources
+                    .get_mut("worker")
+                    .unwrap()
+                    .config
+                    .downcast_mut::<Container>()
+                    .unwrap();
+                worker.cluster = Some("compute".to_string());
+                worker.pool = Some("general".to_string());
+            }
             let release = |id: &str| ReleaseInfo {
                 release_id: Some(id.to_string()),
                 version: None,
                 description: None,
-                stack: source(),
+                stack: release_stack.clone(),
                 signed: None,
                 signer_lists: Vec::new(),
             };
+            let mut current = DeploymentState {
+                status: DeploymentStatus::UpdatePending,
+                platform: Platform::Aws,
+                current_release: Some(release("rel_setup")),
+                target_release: Some(release("rel_next")),
+                stack_state: Some(installed),
+                error: None,
+                environment_info: None,
+                runtime_metadata: Some(RuntimeMetadata {
+                    initial_setup_authority: InitialSetupAuthority::ImportedHandoff,
+                    prepared_stack: Some(setup.clone()),
+                    ..Default::default()
+                }),
+                retry_requested: false,
+                protocol_version: alien_core::CURRENT_DEPLOYMENT_PROTOCOL_VERSION,
+            };
+            if retry {
+                current.status = DeploymentStatus::UpdateFailed;
+                current.retry_requested = true;
+                current = handle_update_failed(
+                    current,
+                    release_stack.clone(),
+                    config.clone(),
+                    client.clone(),
+                    std::sync::Arc::new(alien_infra::DefaultPlatformServiceProvider::default()),
+                )
+                .await
+                .expect("the failed deployment accepts the retry")
+                .state;
+                assert_eq!(current.status, DeploymentStatus::UpdatePending);
+            }
             let result = handle_update_pending(
-                DeploymentState {
-                    status: DeploymentStatus::UpdatePending,
-                    platform: Platform::Aws,
-                    current_release: Some(release("rel_setup")),
-                    target_release: Some(release("rel_setup")),
-                    stack_state: Some(installed),
-                    error: None,
-                    environment_info: None,
-                    runtime_metadata: Some(RuntimeMetadata {
-                        initial_setup_authority: InitialSetupAuthority::ImportedHandoff,
-                        prepared_stack: Some(setup.clone()),
-                        ..Default::default()
-                    }),
-                    retry_requested: false,
-                    protocol_version: alien_core::CURRENT_DEPLOYMENT_PROTOCOL_VERSION,
-                },
-                source(),
-                config(Some(worker_enabled)),
+                current,
+                release_stack.clone(),
+                config,
                 client,
                 std::sync::Arc::new(alien_infra::DefaultPlatformServiceProvider::default()),
             )
@@ -1986,6 +2133,119 @@ mod tests {
                 machine(prepared.pending_prepared_stack.as_ref().unwrap()),
                 "m7g.2xlarge"
             );
+        }
+
+        /// The deployer chose the 4 vCPU machine at setup, which holds the agent alone. The
+        /// first deployment turns the worker on: the saved choice is what setup installed, so
+        /// nothing about the pool changes, and the agent and the worker still do not fit.
+        #[tokio::test]
+        async fn the_first_deployment_refuses_a_chosen_machine_without_room() {
+            for declares_pool in [false, true] {
+                let (setup_machine, result) =
+                    first_deployment_of(Some("m7g.xlarge"), declares_pool, false).await;
+                assert_eq!(setup_machine, "m7g.xlarge");
+                result.unwrap_or_else(|error| {
+                    panic!("declares pool {declares_pool}: the worker off fits: {error:?}")
+                });
+
+                let (setup_machine, result) =
+                    first_deployment_of(Some("m7g.xlarge"), declares_pool, true).await;
+                assert_eq!(setup_machine, "m7g.xlarge");
+                let error = match result {
+                    Ok(step) => panic!(
+                        "declares pool {declares_pool}: the first deployment went ahead with status {:?}",
+                        step.state.status
+                    ),
+                    Err(error) => error,
+                };
+                assert!(
+                    format!("{error:?}").contains(CAPACITY_REFUSAL),
+                    "declares pool {declares_pool}: {error:?}"
+                );
+            }
+        }
+
+        fn refusal(result: Result<DeploymentStepResult>, what: &str) -> String {
+            match result {
+                Ok(step) => panic!("{what}: went ahead with status {:?}", step.state.status),
+                Err(error) => format!("{error:?}"),
+            }
+        }
+
+        /// The first deployment turned the worker on next to the agent on the chosen 4 vCPU
+        /// machine and the worker never came up. The retry is checked like the first attempt.
+        #[tokio::test]
+        async fn a_retry_after_the_worker_failed_to_provision_is_refused() {
+            for declares_pool in [false, true] {
+                let (_, result) = prepare(Case {
+                    machine_choice: Some("m7g.xlarge"),
+                    declares_pool,
+                    worker_enabled: true,
+                    worker_status: Some(ResourceStatus::ProvisionFailed),
+                    retry: true,
+                    ..Case::default()
+                })
+                .await;
+                let error = refusal(result, &format!("declares pool {declares_pool}"));
+                assert!(error.contains(CAPACITY_REFUSAL), "{error}");
+            }
+        }
+
+        /// The pool runs the agent and the worker on 4 vCPU machines today (the scheduler
+        /// leaves the agent off the machines the worker fills). A release that changes nothing
+        /// on the pool goes ahead on the machine it has, with a warning, for a chosen and an
+        /// automatic machine, with and without a saved per-container choice.
+        #[tokio::test]
+        async fn an_unrelated_release_on_a_running_pool_without_daemon_room_goes_ahead() {
+            for machine_choice in [Some("m7g.xlarge"), None] {
+                for worker_cpu_choice in [false, true] {
+                    for declares_pool in [false, true] {
+                        let what = format!(
+                            "machine {machine_choice:?}, cpu choice {worker_cpu_choice}, declares pool {declares_pool}"
+                        );
+                        let (setup_machine, result) = prepare(Case {
+                            machine_choice,
+                            declares_pool,
+                            worker_enabled: true,
+                            worker_status: Some(ResourceStatus::Running),
+                            worker_cpu_choice,
+                            ..Case::default()
+                        })
+                        .await;
+                        assert_eq!(setup_machine, "m7g.xlarge", "{what}");
+                        let step = result.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+                        assert_eq!(step.state.status, DeploymentStatus::Updating, "{what}");
+                        let prepared = step.state.runtime_metadata.as_ref().unwrap();
+                        assert_eq!(
+                            machine(prepared.pending_prepared_stack.as_ref().unwrap()),
+                            "m7g.xlarge",
+                            "{what}"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// The pool runs the agent with the worker off. A release adds a second 2 vCPU daemon,
+        /// which a 4 vCPU machine cannot hold next to the agent.
+        #[tokio::test]
+        async fn a_release_that_adds_a_daemon_without_room_is_refused() {
+            for declares_pool in [false, true] {
+                let (_, result) = prepare(Case {
+                    machine_choice: Some("m7g.xlarge"),
+                    declares_pool,
+                    worker_enabled: false,
+                    worker_status: Some(ResourceStatus::Running),
+                    adds_logs_daemon: true,
+                    ..Case::default()
+                })
+                .await;
+                let error = refusal(result, &format!("declares pool {declares_pool}"));
+                assert!(
+                    error.contains("Pool 'general' needs 4.00 vCPU and 2.0 GiB on each machine (daemons 'agent', 'logs': 4.00 vCPU, 2.0 GiB) but machine type m7g.xlarge has 3.50 vCPU"),
+                    "{error}"
+                );
+            }
         }
     }
 

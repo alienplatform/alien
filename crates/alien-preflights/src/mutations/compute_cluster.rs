@@ -14,7 +14,7 @@ use alien_core::{
     compute_planner::{
         capacity_group_requirements, check_pool_capacity, default_persistent_failure_domains,
         generated_pool_scale_policy, plan_compute_with_gates, plan_compute_with_state,
-        validate_compute_pool_selection, MachineRoom,
+        pool_machine_loads, validate_compute_pool_selection, DaemonRoom, MachineRoom,
     },
     instance_catalog::{self, WorkloadRequirements},
     CapacityGroup, CapacityGroupScalePolicy, ComputeCluster, ComputePoolSelection, ComputeSettings,
@@ -25,7 +25,7 @@ use alien_core::{
 use alien_error::{AlienError, Context};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashSet};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 /// Mutation that auto-generates ComputeCluster resources for Container workloads.
 ///
@@ -60,13 +60,23 @@ impl ComputeClusterMutation {
                     .pools
                     .extend(installed.clone());
             }
+            let enabled_gates = enabled_workload_gates(stack, config, stack_state.platform);
+            let settled = settled_daemon_pools(stack, stack_state, config, &enabled_gates)
+                .context(crate::error::ErrorData::StackMutationFailed {
+                    mutation_name: self.description().to_string(),
+                    message: "Could not resolve deployment compute choices".to_string(),
+                    resource_id: None,
+                })?;
             let plan = plan_compute_with_gates(
                 stack,
                 stack_state.platform,
                 planning_settings.as_ref(),
                 Some(stack_state),
                 room,
-                &enabled_workload_gates(stack, config, stack_state.platform),
+                &DaemonRoom {
+                    enabled_gates,
+                    settled_pools: settled.keys().cloned().collect(),
+                },
             )
             .context(crate::error::ErrorData::StackMutationFailed {
                 mutation_name: self.description().to_string(),
@@ -77,7 +87,19 @@ impl ComputeClusterMutation {
                 .stack_settings
                 .compute
                 .get_or_insert_default();
-            for pool in plan.pools {
+            for mut pool in plan.pools {
+                if !pool.warnings.is_empty() {
+                    if pool.selected.machine() == settled.get(&pool.pool_id).map(String::as_str) {
+                        warn!(
+                            pool = %pool.pool_id,
+                            "The installed pool has no room for its daemons on every machine; the release goes ahead on the machines it has, and the scheduler leaves a daemon off a full machine: {}",
+                            pool.warnings.join("; ")
+                        );
+                    } else {
+                        // The automatic machine moved anyway: that is a compute change.
+                        pool.errors.append(&mut pool.warnings);
+                    }
+                }
                 if !pool.errors.is_empty() {
                     if let Some(kept) = installed.get(&pool.pool_id) {
                         return Err(AlienError::new(crate::error::ErrorData::SetupRequired {
@@ -196,6 +218,88 @@ fn enabled_workload_gates(
         .collect()
 }
 
+/// Whether a pool that runs daemons is not settled ([`settled_daemon_pools`]).
+fn unsettled_daemon_pool(
+    stack: &Stack,
+    stack_state: &StackState,
+    config: &DeploymentConfig,
+) -> bool {
+    let gates = enabled_workload_gates(stack, config, stack_state.platform);
+    let (Ok(loads), Ok(settled)) = (
+        pool_machine_loads(stack, &gates),
+        settled_daemon_pools(stack, stack_state, config, &gates),
+    ) else {
+        // The mutation reports the error.
+        return true;
+    };
+    loads
+        .iter()
+        .any(|(pool_id, load)| !load.daemons.is_empty() && !settled.contains_key(pool_id))
+}
+
+/// Pools whose daemon room failure only warns, with the machine each runs today.
+///
+/// A pool is settled when its machines run (created in `stack_state`), the deployment asks for
+/// the same machine and count, and every workload the daemon rule counts on it already runs. A
+/// running install can be short of daemon room (the scheduler leaves a daemon off a full
+/// machine), so a release that changes nothing on the pool must not stop it. A new pool, a
+/// compute change, or a counted workload that does not run yet (new, turned on, or never came
+/// up, such as one that failed to provision) is not settled, and the failure refuses.
+fn settled_daemon_pools(
+    stack: &Stack,
+    stack_state: &StackState,
+    config: &DeploymentConfig,
+    enabled_gates: &HashSet<String>,
+) -> alien_error::Result<BTreeMap<String, String>, alien_core::ErrorData> {
+    let loads = pool_machine_loads(stack, enabled_gates)?;
+    let runs = |id: &String| {
+        stack_state.resources.get(id).is_some_and(|state| {
+            matches!(
+                state.status,
+                ResourceStatus::Running
+                    | ResourceStatus::Updating
+                    | ResourceStatus::UpdateFailed
+                    | ResourceStatus::RefreshFailed
+            )
+        })
+    };
+    let release_machine = |pool_id: &str| {
+        stack
+            .resources
+            .values()
+            .filter_map(|entry| entry.config.downcast_ref::<ComputeCluster>())
+            .flat_map(|cluster| &cluster.capacity_groups)
+            .find(|group| group.group_id == pool_id)
+            .and_then(|group| group.instance_type.as_deref())
+    };
+    let chosen = config.stack_settings.compute.as_ref();
+    Ok(stack_state
+        .resources
+        .values()
+        .filter_map(|state| Some((state, state.config.downcast_ref::<ComputeCluster>()?)))
+        .flat_map(|(state, cluster)| {
+            cluster
+                .capacity_groups
+                .iter()
+                .filter(move |group| group_was_created(state, &group.group_id))
+        })
+        .filter_map(|group| {
+            let machine = group.instance_type.as_deref()?;
+            let unchanged = match chosen.and_then(|settings| settings.pools.get(&group.group_id)) {
+                Some(selection) => {
+                    selection.machine().is_none_or(|chosen| chosen == machine)
+                        && selection.min_size() == group.min_size
+                        && selection.max_size() == group.max_size
+                }
+                None => release_machine(&group.group_id).is_none_or(|chosen| chosen == machine),
+            };
+            let load = loads.get(&group.group_id)?;
+            (unchanged && load.daemons.iter().chain(&load.containers).all(runs))
+                .then(|| (group.group_id.clone(), machine.to_string()))
+        })
+        .collect())
+}
+
 #[async_trait]
 impl StackMutation for ComputeClusterMutation {
     fn description(&self) -> &'static str {
@@ -221,6 +325,15 @@ impl StackMutation for ComputeClusterMutation {
         }
         if stack_state.platform == Platform::Kubernetes {
             return false;
+        }
+        // A pool's daemon room is checked when a workload it counts does not run yet, even when
+        // the prepared cluster has nothing to change.
+        if matches!(
+            stack_state.platform,
+            Platform::Aws | Platform::Gcp | Platform::Azure
+        ) && unsettled_daemon_pool(stack, stack_state, config)
+        {
+            return true;
         }
         // A pool takes the deployment's data disk choice even when nothing else
         // would rerun the mutation: Machines pools have no provider machine to
@@ -1565,21 +1678,15 @@ fn build_capacity_group_for_id(
         let scale = generated_pool_scale_policy(group.min_size, group.max_size, selected_max);
         let selection = materialize_group(&mut group, platform, config, &scale)?;
         if !containers.is_empty() {
-            // Containers only: daemons are checked when the planner resolves the pool.
-            check_pool_capacity(
-                platform,
-                group_id,
-                selection,
-                &requirements,
-                &Default::default(),
-            )
-            .map_err(|message| {
-                AlienError::new(crate::error::ErrorData::StackMutationFailed {
-                    mutation_name: "ComputeClusterMutation".to_string(),
-                    message,
-                    resource_id: None,
-                })
-            })?;
+            check_pool_capacity(platform, group_id, selection, &requirements).map_err(
+                |message| {
+                    AlienError::new(crate::error::ErrorData::StackMutationFailed {
+                        mutation_name: "ComputeClusterMutation".to_string(),
+                        message,
+                        resource_id: None,
+                    })
+                },
+            )?;
         }
     } else {
         group.profile = Some(MachineProfile {
