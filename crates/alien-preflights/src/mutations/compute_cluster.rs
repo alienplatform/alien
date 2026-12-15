@@ -1527,15 +1527,21 @@ fn build_capacity_group_for_id(
         let scale = generated_pool_scale_policy(group.min_size, group.max_size, selected_max);
         let selection = materialize_group(&mut group, platform, config, &scale)?;
         if !containers.is_empty() {
-            check_pool_capacity(platform, group_id, selection, &requirements).map_err(
-                |message| {
-                    AlienError::new(crate::error::ErrorData::StackMutationFailed {
-                        mutation_name: "ComputeClusterMutation".to_string(),
-                        message,
-                        resource_id: None,
-                    })
-                },
-            )?;
+            // Containers only: daemons are checked when the planner resolves the pool.
+            check_pool_capacity(
+                platform,
+                group_id,
+                selection,
+                &requirements,
+                &Default::default(),
+            )
+            .map_err(|message| {
+                AlienError::new(crate::error::ErrorData::StackMutationFailed {
+                    mutation_name: "ComputeClusterMutation".to_string(),
+                    message,
+                    resource_id: None,
+                })
+            })?;
         }
     } else {
         group.profile = Some(MachineProfile {

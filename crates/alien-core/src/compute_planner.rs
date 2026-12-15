@@ -455,9 +455,13 @@ pub fn plan_compute_with_room(
         // Only workloads assigned to the pool give it real demand; a declared pool without
         // them carries just its machine profile.
         if let Some(workload_requirements) = &group.workload_requirements {
-            if let Err(message) =
-                check_pool_capacity(platform, &pool_id, &selected_choice, workload_requirements)
-            {
+            if let Err(message) = check_pool_capacity(
+                platform,
+                &pool_id,
+                &selected_choice,
+                workload_requirements,
+                &group.machine_load,
+            ) {
                 errors.push(message);
             }
         }
@@ -487,7 +491,10 @@ pub fn plan_compute_with_room(
         let machines = machine_options(
             platform,
             &requirements,
-            group.workload_requirements.as_ref(),
+            group
+                .workload_requirements
+                .as_ref()
+                .map(|workloads| (workloads, &group.machine_load)),
             selected_choice.machine(),
             recommended.machine(),
         )?;
@@ -565,6 +572,92 @@ struct PlannedGroup {
     /// Machines a generated pool's default max adds on top of its workloads, so a rolling
     /// update has room to start a new replica before stopping the old one.
     rolling_update_machines: u32,
+    /// What every machine of the pool runs next to one container replica.
+    machine_load: PoolMachineLoad,
+}
+
+/// The daemons every machine of a pool runs, with the container replicas that must share a
+/// machine with them. A daemon runs one replica on every machine of its pool, so it takes
+/// room on each machine rather than once from the fleet.
+///
+/// Only what is certain to run is counted, so the check never refuses a pool that can
+/// schedule: a daemon or container behind an input gate may be turned off, and a container
+/// with no desired replicas places nothing.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PoolMachineLoad {
+    /// Daemons that run on every machine of the pool.
+    pub daemons: Vec<String>,
+    /// CPU the daemons request on each machine.
+    pub daemon_cpu: f64,
+    /// Memory the daemons request on each machine.
+    pub daemon_memory_bytes: u64,
+    /// The container replica that requests the most CPU, as `(container, vCPU)`.
+    pub largest_cpu_replica: Option<(String, f64)>,
+    /// The container replica that requests the most memory, as `(container, bytes)`.
+    pub largest_memory_replica: Option<(String, u64)>,
+    /// CPU the containers request at their desired replica counts.
+    pub container_cpu_at_desired: f64,
+    /// Memory the containers request at their desired replica counts.
+    pub container_memory_bytes_at_desired: u64,
+}
+
+impl PoolMachineLoad {
+    fn add_daemon(&mut self, workload: &Workload) {
+        self.daemons.push(workload.id.clone());
+        self.daemon_cpu += workload.cpu;
+        self.daemon_memory_bytes += workload.memory_bytes;
+    }
+
+    fn add_container(&mut self, workload: &Workload) {
+        if workload.desired_replicas <= 0.0 {
+            return;
+        }
+        if self
+            .largest_cpu_replica
+            .as_ref()
+            .is_none_or(|(_, cpu)| workload.cpu > *cpu)
+        {
+            self.largest_cpu_replica = Some((workload.id.clone(), workload.cpu));
+        }
+        if self
+            .largest_memory_replica
+            .as_ref()
+            .is_none_or(|(_, memory)| workload.memory_bytes > *memory)
+        {
+            self.largest_memory_replica = Some((workload.id.clone(), workload.memory_bytes));
+        }
+        self.container_cpu_at_desired += workload.cpu * workload.desired_replicas;
+        self.container_memory_bytes_at_desired +=
+            (workload.memory_bytes as f64 * workload.desired_replicas) as u64;
+    }
+
+    /// CPU and memory each machine needs: its daemons plus the largest container replica.
+    fn per_machine_need(&self) -> (f64, u64) {
+        (
+            self.daemon_cpu
+                + self
+                    .largest_cpu_replica
+                    .as_ref()
+                    .map_or(0.0, |(_, cpu)| *cpu),
+            self.daemon_memory_bytes
+                + self
+                    .largest_memory_replica
+                    .as_ref()
+                    .map_or(0, |(_, memory)| *memory),
+        )
+    }
+
+    /// Whether one machine of `spec` holds its daemons and the largest container replica.
+    fn fits_one_machine(&self, spec: &instance_catalog::InstanceTypeSpec) -> (bool, bool) {
+        if self.daemons.is_empty() {
+            return (true, true);
+        }
+        let (cpu, memory) = self.per_machine_need();
+        (
+            instance_catalog::allocatable_cpu(spec) + f64::EPSILON >= cpu,
+            instance_catalog::allocatable_memory_bytes(spec) >= memory,
+        )
+    }
 }
 
 /// Machine count up to which a setup offers choices for a pool the source does not declare.
@@ -609,11 +702,15 @@ pub fn generated_pool_scale_policy(
 /// Rejects a selection whose largest fleet cannot hold the workloads at their desired replica
 /// counts after reserving host resources. It also checks that one replica fits;
 /// arbitrary multi-replica packing can still require runtime validation.
+///
+/// Daemons in `load` run on every machine: each machine must hold them plus the largest
+/// container replica, and the fleet must hold the containers in what the daemons leave.
 pub fn check_pool_capacity(
     platform: Platform,
     pool_id: &str,
     selection: &ComputePoolSelection,
     requirements: &WorkloadRequirements,
+    load: &PoolMachineLoad,
 ) -> std::result::Result<(), String> {
     let Some(spec) = selection
         .machine()
@@ -635,48 +732,103 @@ pub fn check_pool_capacity(
     }
     let cpu = f64::from(machines) * per_machine_cpu;
     let memory = u64::from(machines) * per_machine_memory;
-    if cpu + f64::EPSILON >= requirements.total_cpu_at_desired
-        && memory >= requirements.total_memory_bytes_at_desired
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if cpu + f64::EPSILON < requirements.total_cpu_at_desired
+        || memory < requirements.total_memory_bytes_at_desired
+    {
+        return Err(format!(
+            "Pool '{pool_id}' is too small for its workloads: {machines} x {} has {cpu:.2} vCPU and {:.1} GiB, and the workloads request {:.2} vCPU and {:.1} GiB at their desired replica counts",
+            spec.name,
+            memory as f64 / GIB,
+            requirements.total_cpu_at_desired,
+            requirements.total_memory_bytes_at_desired as f64 / GIB,
+        ));
+    }
+    if load.daemons.is_empty() {
+        return Ok(());
+    }
+    let daemons = load
+        .daemons
+        .iter()
+        .map(|id| format!("'{id}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (need_cpu, need_memory) = load.per_machine_need();
+    if load.fits_one_machine(spec) != (true, true) {
+        let replica = match (&load.largest_cpu_replica, &load.largest_memory_replica) {
+            (Some((cpu_id, cpu)), Some((memory_id, memory))) if cpu_id == memory_id => format!(
+                "; largest container replica '{cpu_id}': {cpu:.2} vCPU, {:.1} GiB",
+                *memory as f64 / GIB
+            ),
+            (Some((cpu_id, cpu)), Some((memory_id, memory))) => format!(
+                "; largest container replicas '{cpu_id}': {cpu:.2} vCPU, '{memory_id}': {:.1} GiB",
+                *memory as f64 / GIB
+            ),
+            _ => String::new(),
+        };
+        return Err(format!(
+            "Pool '{pool_id}' needs {need_cpu:.2} vCPU and {:.1} GiB on each machine (daemons {daemons}: {:.2} vCPU, {:.1} GiB{replica}) but machine type {} has {per_machine_cpu:.2} vCPU and {:.1} GiB after the system reserve. Choose a bigger machine type.",
+            need_memory as f64 / GIB,
+            load.daemon_cpu,
+            load.daemon_memory_bytes as f64 / GIB,
+            spec.name,
+            per_machine_memory as f64 / GIB,
+        ));
+    }
+    let free_cpu = f64::from(machines) * (per_machine_cpu - load.daemon_cpu);
+    let free_memory =
+        u64::from(machines) * per_machine_memory.saturating_sub(load.daemon_memory_bytes);
+    if free_cpu + f64::EPSILON >= load.container_cpu_at_desired
+        && free_memory >= load.container_memory_bytes_at_desired
     {
         return Ok(());
     }
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     Err(format!(
-        "Pool '{pool_id}' is too small for its workloads: {machines} x {} has {cpu:.2} vCPU and {:.1} GiB, and the workloads request {:.2} vCPU and {:.1} GiB at their desired replica counts",
+        "Pool '{pool_id}' is too small for its containers: {machines} x {} hold {free_cpu:.2} vCPU and {:.1} GiB after the daemons {daemons} on each machine, and the containers request {:.2} vCPU and {:.1} GiB at their desired replica counts. Add machines or choose a bigger machine type.",
         spec.name,
-        memory as f64 / GIB,
-        requirements.total_cpu_at_desired,
-        requirements.total_memory_bytes_at_desired as f64 / GIB,
+        free_memory as f64 / GIB,
+        load.container_cpu_at_desired,
+        load.container_memory_bytes_at_desired as f64 / GIB,
     ))
 }
 
 fn collect_workload_groups(stack: &Stack) -> Result<HashMap<String, PlannedGroup>, ErrorData> {
     let mut groups: HashMap<String, Vec<Workload>> = HashMap::new();
+    let mut loads: HashMap<String, PoolMachineLoad> = HashMap::new();
 
     for entry in stack.resources.values() {
+        // A gated workload may be turned off, so it never adds to a machine's certain load.
+        let certain = entry.enabled_when.is_none();
         if let Some(container) = entry.config.downcast_ref::<Container>() {
-            groups
-                .entry(
-                    container
-                        .pool
-                        .clone()
-                        .unwrap_or_else(|| needed_container_pool(container).to_string()),
-                )
-                .or_default()
-                .push(Workload::from_container(container)?);
+            let pool = container
+                .pool
+                .clone()
+                .unwrap_or_else(|| needed_container_pool(container).to_string());
+            let workload = Workload::from_container(container)?;
+            if certain {
+                loads
+                    .entry(pool.clone())
+                    .or_default()
+                    .add_container(&workload);
+            }
+            groups.entry(pool).or_default().push(workload);
         }
         if let Some(daemon) = entry.config.downcast_ref::<Daemon>() {
             if daemon.cluster.is_some() {
-                groups
-                    .entry(daemon.pool.clone().unwrap_or_else(|| "general".to_string()))
-                    .or_default()
-                    .push(Workload::from_daemon(daemon)?);
+                let pool = daemon.pool.clone().unwrap_or_else(|| "general".to_string());
+                let workload = Workload::from_daemon(daemon)?;
+                if certain {
+                    loads.entry(pool.clone()).or_default().add_daemon(&workload);
+                }
+                groups.entry(pool).or_default().push(workload);
             }
         }
     }
 
     let mut planned = HashMap::new();
     for (pool_id, workloads) in groups {
+        let mut machine_load = loads.remove(&pool_id).unwrap_or_default();
+        machine_load.daemons.sort();
         let requirements = aggregate_workloads(&workloads);
         let requires_failure_domain = workloads
             .iter()
@@ -698,6 +850,7 @@ fn collect_workload_groups(stack: &Stack) -> Result<HashMap<String, PlannedGroup
                 requires_failure_domain,
                 generated: true,
                 rolling_update_machines,
+                machine_load,
             },
         );
     }
@@ -749,6 +902,7 @@ fn merge_explicit_compute_groups(
                     requires_failure_domain: false,
                     generated: false,
                     rolling_update_machines: 0,
+                    machine_load: PoolMachineLoad::default(),
                 });
         }
     }
@@ -906,7 +1060,7 @@ pub fn capacity_group_requirements(group: &CapacityGroup) -> WorkloadRequirement
 fn machine_options(
     platform: Platform,
     requirements: &WorkloadRequirements,
-    workload_requirements: Option<&WorkloadRequirements>,
+    workload_requirements: Option<(&WorkloadRequirements, &PoolMachineLoad)>,
     selected_machine: Option<&str>,
     recommended_machine: Option<&str>,
 ) -> Result<Vec<ComputeMachineOption>, ErrorData> {
@@ -940,7 +1094,7 @@ fn machine_options(
                 requirements,
                 resolved_architecture,
                 match workload_requirements {
-                    Some(workloads) => Fit::OneReplica(workloads),
+                    Some((workloads, load)) => Fit::OneReplica(workloads, load),
                     None => Fit::Hardware,
                 },
             );
@@ -978,9 +1132,10 @@ enum Fit<'a> {
     /// so an explicit choice that validated before still does.
     Hardware,
     /// Also against what is left after the host reserve for one replica of the pool's
-    /// workloads, as the pool capacity check does. A pool without workloads carries only its
-    /// machine profile, which describes the machine itself, so it uses `Hardware`.
-    OneReplica(&'a WorkloadRequirements),
+    /// workloads, next to the daemons every machine runs, as the pool capacity check does. A
+    /// pool without workloads carries only its machine profile, which describes the machine
+    /// itself, so it uses `Hardware`.
+    OneReplica(&'a WorkloadRequirements, &'a PoolMachineLoad),
 }
 
 /// Every pool requirement `spec` fails, in a fixed order. The fit rule behind both the
@@ -1000,11 +1155,14 @@ fn unavailable_reasons(
     }
     let mut cpu_fits = spec.vcpu >= requirements.max_cpu_per_container.ceil() as u32;
     let mut memory_fits = spec.memory_bytes >= requirements.max_memory_per_container;
-    if let Fit::OneReplica(workloads) = fit {
+    if let Fit::OneReplica(workloads, load) = fit {
         cpu_fits &= instance_catalog::allocatable_cpu(spec) + f64::EPSILON
             >= workloads.max_cpu_per_container;
         memory_fits &=
             instance_catalog::allocatable_memory_bytes(spec) >= workloads.max_memory_per_container;
+        let (daemon_cpu_fits, daemon_memory_fits) = load.fits_one_machine(spec);
+        cpu_fits &= daemon_cpu_fits;
+        memory_fits &= daemon_memory_fits;
     }
     if !cpu_fits {
         reasons.push(MachineUnavailableReason::Cpu);
@@ -3261,5 +3419,298 @@ mod tests {
         assert_eq!(pool.selected.machine(), None);
         assert!(pool.machines.is_empty());
         assert!(pool.errors.is_empty());
+    }
+
+    /// One workload of a daemon-fit stack: a container (`replicas`) or a daemon (`None`).
+    struct FitWorkload {
+        id: &'static str,
+        cpu: &'static str,
+        memory: &'static str,
+        replicas: Option<u32>,
+        gated: bool,
+    }
+
+    fn container(
+        id: &'static str,
+        cpu: &'static str,
+        memory: &'static str,
+        replicas: u32,
+    ) -> FitWorkload {
+        FitWorkload {
+            id,
+            cpu,
+            memory,
+            replicas: Some(replicas),
+            gated: false,
+        }
+    }
+
+    fn daemon(id: &'static str, cpu: &'static str, memory: &'static str) -> FitWorkload {
+        FitWorkload {
+            id,
+            cpu,
+            memory,
+            replicas: None,
+            gated: false,
+        }
+    }
+
+    fn gated(workload: FitWorkload) -> FitWorkload {
+        FitWorkload {
+            gated: true,
+            ..workload
+        }
+    }
+
+    fn daemon_fit_stack(workloads: Vec<FitWorkload>) -> Stack {
+        let mut stack = stack_with_container();
+        stack.resources.clear();
+        for workload in workloads {
+            let spec = |value: &str| ResourceSpec {
+                min: value.to_string(),
+                desired: value.to_string(),
+            };
+            let config = match workload.replicas {
+                Some(replicas) => {
+                    let mut container = Container::new(workload.id.to_string())
+                        .code(ContainerCode::Image {
+                            image: "example.com/app:latest".to_string(),
+                        })
+                        .cpu(spec(workload.cpu))
+                        .memory(spec(workload.memory))
+                        .permissions("app".to_string())
+                        .build();
+                    container.replicas = Some(replicas);
+                    Resource::new(container)
+                }
+                None => Resource::new(
+                    Daemon::new(workload.id.to_string())
+                        .code(DaemonCode::Image {
+                            image: "example.com/agent:latest".to_string(),
+                        })
+                        .cluster("compute".to_string())
+                        .cpu(spec(workload.cpu))
+                        .memory(spec(workload.memory))
+                        .permissions("agent".to_string())
+                        .build(),
+                ),
+            };
+            stack.resources.insert(
+                workload.id.to_string(),
+                ResourceEntry {
+                    config,
+                    lifecycle: ResourceLifecycle::Live,
+                    dependencies: Vec::new(),
+                    display_name: None,
+                    description: None,
+                    remote_access: false,
+                    enabled_when: workload.gated.then(|| "enable-extra".to_string()),
+                },
+            );
+        }
+        stack
+    }
+
+    fn general_pool_errors(stack: &Stack, pool: serde_json::Value) -> Vec<String> {
+        let settings: ComputeSettings =
+            serde_json::from_value(serde_json::json!({ "pools": { "general": pool } })).unwrap();
+        let plan = plan_compute(stack, Platform::Aws, Some(&settings)).unwrap();
+        plan.pools
+            .into_iter()
+            .find(|pool| pool.pool_id == "general")
+            .expect("general pool is planned")
+            .errors
+    }
+
+    fn fixed(machines: u32, machine: &str) -> serde_json::Value {
+        serde_json::json!({ "mode": "fixed", "machines": machines, "machine": machine })
+    }
+
+    #[test]
+    fn a_machine_that_cannot_hold_its_daemons_and_a_container_replica_is_refused() {
+        // 4 vCPU leave 3.50 after the system reserve; the daemon and one api replica need 4.
+        let stack = daemon_fit_stack(vec![
+            daemon("agent", "2", "1Gi"),
+            container("api", "2", "2Gi", 1),
+        ]);
+
+        let errors = general_pool_errors(&stack, fixed(2, "m7i.xlarge"));
+        assert_eq!(
+            errors,
+            vec![
+                "Pool 'general' needs 4.00 vCPU and 3.0 GiB on each machine (daemons 'agent': 2.00 vCPU, 1.0 GiB; largest container replica 'api': 2.00 vCPU, 2.0 GiB) but machine type m7i.xlarge has 3.50 vCPU and 15.0 GiB after the system reserve. Choose a bigger machine type."
+                    .to_string()
+            ]
+        );
+        assert!(general_pool_errors(&stack, fixed(2, "m7i.2xlarge")).is_empty());
+
+        // The automatic plan runs on Graviton, so its list compares the same sizes there.
+        let plan = plan_compute(&stack, Platform::Aws, None).unwrap();
+        let option = |name: &str| {
+            plan.pools[0]
+                .machines
+                .iter()
+                .find(|option| option.machine == name)
+                .unwrap_or_else(|| panic!("{name} is listed"))
+                .clone()
+        };
+        let xlarge = option("m7g.xlarge");
+        assert!(
+            !xlarge.available,
+            "the machine list offers what the check refuses"
+        );
+        assert_eq!(
+            xlarge.unavailable_reasons,
+            vec![MachineUnavailableReason::Cpu]
+        );
+        assert!(option("m7g.2xlarge").available);
+    }
+
+    #[test]
+    fn a_pool_with_only_daemons_needs_room_for_them_on_each_machine() {
+        let stack = daemon_fit_stack(vec![
+            daemon("agent", "1", "1Gi"),
+            daemon("logs", "0.5", "512Mi"),
+        ]);
+        assert!(general_pool_errors(&stack, fixed(1, "m7i.large")).is_empty());
+
+        let stack = daemon_fit_stack(vec![
+            daemon("agent", "1", "1Gi"),
+            daemon("logs", "1", "512Mi"),
+        ]);
+        let errors = general_pool_errors(&stack, fixed(3, "m7i.large"));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].starts_with("Pool 'general' needs 2.00 vCPU and 1.5 GiB on each machine (daemons 'agent', 'logs': 2.00 vCPU, 1.5 GiB) but machine type m7i.large has 1.50 vCPU"),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn small_daemons_next_to_containers_that_fit_today_stay_accepted() {
+        let stack = daemon_fit_stack(vec![
+            daemon("agent", "0.25", "256Mi"),
+            container("api", "2", "4Gi", 3),
+        ]);
+        assert!(general_pool_errors(&stack, fixed(2, "m7i.xlarge")).is_empty());
+        let plan = plan_compute(&stack, Platform::Aws, None).unwrap();
+        assert!(
+            plan.pools[0].errors.is_empty(),
+            "{:?}",
+            plan.pools[0].errors
+        );
+    }
+
+    #[test]
+    fn a_fleet_with_too_little_room_left_by_its_daemons_is_refused() {
+        // Each machine fits the daemon and a replica, and the fleet's total of 7 vCPU holds
+        // the 7 vCPU requested. But each machine has 2.50 vCPU left for containers: 5 in all,
+        // and the six 1-vCPU api replicas need 6.
+        let stack = daemon_fit_stack(vec![
+            daemon("agent", "1", "1Gi"),
+            container("api", "1", "1Gi", 6),
+        ]);
+        assert_eq!(
+            general_pool_errors(&stack, fixed(2, "m7i.xlarge")),
+            vec![
+                "Pool 'general' is too small for its containers: 2 x m7i.xlarge hold 5.00 vCPU and 28.0 GiB after the daemons 'agent' on each machine, and the containers request 6.00 vCPU and 6.0 GiB at their desired replica counts. Add machines or choose a bigger machine type."
+                    .to_string()
+            ]
+        );
+        assert!(general_pool_errors(&stack, fixed(3, "m7i.xlarge")).is_empty());
+    }
+
+    #[test]
+    fn a_container_behind_an_input_gate_does_not_count_against_the_daemons() {
+        // With 'reports' on, a machine would need 4 vCPU. It may be turned off, and the pool
+        // schedules without it, so it is not refused.
+        let stack = daemon_fit_stack(vec![
+            daemon("agent", "2", "1Gi"),
+            container("api", "1", "1Gi", 1),
+            gated(container("reports", "2", "1Gi", 1)),
+        ]);
+        assert!(general_pool_errors(&stack, fixed(2, "m7i.xlarge")).is_empty());
+
+        let stack = daemon_fit_stack(vec![
+            gated(daemon("agent", "2", "1Gi")),
+            container("api", "2", "2Gi", 1),
+        ]);
+        assert!(general_pool_errors(&stack, fixed(2, "m7i.xlarge")).is_empty());
+    }
+
+    #[test]
+    fn a_container_with_no_desired_replicas_is_not_the_largest_replica() {
+        let stack = daemon_fit_stack(vec![
+            daemon("agent", "2", "1Gi"),
+            container("api", "1", "1Gi", 1),
+            container("batch", "2", "1Gi", 0),
+        ]);
+        assert!(general_pool_errors(&stack, fixed(2, "m7i.xlarge")).is_empty());
+    }
+
+    #[test]
+    fn several_containers_need_room_for_the_largest_replica_not_their_sum() {
+        // A machine holds the daemon with any one replica (1.5 + 2 = 3.5), so the pool is
+        // accepted though the daemon with both replicas (4.5) would not fit one machine.
+        // 'jobs' is in another pool, with no daemon, and does not count here.
+        let mut stack = daemon_fit_stack(vec![
+            daemon("agent", "1.5", "1Gi"),
+            container("api", "2", "2Gi", 1),
+            container("web", "1", "1Gi", 1),
+            container("jobs", "3", "2Gi", 1),
+        ]);
+        stack
+            .resources
+            .get_mut("jobs")
+            .unwrap()
+            .config
+            .downcast_mut::<Container>()
+            .unwrap()
+            .pool = Some("batch".to_string());
+        let settings: ComputeSettings = serde_json::from_value(serde_json::json!({
+            "pools": {
+                "general": fixed(2, "m7i.xlarge"),
+                "batch": fixed(1, "m7i.xlarge"),
+            }
+        }))
+        .unwrap();
+        let plan = plan_compute(&stack, Platform::Aws, Some(&settings)).unwrap();
+        for pool in &plan.pools {
+            assert!(
+                pool.errors.is_empty(),
+                "{}: {:?}",
+                pool.pool_id,
+                pool.errors
+            );
+        }
+    }
+
+    #[test]
+    fn an_autoscaling_pool_is_checked_at_its_largest_fleet() {
+        // One machine leaves 2.50 vCPU for four 1-vCPU replicas; the pool scales to three.
+        let mut stack = daemon_fit_stack(vec![
+            daemon("agent", "1", "1Gi"),
+            container("api", "1", "1Gi", 4),
+        ]);
+        let api = stack
+            .resources
+            .get_mut("api")
+            .unwrap()
+            .config
+            .downcast_mut::<Container>()
+            .unwrap();
+        api.replicas = None;
+        api.autoscaling = Some(crate::ContainerAutoscaling {
+            min: 1,
+            desired: 4,
+            max: 6,
+            target_cpu_percent: None,
+            target_memory_percent: None,
+            target_http_in_flight_per_replica: None,
+            max_http_p95_latency_ms: None,
+        });
+        let pool =
+            serde_json::json!({ "mode": "autoscale", "min": 1, "max": 3, "machine": "m7i.xlarge" });
+        assert!(general_pool_errors(&stack, pool).is_empty());
     }
 }
