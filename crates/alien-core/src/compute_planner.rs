@@ -12,7 +12,7 @@ use crate::{
 };
 use alien_error::{AlienError, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Full compute plan for one stack/platform pair.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -207,6 +207,28 @@ pub fn plan_compute_with_room(
     previous_state: Option<&StackState>,
     room: Option<&dyn MachineRoom>,
 ) -> Result<ComputePlan, ErrorData> {
+    plan_compute_with_gates(
+        stack,
+        platform,
+        selected_settings,
+        previous_state,
+        room,
+        &HashSet::new(),
+    )
+}
+
+/// [`plan_compute_with_room`] for a caller that knows the deployment's input values.
+/// `enabled_gates` holds the inputs known to turn their gated resources on: a daemon or
+/// container behind one of them counts toward what each machine must hold. A workload behind
+/// any other gate is skipped, since it may be off.
+pub fn plan_compute_with_gates(
+    stack: &Stack,
+    platform: Platform,
+    selected_settings: Option<&crate::ComputeSettings>,
+    previous_state: Option<&StackState>,
+    room: Option<&dyn MachineRoom>,
+    enabled_gates: &HashSet<String>,
+) -> Result<ComputePlan, ErrorData> {
     let mut resolved_stack = stack.clone();
     crate::container_resources::resolve_container_resources(
         &mut resolved_stack,
@@ -286,7 +308,7 @@ pub fn plan_compute_with_room(
         }
     }
     let stack = &resolved_stack;
-    let mut groups = collect_workload_groups(stack)?;
+    let mut groups = collect_workload_groups(stack, enabled_gates)?;
     merge_explicit_compute_groups(stack, &mut groups)?;
 
     let mut pool_ids: Vec<String> = groups.keys().cloned().collect();
@@ -581,8 +603,8 @@ struct PlannedGroup {
 /// room on each machine rather than once from the fleet.
 ///
 /// Only what is certain to run is counted, so the check never refuses a pool that can
-/// schedule: a daemon or container behind an input gate may be turned off, and a container
-/// with no desired replicas places nothing.
+/// schedule: a daemon or container behind an input gate counts only when the gate is known to
+/// be on, and a container with no desired replicas places nothing.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PoolMachineLoad {
     /// Daemons that run on every machine of the pool.
@@ -792,13 +814,19 @@ pub fn check_pool_capacity(
     ))
 }
 
-fn collect_workload_groups(stack: &Stack) -> Result<HashMap<String, PlannedGroup>, ErrorData> {
+fn collect_workload_groups(
+    stack: &Stack,
+    enabled_gates: &HashSet<String>,
+) -> Result<HashMap<String, PlannedGroup>, ErrorData> {
     let mut groups: HashMap<String, Vec<Workload>> = HashMap::new();
     let mut loads: HashMap<String, PoolMachineLoad> = HashMap::new();
 
     for entry in stack.resources.values() {
-        // A gated workload may be turned off, so it never adds to a machine's certain load.
-        let certain = entry.enabled_when.is_none();
+        // A gated workload counts only when its gate is known to be on: it may be turned off.
+        let certain = entry
+            .enabled_when
+            .as_ref()
+            .is_none_or(|input| enabled_gates.contains(input));
         if let Some(container) = entry.config.downcast_ref::<Container>() {
             let pool = container
                 .pool
@@ -3522,6 +3550,30 @@ mod tests {
             .errors
     }
 
+    fn general_pool_errors_with_gates(
+        stack: &Stack,
+        pool: serde_json::Value,
+        enabled_gates: &[&str],
+    ) -> Vec<String> {
+        let settings: ComputeSettings =
+            serde_json::from_value(serde_json::json!({ "pools": { "general": pool } })).unwrap();
+        let enabled_gates = enabled_gates.iter().map(|gate| gate.to_string()).collect();
+        let plan = plan_compute_with_gates(
+            stack,
+            Platform::Aws,
+            Some(&settings),
+            None,
+            None,
+            &enabled_gates,
+        )
+        .unwrap();
+        plan.pools
+            .into_iter()
+            .find(|pool| pool.pool_id == "general")
+            .expect("general pool is planned")
+            .errors
+    }
+
     fn fixed(machines: u32, machine: &str) -> serde_json::Value {
         serde_json::json!({ "mode": "fixed", "machines": machines, "machine": machine })
     }
@@ -3622,8 +3674,8 @@ mod tests {
 
     #[test]
     fn a_container_behind_an_input_gate_does_not_count_against_the_daemons() {
-        // With 'reports' on, a machine would need 4 vCPU. It may be turned off, and the pool
-        // schedules without it, so it is not refused.
+        // With 'reports' on, a machine would need 4 vCPU. Without the input values the gate
+        // may be off, and the pool schedules without it, so it is not refused.
         let stack = daemon_fit_stack(vec![
             daemon("agent", "2", "1Gi"),
             container("api", "1", "1Gi", 1),
@@ -3636,6 +3688,44 @@ mod tests {
             container("api", "2", "2Gi", 1),
         ]);
         assert!(general_pool_errors(&stack, fixed(2, "m7i.xlarge")).is_empty());
+    }
+
+    #[test]
+    fn a_gated_container_counts_against_the_daemons_when_its_gate_is_on() {
+        // An ungated daemon next to a container behind a gate that was turned on: each 4 vCPU
+        // machine (3.50 after the reserve) would need 4, so the pool is refused.
+        let stack = daemon_fit_stack(vec![
+            daemon("agent", "2", "1Gi"),
+            gated(container("worker", "2", "2Gi", 1)),
+        ]);
+
+        assert_eq!(
+            general_pool_errors_with_gates(&stack, fixed(2, "m7i.xlarge"), &["enable-extra"]),
+            vec![
+                "Pool 'general' needs 4.00 vCPU and 3.0 GiB on each machine (daemons 'agent': 2.00 vCPU, 1.0 GiB; largest container replica 'worker': 2.00 vCPU, 2.0 GiB) but machine type m7i.xlarge has 3.50 vCPU and 15.0 GiB after the system reserve. Choose a bigger machine type."
+                    .to_string()
+            ]
+        );
+        assert!(
+            general_pool_errors_with_gates(&stack, fixed(2, "m7i.2xlarge"), &["enable-extra"])
+                .is_empty()
+        );
+        // Off, or not known yet: the container may not run, so the pool is not refused.
+        assert!(general_pool_errors_with_gates(&stack, fixed(2, "m7i.xlarge"), &[]).is_empty());
+        assert!(general_pool_errors(&stack, fixed(2, "m7i.xlarge")).is_empty());
+    }
+
+    #[test]
+    fn a_gated_daemon_counts_on_every_machine_when_its_gate_is_on() {
+        let stack = daemon_fit_stack(vec![
+            gated(daemon("agent", "2", "1Gi")),
+            container("api", "2", "2Gi", 1),
+        ]);
+        assert_eq!(
+            general_pool_errors_with_gates(&stack, fixed(2, "m7i.xlarge"), &["enable-extra"]).len(),
+            1
+        );
+        assert!(general_pool_errors_with_gates(&stack, fixed(2, "m7i.xlarge"), &[]).is_empty());
     }
 
     #[test]

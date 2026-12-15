@@ -13,7 +13,7 @@ use crate::{
 use alien_core::{
     compute_planner::{
         capacity_group_requirements, check_pool_capacity, default_persistent_failure_domains,
-        generated_pool_scale_policy, plan_compute_with_room, plan_compute_with_state,
+        generated_pool_scale_policy, plan_compute_with_gates, plan_compute_with_state,
         validate_compute_pool_selection, MachineRoom,
     },
     instance_catalog::{self, WorkloadRequirements},
@@ -24,7 +24,7 @@ use alien_core::{
 };
 use alien_error::{AlienError, Context};
 use async_trait::async_trait;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use tracing::{debug, info};
 
 /// Mutation that auto-generates ComputeCluster resources for Container workloads.
@@ -60,12 +60,13 @@ impl ComputeClusterMutation {
                     .pools
                     .extend(installed.clone());
             }
-            let plan = plan_compute_with_room(
+            let plan = plan_compute_with_gates(
                 stack,
                 stack_state.platform,
                 planning_settings.as_ref(),
                 Some(stack_state),
                 room,
+                &enabled_workload_gates(stack, config, stack_state.platform),
             )
             .context(crate::error::ErrorData::StackMutationFailed {
                 mutation_name: self.description().to_string(),
@@ -156,6 +157,37 @@ impl ComputeClusterMutation {
         }
         Ok(chosen)
     }
+}
+
+/// The inputs known to turn on a gated daemon or container, so the capacity check counts what
+/// they run on every machine. They resolve as the deployment does after the mutations: the
+/// provided value, else the input's boolean default. A gate that resolves off, or not at all,
+/// is left out; a gate a recorded setup answer turned off was already removed from `stack`.
+fn enabled_workload_gates(
+    stack: &Stack,
+    config: &DeploymentConfig,
+    platform: Platform,
+) -> HashSet<String> {
+    stack
+        .resources
+        .iter()
+        .filter(|(_, entry)| {
+            entry.config.downcast_ref::<Container>().is_some()
+                || entry.config.downcast_ref::<Daemon>().is_some()
+        })
+        .filter_map(|(id, entry)| {
+            let input_id = entry.enabled_when.as_deref()?;
+            alien_core::gate_resolves_true(
+                &stack.inputs,
+                input_id,
+                &config.input_values,
+                id,
+                platform,
+            )
+            .is_ok_and(|enabled| enabled)
+            .then(|| input_id.to_string())
+        })
+        .collect()
 }
 
 #[async_trait]
@@ -1751,6 +1783,159 @@ mod tests {
         stack.resources.get_mut("compute").unwrap().dependencies =
             vec![ResourceRef::new(Network::RESOURCE_TYPE, "network")];
         stack
+    }
+
+    /// An ungated 2 vCPU daemon next to a 2 vCPU container behind the deployer input
+    /// `workerEnabled`, which declares `default`. On a 4 vCPU machine (3.50 after the system
+    /// reserve) they fit only while the container is off.
+    fn gated_worker_stack(default: Option<bool>) -> Stack {
+        let spec = |value: &str| ResourceSpec {
+            min: value.to_string(),
+            desired: value.to_string(),
+        };
+        let daemon = Daemon::new("agent".to_string())
+            .code(DaemonCode::Image {
+                image: "test:latest".to_string(),
+            })
+            .cpu(spec("2"))
+            .memory(spec("1Gi"))
+            .cluster("compute".to_string())
+            .permissions("agent".to_string())
+            .build();
+        let mut worker = test_container("worker", "2", "2Gi");
+        worker.replicas = Some(1);
+        let mut stack = Stack::new("gated-worker".to_string())
+            .add(
+                Network::new("network".to_string())
+                    .settings(NetworkSettings::Create {
+                        cidr: None,
+                        availability_zones: 2,
+                    })
+                    .build(),
+                ResourceLifecycle::Frozen,
+            )
+            .add(
+                ComputeCluster::new("compute".to_string()).build(),
+                ResourceLifecycle::Frozen,
+            )
+            .add(daemon, ResourceLifecycle::Live)
+            .add(worker, ResourceLifecycle::Live)
+            .build();
+        stack.resources.get_mut("compute").unwrap().dependencies =
+            vec![ResourceRef::new(Network::RESOURCE_TYPE, "network")];
+        stack.resources.get_mut("worker").unwrap().enabled_when = Some("workerEnabled".into());
+        stack
+            .inputs
+            .push(alien_core::StackInputDefinition::deployer_boolean(
+                "workerEnabled",
+                "Worker",
+                "Run the worker",
+                default,
+            ));
+        stack
+    }
+
+    fn with_worker_enabled(
+        mut config: DeploymentConfig,
+        enabled: Option<bool>,
+    ) -> DeploymentConfig {
+        if let Some(enabled) = enabled {
+            config
+                .input_values
+                .insert("workerEnabled".into(), serde_json::json!(enabled));
+        }
+        config
+    }
+
+    const GATED_WORKER_REFUSAL: &str = "Pool 'general' needs 4.00 vCPU and 3.0 GiB on each machine (daemons 'agent': 2.00 vCPU, 1.0 GiB; largest container replica 'worker': 2.00 vCPU, 2.0 GiB) but machine type m7i.xlarge has 3.50 vCPU and 15.0 GiB after the system reserve. Choose a bigger machine type.";
+
+    #[tokio::test]
+    async fn a_compute_change_to_a_machine_without_room_for_a_turned_on_gated_container_is_refused()
+    {
+        // The update after a compute change plans the saved machine with the deployment's
+        // input values.
+        for (default, value, refused) in [
+            (Some(false), Some(true), true),
+            (Some(true), None, true),
+            (Some(false), Some(false), false),
+            (Some(false), None, false),
+            (None, None, false),
+        ] {
+            let config = with_worker_enabled(
+                deployment_config_with_compute_pool("m7i.xlarge", 2, 2),
+                value,
+            );
+            let result = ComputeClusterMutation
+                .mutate(
+                    gated_worker_stack(default),
+                    &StackState::new(Platform::Aws),
+                    &config,
+                )
+                .await;
+            if refused {
+                let error = result.expect_err("a turned-on worker does not fit next to the agent");
+                assert_eq!(error.code, "STACK_MUTATION_FAILED");
+                assert!(
+                    error.to_string().contains(GATED_WORKER_REFUSAL),
+                    "default {default:?}, value {value:?}: {error}"
+                );
+            } else {
+                result.unwrap_or_else(|error| {
+                    panic!("default {default:?}, value {value:?}: {error}")
+                });
+            }
+        }
+
+        let config = with_worker_enabled(
+            deployment_config_with_compute_pool("m7i.2xlarge", 2, 2),
+            Some(true),
+        );
+        ComputeClusterMutation
+            .mutate(
+                gated_worker_stack(Some(false)),
+                &StackState::new(Platform::Aws),
+                &config,
+            )
+            .await
+            .expect("an 8 vCPU machine holds the agent and the worker");
+    }
+
+    #[cfg(feature = "runtime-checks")]
+    #[tokio::test]
+    async fn deployment_preparation_refuses_a_machine_without_room_for_a_turned_on_gated_container()
+    {
+        let mut registry = crate::PreflightRegistry::new();
+        registry.add_mutation(Box::new(ComputeClusterMutation));
+        let runner = crate::runner::PreflightRunner::with_registry(registry);
+        let client = alien_core::ClientConfig::Local {
+            state_directory: "/unused".into(),
+        };
+        for (enabled, refused) in [(true, true), (false, false)] {
+            let config = with_worker_enabled(
+                deployment_config_with_compute_pool("m7i.xlarge", 2, 2),
+                Some(enabled),
+            );
+            let result = runner
+                .run_deployment_time_preflights(
+                    gated_worker_stack(Some(false)),
+                    &StackState::new(Platform::Aws),
+                    &config,
+                    &client,
+                    None,
+                    None,
+                    Some(alien_core::InitialSetupAuthority::DirectSetup),
+                )
+                .await;
+            if refused {
+                let error = result.expect_err("a turned-on worker does not fit next to the agent");
+                assert!(
+                    format!("{error:?}").contains(GATED_WORKER_REFUSAL),
+                    "{error:?}"
+                );
+            } else {
+                result.unwrap_or_else(|error| panic!("worker off: {error:?}"));
+            }
+        }
     }
 
     fn node_dependency_runner() -> crate::runner::PreflightRunner {
