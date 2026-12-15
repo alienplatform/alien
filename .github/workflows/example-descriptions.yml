@@ -1,0 +1,23 @@
+name: Example descriptions
+
+# Every example's one-line description in example.yaml matches its row in examples/README.md.
+on:
+  pull_request:
+    paths:
+      - 'examples/*/example.yaml'
+      - 'examples/README.md'
+      - 'examples/check-descriptions.sh'
+      - '.github/workflows/example-descriptions.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  example-descriptions:
+    name: Example descriptions
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: examples/check-descriptions.sh
