@@ -1900,6 +1900,61 @@ mod tests {
             .expect("an 8 vCPU machine holds the agent and the worker");
     }
 
+    #[tokio::test]
+    async fn an_automatic_machine_makes_room_for_a_turned_on_gated_container() {
+        let automatic = |enabled: bool| {
+            let mut config = with_worker_enabled(
+                deployment_config_with_compute_pool("unused", 2, 2),
+                Some(enabled),
+            );
+            let pool = config
+                .stack_settings
+                .compute
+                .as_mut()
+                .unwrap()
+                .pools
+                .get_mut("general")
+                .unwrap();
+            *pool = ComputePoolSelection::Fixed {
+                machines: 2,
+                machine: None,
+                failure_domains: None,
+                data_disk_gib: None,
+            };
+            config
+        };
+        let mut picks = Vec::new();
+        for enabled in [false, true] {
+            let prepared = ComputeClusterMutation
+                .mutate(
+                    gated_worker_stack(Some(false)),
+                    &StackState::new(Platform::Aws),
+                    &automatic(enabled),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("worker enabled {enabled}: {error}"));
+            let group = prepared.resources["compute"]
+                .config
+                .downcast_ref::<ComputeCluster>()
+                .unwrap()
+                .capacity_groups
+                .iter()
+                .find(|group| group.group_id == "general")
+                .unwrap()
+                .clone();
+            let spec = instance_catalog::find_instance_type(
+                Platform::Aws,
+                group.instance_type.as_deref().unwrap(),
+            )
+            .unwrap();
+            picks.push(spec.vcpu);
+        }
+        // Off: the agent with nothing gated beside it keeps the small pick. On: the pick holds
+        // the agent and the worker on each machine.
+        assert!(picks[0] <= 4, "{picks:?}");
+        assert!(picks[1] >= 8, "{picks:?}");
+    }
+
     #[cfg(feature = "runtime-checks")]
     #[tokio::test]
     async fn deployment_preparation_refuses_a_machine_without_room_for_a_turned_on_gated_container()

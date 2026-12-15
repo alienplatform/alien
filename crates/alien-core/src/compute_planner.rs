@@ -410,21 +410,49 @@ pub fn plan_compute_with_gates(
                 .total_memory_bytes_at_desired
                 .div_ceil(u64::from(machines)),
         );
-        let recommended = recommended_selection(
-            platform,
-            &sizing,
-            &group.scale,
-            group.requires_failure_domain,
-            group.generated,
-            machine_override,
-            // Only a pool that chooses its machine asks for room.
-            room.filter(|_| machine_override.is_none())
-                .map(|room| PoolRoom {
-                    room,
-                    pool_id: &pool_id,
-                    machines: selected.map(ComputePoolSelection::min_size),
-                }),
-        )?;
+        let pick = |sizing: &WorkloadRequirements| {
+            recommended_selection(
+                platform,
+                sizing,
+                &group.scale,
+                group.requires_failure_domain,
+                group.generated,
+                machine_override,
+                // Only a pool that chooses its machine asks for room.
+                room.filter(|_| machine_override.is_none())
+                    .map(|room| PoolRoom {
+                        room,
+                        pool_id: &pool_id,
+                        machines: selected.map(ComputePoolSelection::min_size),
+                    }),
+            )
+        };
+        let mut recommended = pick(&sizing)?;
+        // Daemons take room on every machine. When the automatic machine cannot hold them next
+        // to the containers, pick again sized for that. A machine that holds them is kept, so
+        // only a pick the capacity check would refuse moves.
+        let load = &group.machine_load;
+        if machine_override.is_none()
+            && recommended
+                .machine()
+                .and_then(|machine| instance_catalog::find_instance_type(platform, machine))
+                .is_some_and(|spec| !load.fits(spec, machines))
+        {
+            let (cpu, memory) = load.per_machine_need();
+            let mut daemon_sizing = sizing.clone();
+            daemon_sizing.max_cpu_per_container = daemon_sizing
+                .max_cpu_per_container
+                .max(cpu)
+                .max(load.daemon_cpu + load.container_cpu_at_desired / f64::from(machines));
+            daemon_sizing.max_memory_per_container =
+                daemon_sizing.max_memory_per_container.max(memory).max(
+                    load.daemon_memory_bytes
+                        + load
+                            .container_memory_bytes_at_desired
+                            .div_ceil(u64::from(machines)),
+                );
+            recommended = pick(&daemon_sizing)?;
+        }
         let mut selected_choice = selected.cloned().unwrap_or_else(|| recommended.clone());
         if selected.is_none() {
             if let Some(declared_machine) = declared_machine {
@@ -669,6 +697,27 @@ impl PoolMachineLoad {
         )
     }
 
+    /// What `machines` machines of `spec` leave for containers after their daemons.
+    fn fleet_room(&self, spec: &instance_catalog::InstanceTypeSpec, machines: u32) -> (f64, u64) {
+        (
+            f64::from(machines) * (instance_catalog::allocatable_cpu(spec) - self.daemon_cpu),
+            u64::from(machines)
+                * instance_catalog::allocatable_memory_bytes(spec)
+                    .saturating_sub(self.daemon_memory_bytes),
+        )
+    }
+
+    /// Whether `machines` machines of `spec` hold the daemons and the containers.
+    fn fits(&self, spec: &instance_catalog::InstanceTypeSpec, machines: u32) -> bool {
+        if self.daemons.is_empty() {
+            return true;
+        }
+        let (cpu, memory) = self.fleet_room(spec, machines);
+        self.fits_one_machine(spec) == (true, true)
+            && cpu + f64::EPSILON >= self.container_cpu_at_desired
+            && memory >= self.container_memory_bytes_at_desired
+    }
+
     /// Whether one machine of `spec` holds its daemons and the largest container replica.
     fn fits_one_machine(&self, spec: &instance_catalog::InstanceTypeSpec) -> (bool, bool) {
         if self.daemons.is_empty() {
@@ -797,9 +846,7 @@ pub fn check_pool_capacity(
             per_machine_memory as f64 / GIB,
         ));
     }
-    let free_cpu = f64::from(machines) * (per_machine_cpu - load.daemon_cpu);
-    let free_memory =
-        u64::from(machines) * per_machine_memory.saturating_sub(load.daemon_memory_bytes);
+    let (free_cpu, free_memory) = load.fleet_room(spec, machines);
     if free_cpu + f64::EPSILON >= load.container_cpu_at_desired
         && free_memory >= load.container_memory_bytes_at_desired
     {
@@ -3802,5 +3849,56 @@ mod tests {
         let pool =
             serde_json::json!({ "mode": "autoscale", "min": 1, "max": 3, "machine": "m7i.xlarge" });
         assert!(general_pool_errors(&stack, pool).is_empty());
+    }
+
+    #[test]
+    fn an_automatic_machine_is_picked_with_room_for_the_daemons() {
+        let stack = daemon_fit_stack(vec![
+            daemon("agent", "2", "1Gi"),
+            container("api", "2", "2Gi", 1),
+        ]);
+        let plan = plan_compute(&stack, Platform::Aws, None).unwrap();
+        let pool = &plan.pools[0];
+        assert!(pool.errors.is_empty(), "{:?}", pool.errors);
+        let machine = pool.selected.machine().expect("a machine is picked");
+        let spec = instance_catalog::find_instance_type(Platform::Aws, machine).unwrap();
+        assert!(instance_catalog::allocatable_cpu(spec) >= 4.0, "{machine}");
+        assert!(
+            pool.machines
+                .iter()
+                .any(|option| option.machine == machine && option.available),
+            "the list offers the pick"
+        );
+    }
+
+    #[test]
+    fn an_automatic_machine_that_holds_the_daemons_is_kept() {
+        // The pick before daemons were counted per machine. It holds the daemon next to the
+        // containers, so it does not move.
+        let stack = daemon_fit_stack(vec![
+            daemon("agent", "0.25", "256Mi"),
+            container("api", "2", "4Gi", 3),
+        ]);
+        let plan = plan_compute(&stack, Platform::Aws, None).unwrap();
+        assert_eq!(plan.pools[0].selected.machine(), Some("m7g.2xlarge"));
+        assert!(plan.pools[0].errors.is_empty());
+    }
+
+    #[test]
+    fn a_chosen_machine_is_kept_and_reported() {
+        // An explicit choice, and an installed pool without a stored choice (which setup
+        // passes as its installed machine), is never re-picked; the check reports it.
+        let stack = daemon_fit_stack(vec![
+            daemon("agent", "2", "1Gi"),
+            container("api", "2", "2Gi", 1),
+        ]);
+        let errors = general_pool_errors(&stack, fixed(2, "m7g.xlarge"));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let settings: ComputeSettings = serde_json::from_value(serde_json::json!({
+            "pools": { "general": fixed(2, "m7g.xlarge") }
+        }))
+        .unwrap();
+        let plan = plan_compute(&stack, Platform::Aws, Some(&settings)).unwrap();
+        assert_eq!(plan.pools[0].selected.machine(), Some("m7g.xlarge"));
     }
 }
