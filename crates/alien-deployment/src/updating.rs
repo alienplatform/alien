@@ -1784,6 +1784,211 @@ mod tests {
         }
     }
 
+    /// A new AWS install whose pool chooses its machine automatically, with an ungated
+    /// 2 vCPU daemon next to a 2 vCPU container behind an input the deployer turned on.
+    /// Setup plans without input values, as registration does; the first deployment then
+    /// prepares the release against what setup installed, with the values.
+    mod automatic_machine_with_a_turned_on_gated_container {
+        use super::super::*;
+        use alien_aws_clients::{AwsClientConfig, AwsClientConfigExt as _};
+        use alien_core::{
+            AwsServiceOverrides, ClientConfig, ComputeBackend, ComputeCluster,
+            ComputePoolSelection, ComputeSettings, Container, ContainerCode, Daemon, DaemonCode,
+            DeploymentState, EnvironmentVariablesSnapshot, ExternalBindings, HorizonConfig,
+            PermissionProfile, ReleaseInfo, ResourceSpec, RuntimeMetadata, StackInputDefinition,
+            StackResourceState, StackSettings,
+        };
+
+        fn source() -> Stack {
+            let spec = |value: &str| ResourceSpec {
+                min: value.to_string(),
+                desired: value.to_string(),
+            };
+            let daemon = Daemon::new("agent".to_string())
+                .code(DaemonCode::Image {
+                    image: "test:latest".to_string(),
+                })
+                .cpu(spec("2"))
+                .memory(spec("1Gi"))
+                .cluster("compute".to_string())
+                .permissions("agent".to_string())
+                .build();
+            let mut worker = Container::new("worker".to_string())
+                .code(ContainerCode::Image {
+                    image: "test:latest".to_string(),
+                })
+                .cpu(spec("2"))
+                .memory(spec("2Gi"))
+                .permissions("worker".to_string())
+                .build();
+            worker.replicas = Some(1);
+            let mut stack = Stack::new("gated-worker".to_string())
+                .permission("agent", PermissionProfile::new())
+                .permission("worker", PermissionProfile::new())
+                .add(
+                    ComputeCluster::new("compute".to_string()).build(),
+                    ResourceLifecycle::Frozen,
+                )
+                .add(daemon, ResourceLifecycle::Live)
+                .add(worker, ResourceLifecycle::Live)
+                .build();
+            stack.resources.get_mut("worker").unwrap().enabled_when = Some("workerEnabled".into());
+            stack.inputs.push(StackInputDefinition::deployer_boolean(
+                "workerEnabled",
+                "Worker",
+                "Run the worker",
+                Some(false),
+            ));
+            stack
+        }
+
+        fn config(worker_enabled: Option<bool>) -> DeploymentConfig {
+            let mut config = DeploymentConfig::builder()
+                .stack_settings(StackSettings {
+                    compute: Some(ComputeSettings {
+                        containers: Default::default(),
+                        pools: [(
+                            "general".to_string(),
+                            ComputePoolSelection::Fixed {
+                                machines: 2,
+                                machine: None,
+                                failure_domains: None,
+                                data_disk_gib: None,
+                            },
+                        )]
+                        .into(),
+                    }),
+                    ..StackSettings::default()
+                })
+                .environment_variables(EnvironmentVariablesSnapshot {
+                    variables: vec![],
+                    hash: String::new(),
+                    created_at: String::new(),
+                })
+                .external_bindings(ExternalBindings::default())
+                .allow_frozen_changes(false)
+                .compute_backend(ComputeBackend::Horizon(HorizonConfig {
+                    url: "https://containers.example.com".to_string(),
+                    horizon_machine_image: None,
+                    clusters: Default::default(),
+                }))
+                .build();
+            if let Some(enabled) = worker_enabled {
+                config
+                    .input_values
+                    .insert("workerEnabled".into(), serde_json::json!(enabled));
+            }
+            config
+        }
+
+        fn machine(stack: &Stack) -> String {
+            stack.resources["compute"]
+                .config
+                .downcast_ref::<ComputeCluster>()
+                .unwrap()
+                .capacity_groups
+                .iter()
+                .find(|group| group.group_id == "general")
+                .and_then(|group| group.instance_type.clone())
+                .unwrap()
+        }
+
+        /// Setup's plan (no input values, as registration), recorded as installed, then the
+        /// first deployment's preparation of the same release with `worker_enabled`.
+        async fn first_deployment(worker_enabled: bool) -> (String, Result<DeploymentStepResult>) {
+            let server = httpmock::MockServer::start_async().await;
+            server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::POST);
+                    then.status(200).body("{}");
+                })
+                .await;
+            let client = ClientConfig::Aws(Box::new(AwsClientConfig {
+                service_overrides: Some(AwsServiceOverrides {
+                    endpoints: [("servicequotas".into(), server.base_url())].into(),
+                }),
+                ..AwsClientConfig::mock()
+            }));
+            let state = StackState::with_resource_prefix(Platform::Aws, "test".to_string());
+            let setup = alien_preflights::runner::PreflightRunner::new()
+                .apply_mutations(source(), &state, &config(None))
+                .await
+                .expect("setup plans the stack");
+            let mut installed = state;
+            for (id, entry) in setup.resources() {
+                if entry.lifecycle == ResourceLifecycle::Frozen {
+                    let mut resource = StackResourceState::new_pending(
+                        entry.config.resource_type().to_string(),
+                        entry.config.clone(),
+                        Some(ResourceLifecycle::Frozen),
+                        entry.dependencies.clone(),
+                    );
+                    resource.status = ResourceStatus::Running;
+                    resource.internal_state = Some(serde_json::json!({ "state": "ready" }));
+                    installed.resources.insert(id.clone(), resource);
+                }
+            }
+            let release = |id: &str| ReleaseInfo {
+                release_id: Some(id.to_string()),
+                version: None,
+                description: None,
+                stack: source(),
+                signed: None,
+                signer_lists: Vec::new(),
+            };
+            let result = handle_update_pending(
+                DeploymentState {
+                    status: DeploymentStatus::UpdatePending,
+                    platform: Platform::Aws,
+                    current_release: Some(release("rel_setup")),
+                    target_release: Some(release("rel_setup")),
+                    stack_state: Some(installed),
+                    error: None,
+                    environment_info: None,
+                    runtime_metadata: Some(RuntimeMetadata {
+                        initial_setup_authority: InitialSetupAuthority::ImportedHandoff,
+                        prepared_stack: Some(setup.clone()),
+                        ..Default::default()
+                    }),
+                    retry_requested: false,
+                    protocol_version: alien_core::CURRENT_DEPLOYMENT_PROTOCOL_VERSION,
+                },
+                source(),
+                config(Some(worker_enabled)),
+                client,
+                std::sync::Arc::new(alien_infra::DefaultPlatformServiceProvider::default()),
+            )
+            .await;
+            (machine(&setup), result)
+        }
+
+        /// Setup leaves the gated worker out and installs the 4 vCPU pick. The first
+        /// deployment, with the worker turned on, moves the pool to a machine that holds the
+        /// agent and the worker, and goes ahead. With the worker off nothing moves.
+        #[tokio::test]
+        async fn the_first_deployment_moves_the_setup_pick_to_a_machine_with_room() {
+            let (setup_machine, result) = first_deployment(false).await;
+            assert_eq!(setup_machine, "m7g.xlarge");
+            let step = result.expect("the worker off fits the setup pick");
+            assert_eq!(step.state.status, DeploymentStatus::Updating);
+            let prepared = step.state.runtime_metadata.as_ref().unwrap();
+            assert_eq!(
+                machine(prepared.pending_prepared_stack.as_ref().unwrap()),
+                "m7g.xlarge"
+            );
+
+            let (setup_machine, result) = first_deployment(true).await;
+            assert_eq!(setup_machine, "m7g.xlarge");
+            let step = result.expect("the first deployment goes ahead on a bigger machine");
+            assert_eq!(step.state.status, DeploymentStatus::Updating);
+            let prepared = step.state.runtime_metadata.as_ref().unwrap();
+            assert_eq!(
+                machine(prepared.pending_prepared_stack.as_ref().unwrap()),
+                "m7g.2xlarge"
+            );
+        }
+    }
+
     mod setup_scaffolding_drift {
         use super::super::*;
         use alien_aws_clients::{AwsClientConfig, AwsClientConfigExt as _};
