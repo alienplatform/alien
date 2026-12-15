@@ -1,6 +1,13 @@
 """Provider-state boundary cases for scoped retention preparation."""
+import contextlib
 import copy
 import importlib.util
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -160,6 +167,81 @@ class DynamoRetention(unittest.TestCase):
         calls = self.invoke([{'Table': {'TableArn': self.arn}},
             {'TimeToLiveDescription': {'TimeToLiveStatus': 'DISABLED'}}])
         self.assertEqual(len(calls), 2)
+
+
+class NeverStartedInstall(unittest.TestCase):
+    """An install that failed before it ever ran: detach, destroy the rest, delete the empty buckets."""
+
+    def setUp(self):
+        self.state = {'version': 4, 'lineage': 'lineage', 'serial': 7, 'resources': [
+            {'mode': 'managed', 'type': 'aws_s3_bucket', 'name': 'data', 'module': 'module.deployment',
+             'instances': [{'attributes': {'id': 'acme-data', 'bucket': 'acme-data', 'region': 'eu-north-1'}}]},
+            {'mode': 'managed', 'type': 'aws_s3_bucket', 'name': 'logs', 'module': 'module.deployment',
+             'instances': [{'index_key': 0, 'attributes': {'id': 'acme-logs', 'bucket': 'acme-logs', 'region': 'eu-north-1'}}]},
+            {'mode': 'managed', 'type': 'aws_s3_bucket', 'name': 'other', 'module': 'module.deployment',
+             'instances': [{'attributes': {'id': 'not-retained', 'bucket': 'not-retained'}}]},
+            {'mode': 'managed', 'type': 'aws_kms_key', 'name': 'data', 'module': 'module.deployment',
+             'instances': [{'attributes': {'id': 'key-id'}}]},
+            {'mode': 'managed', 'type': 'terraform_data', 'name': 'retention_inventory', 'module': 'module.deployment',
+             'instances': [{'attributes': {'id': 'inventory', 'input': {'value': {
+                 'version': 1, 'addresses': ['aws_s3_bucket.data', 'aws_s3_bucket.logs', 'aws_kms_key.data']}}}}]},
+        ]}
+
+    def test_prints_one_delete_command_per_detached_bucket_and_never_forces(self):
+        selected = [{'address': 'module.deployment.aws_s3_bucket.data', 'id': 'acme-data'},
+                    {'address': 'module.deployment.aws_s3_bucket.logs[0]', 'id': 'acme-logs'},
+                    {'address': 'module.deployment.aws_kms_key.data', 'id': 'key-id'}]
+        self.assertEqual(retention.bucket_deletions(self.state, selected), [
+            'aws s3api delete-bucket --bucket acme-data --region eu-north-1',
+            'aws s3api delete-bucket --bucket acme-logs --region eu-north-1'])
+        self.assertEqual(retention.bucket_deletions(self.state, []), [])
+
+    def test_detach_output_ends_with_the_bucket_deletions(self):
+        manifest = ['aws_s3_bucket.data', 'aws_s3_bucket.logs', 'aws_kms_key.data']
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'retained-data.json').write_text(json.dumps(manifest))
+            removed = []
+            def run(arguments, **kwargs):
+                self.assertEqual(arguments[:4], ['terraform', 'state', 'rm', '-lock-timeout=60s'])
+                removed.extend(arguments[4:])
+                return subprocess.CompletedProcess(arguments, 0, '', '')
+            output = io.StringIO()
+            with patch.object(retention, '__file__', str(root / 'retain-data.py')), \
+                    patch.object(retention, 'CLI', 'terraform', create=True), \
+                    patch.object(retention, 'tf', return_value=json.dumps(self.state)), \
+                    patch.object(retention.subprocess, 'run', side_effect=run), \
+                    patch.object(sys, 'argv', ['retain-data.py', '--module-address', 'module.deployment',
+                                               '--receipt-dir', str(root / 'receipts'), '--detach']), \
+                    contextlib.redirect_stdout(output):
+                retention.main()
+        self.assertEqual(removed, ['module.deployment.aws_s3_bucket.data',
+                                   'module.deployment.aws_s3_bucket.logs[0]',
+                                   'module.deployment.aws_kms_key.data'])
+        printed = output.getvalue()
+        tail = printed[printed.index('Recovery receipt: '):].splitlines()[1:]
+        self.assertEqual(tail, [
+            'Data is retained. Access has NOT yet been revoked. Run and review terraform plan -destroy, then apply that destroy plan. Do not run an ordinary apply after detaching.',
+            'The detached S3 buckets stay in the account. To remove them, after applying the destroy plan, run:',
+            '  aws s3api delete-bucket --bucket acme-data --region eu-north-1',
+            '  aws s3api delete-bucket --bucket acme-logs --region eu-north-1',
+            'AWS refuses to delete a bucket that still holds any object or object version, so a bucket with data stays. Keep it, or erase that data on purpose as the README describes.'])
+        self.assertNotIn('--force', printed)
+
+    def test_missing_inventory_is_refused_and_says_how_to_record_it(self):
+        state = copy.deepcopy(self.state)
+        state['resources'] = [resource for resource in state['resources']
+                              if resource['type'] != 'terraform_data']
+        with self.assertRaises(RuntimeError) as raised:
+            retention.installed_inventory(state, 'module.deployment')
+        message = str(raised.exception)
+        self.assertIn('no module.deployment.terraform_data.retention_inventory', message)
+        self.assertIn("terraform apply -target='module.deployment.terraform_data.retention_inventory'", message)
+        self.assertIn('--module-address', message)
+        self.assertTrue(message.endswith('nothing detached'))
+        # The child module's marker does not stand in for a root install's.
+        with self.assertRaisesRegex(RuntimeError, 'no terraform_data.retention_inventory'):
+            retention.installed_inventory(self.state, '')
 
 
 if __name__ == '__main__':

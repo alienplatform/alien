@@ -241,6 +241,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 from pathlib import Path
 import subprocess
 import tempfile
@@ -325,6 +326,15 @@ def installed_inventory(state, module):
                and resource.get('type') == 'terraform_data'
                and resource.get('name') == 'retention_inventory'
                and resource.get('module', '') == module]
+    if not markers or not markers[0].get('instances'):
+        address = (module + '.' if module else '') + 'terraform_data.retention_inventory'
+        raise RuntimeError(
+            f'This Terraform state has no {address}, the record of what this setup retains. '
+            'If this setup is a child module, pass its exact --module-address. '
+            "If the install's first apply stopped before recording it, record it alone with "
+            f"terraform apply -target='{address}' and rerun this command. "
+            'An install made by an older package records it once this package is applied; '
+            'nothing detached')
     if len(markers) != 1 or len(markers[0].get('instances', [])) != 1:
         raise RuntimeError('Installed retention inventory is unavailable. Upgrade the original resource configuration in place before whole-setup teardown; nothing detached')
     instance = markers[0]['instances'][0]
@@ -335,6 +345,27 @@ def installed_inventory(state, module):
             or not all(isinstance(address, str) for address in inventory['addresses'])):
         raise RuntimeError('Invalid installed retention inventory; nothing detached')
     return inventory['addresses']
+
+
+def bucket_deletions(state, selected):
+    """Commands that delete each detached S3 bucket. AWS refuses them for a bucket that holds data."""
+    addresses = {item['address'] for item in selected}
+    commands = []
+    for resource in state.get('resources', []):
+        if resource.get('mode') != 'managed' or resource.get('type') != 'aws_s3_bucket':
+            continue
+        base = '.'.join(filter(None, [resource.get('module'), resource['type'], resource['name']]))
+        for instance in resource.get('instances', []):
+            suffix = '[' + json.dumps(instance['index_key']) + ']' if 'index_key' in instance else ''
+            if base + suffix not in addresses:
+                continue
+            attributes = instance.get('attributes', {})
+            command = ['aws', 's3api', 'delete-bucket', '--bucket', attributes.get('bucket') or attributes['id']]
+            region = attributes.get('region') or attributes.get('bucket_region')
+            if region:
+                command += ['--region', region]
+            commands.append(shlex.join(command))
+    return commands
 
 
 def verify_installed_inventory(state, manifest, module):
@@ -473,6 +504,12 @@ def main():
     save(attempt / 'state-after.json', json.loads(tf('state', 'pull')))
     print('Recovery receipt: ' + str(attempt))
     print('Data is retained. Access has NOT yet been revoked. Run and review terraform plan -destroy, then apply that destroy plan. Do not run an ordinary apply after detaching.')
+    deletions = bucket_deletions(state, selected)
+    if deletions:
+        print('The detached S3 buckets stay in the account. To remove them, after applying the destroy plan, run:')
+        for command in deletions:
+            print('  ' + command)
+        print('AWS refuses to delete a bucket that still holds any object or object version, so a bucket with data stays. Keep it, or erase that data on purpose as the README describes.')
 
 
 if __name__ == '__main__':
