@@ -1,0 +1,1354 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Creates an EKS 1.35 cluster, a private encrypted RDS PostgreSQL 16 database,
+  and installs the large-helm-app chart with its operator from one stack.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Setup Link
+        Parameters:
+          - Registry
+          - Chart
+          - Namespace
+          - SetupCode
+      - Label:
+          default: Installation
+        Parameters:
+          - Name
+      - Label:
+          default: Network (optional; leave both empty to create a new VPC)
+        Parameters:
+          - VpcId
+          - PrivateSubnetIds
+      - Label:
+          default: Database Safety
+        Parameters:
+          - DeletionProtection
+          - FinalSnapshot
+      - Label:
+          default: IAM Guardrails (optional)
+        Parameters:
+          - IamRolePath
+          - IamPermissionsBoundary
+          - IamNamePrefix
+    ParameterLabels:
+      Registry:
+        default: Chart registry and workspace path
+      Chart:
+        default: Chart (project) name
+      Namespace:
+        default: Kubernetes release namespace
+      SetupCode:
+        default: Enrollment setup code
+      Name:
+        default: Installation name
+      VpcId:
+        default: Existing VPC ID
+      PrivateSubnetIds:
+        default: Existing private subnet IDs (comma-separated, 2+ AZs)
+      DeletionProtection:
+        default: RDS deletion protection
+      FinalSnapshot:
+        default: RDS final snapshot on delete
+      IamRolePath:
+        default: IAM role path
+      IamPermissionsBoundary:
+        default: IAM permissions boundary ARN
+      IamNamePrefix:
+        default: IAM role name prefix
+
+Parameters:
+  Registry:
+    Type: String
+    MinLength: 1
+    Description: >-
+      Registry host and workspace path between oci:// and /charts/ in the setup
+      command (for example registry.example.com/v-acme).
+
+  Chart:
+    Type: String
+    MinLength: 1
+    MaxLength: 53
+    AllowedPattern: "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+    ConstraintDescription: Must be a lowercase DNS label.
+    Description: Project and chart name at the end of the chart address (for example acme).
+
+  Namespace:
+    Type: String
+    MinLength: 1
+    MaxLength: 63
+    AllowedPattern: "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+    ConstraintDescription: Must be a valid Kubernetes namespace name (lowercase DNS label).
+    Description: Dedicated release namespace from the setup command.
+
+  SetupCode:
+    Type: String
+    MinLength: 1
+    NoEcho: true
+    Description: Single-use enrollment code from the setup command.
+
+  Name:
+    Type: String
+    MinLength: 3
+    MaxLength: 20
+    AllowedPattern: "^[a-z][a-z0-9]{2,19}$"
+    ConstraintDescription: Use 3 to 20 lowercase letters and digits, starting with a letter.
+    Description: Unique name for this installation, cluster, and database.
+
+  VpcId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(|vpc-[0-9a-f]{8,17})$"
+    ConstraintDescription: Leave empty to create a new VPC, or provide a valid vpc-... ID.
+    Description: Optional existing VPC ID. Must be paired with PrivateSubnetIds.
+
+  PrivateSubnetIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >-
+      Optional comma-separated list of two or more private subnet IDs in
+      different Availability Zones within VpcId. Leave empty to create a new VPC.
+
+  DeletionProtection:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: >-
+      Prevent accidental RDS PostgreSQL deletion. Update to false before
+      deleting the stack.
+
+  FinalSnapshot:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: >-
+      Take a final RDS snapshot when the stack is deleted. Choose at stack
+      creation; changing this value on an existing stack is blocked by the
+      fixed DBInstanceIdentifier to prevent accidental replacement.
+
+  IamRolePath:
+    Type: String
+    Default: "/"
+    AllowedPattern: "^/$|^/[A-Za-z0-9+=,.@_/-]+/$"
+    ConstraintDescription: Must start and end with '/'.
+    Description: Optional IAM path applied to every IAM role created by this stack.
+
+  IamPermissionsBoundary:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(|arn:aws[a-z-]*:iam::[0-9]{12}:policy/.+)$"
+    ConstraintDescription: Leave empty or provide a valid IAM policy ARN.
+    Description: Optional IAM permissions boundary ARN attached to every created IAM role.
+
+  IamNamePrefix:
+    Type: String
+    Default: ""
+    AllowedPattern: "^[A-Za-z0-9+=,.@_-]{0,9}$"
+    ConstraintDescription: >-
+      Use up to nine IAM name characters so generated role names stay within
+      AWS IAM's 64-character limit even with a 20-character installation name.
+    Description: Optional prefix (up to 9 characters) for every IAM role created by this stack.
+
+Rules:
+  RequirePrivateSubnetsWithVpc:
+    RuleCondition: !Not [!Equals [!Ref VpcId, ""]]
+    Assertions:
+      - Assert: !Not
+          - Fn::Contains:
+              - - ""
+              - !Select [0, !Ref PrivateSubnetIds]
+        AssertDescription: >-
+          When VpcId is provided, PrivateSubnetIds must list private subnets in
+          at least two Availability Zones.
+      - Assert: !Not
+          - Fn::EachMemberEquals:
+              - !Ref PrivateSubnetIds
+              - ""
+        AssertDescription: >-
+          When VpcId is provided, PrivateSubnetIds must not be empty.
+
+  RequireVpcWithPrivateSubnets:
+    RuleCondition: !Equals [!Ref VpcId, ""]
+    Assertions:
+      - Assert:
+          Fn::EachMemberEquals:
+            - !Ref PrivateSubnetIds
+            - ""
+        AssertDescription: >-
+          PrivateSubnetIds must be left empty when VpcId is omitted.
+
+Conditions:
+  CreateVpc: !Or
+    - !Equals [!Ref VpcId, ""]
+    - !Equals [!Join ["", !Ref PrivateSubnetIds], ""]
+  UseExistingVpc: !Not [!Condition CreateVpc]
+  HasPermissionsBoundary: !Not [!Equals [!Ref IamPermissionsBoundary, ""]]
+  EnableDeletionProtection: !Equals [!Ref DeletionProtection, "true"]
+  TakeFinalSnapshot: !Equals [!Ref FinalSnapshot, "true"]
+  SkipFinalSnapshot: !Equals [!Ref FinalSnapshot, "false"]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # VPC (created only when VpcId and PrivateSubnetIds are omitted)
+  # ---------------------------------------------------------------------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Condition: CreateVpc
+    Properties:
+      CidrBlock: 10.40.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Ref Name
+        - Key: Installation
+          Value: !Ref Name
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Condition: CreateVpc
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${Name}-igw"
+        - Key: Installation
+          Value: !Ref Name
+
+  VpcGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Condition: CreateVpc
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Condition: CreateVpc
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.32.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${Name}-public-1"
+        - Key: Installation
+          Value: !Ref Name
+        - Key: kubernetes.io/role/elb
+          Value: "1"
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Condition: CreateVpc
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.33.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${Name}-public-2"
+        - Key: Installation
+          Value: !Ref Name
+        - Key: kubernetes.io/role/elb
+          Value: "1"
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Condition: CreateVpc
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.0.0/20
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${Name}-private-1"
+        - Key: Installation
+          Value: !Ref Name
+        - Key: kubernetes.io/role/internal-elb
+          Value: "1"
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Condition: CreateVpc
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.16.0/20
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${Name}-private-2"
+        - Key: Installation
+          Value: !Ref Name
+        - Key: kubernetes.io/role/internal-elb
+          Value: "1"
+
+  NatEip:
+    Type: AWS::EC2::EIP
+    Condition: CreateVpc
+    DependsOn: VpcGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${Name}-nat-eip"
+        - Key: Installation
+          Value: !Ref Name
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Condition: CreateVpc
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags:
+        - Key: Name
+          Value: !Sub "${Name}-nat"
+        - Key: Installation
+          Value: !Ref Name
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Condition: CreateVpc
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${Name}-public-rt"
+        - Key: Installation
+          Value: !Ref Name
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    Condition: CreateVpc
+    DependsOn: VpcGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: CreateVpc
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: CreateVpc
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Condition: CreateVpc
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${Name}-private-rt"
+        - Key: Installation
+          Value: !Ref Name
+
+  PrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Condition: CreateVpc
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: CreateVpc
+    Properties:
+      SubnetId: !Ref PrivateSubnet1
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: CreateVpc
+    Properties:
+      SubnetId: !Ref PrivateSubnet2
+      RouteTableId: !Ref PrivateRouteTable
+
+  # ---------------------------------------------------------------------------
+  # EKS Cluster, Managed Node Group, Pod Identity, and Addons
+  # ---------------------------------------------------------------------------
+  ClusterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${IamNamePrefix}${Name}-cluster"
+      Path: !Ref IamRolePath
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref IamPermissionsBoundary, !Ref "AWS::NoValue"]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: eks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEKSClusterPolicy"
+      Tags:
+        - Key: Installation
+          Value: !Ref Name
+
+  Cluster:
+    Type: AWS::EKS::Cluster
+    Properties:
+      Name: !Ref Name
+      Version: "1.35"
+      RoleArn: !GetAtt ClusterRole.Arn
+      AccessConfig:
+        AuthenticationMode: API_AND_CONFIG_MAP
+        BootstrapClusterCreatorAdminPermissions: true
+      ResourcesVpcConfig:
+        SubnetIds: !If
+          - UseExistingVpc
+          - !Ref PrivateSubnetIds
+          - - !Ref PrivateSubnet1
+            - !Ref PrivateSubnet2
+        EndpointPublicAccess: true
+        EndpointPrivateAccess: true
+      Tags:
+        - Key: Installation
+          Value: !Ref Name
+
+  VpcCniAddon:
+    Type: AWS::EKS::Addon
+    Properties:
+      ClusterName: !Ref Cluster
+      AddonName: vpc-cni
+      ConfigurationValues: '{"enableNetworkPolicy":"true"}'
+      ResolveConflicts: OVERWRITE
+      Tags:
+        - Key: Installation
+          Value: !Ref Name
+
+  PodIdentityAgentAddon:
+    Type: AWS::EKS::Addon
+    Properties:
+      ClusterName: !Ref Cluster
+      AddonName: eks-pod-identity-agent
+      ResolveConflicts: OVERWRITE
+      Tags:
+        - Key: Installation
+          Value: !Ref Name
+
+  NodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${IamNamePrefix}${Name}-node"
+      Path: !Ref IamRolePath
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref IamPermissionsBoundary, !Ref "AWS::NoValue"]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEKSWorkerNodePolicy"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEKS_CNI_Policy"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly"
+      Tags:
+        - Key: Installation
+          Value: !Ref Name
+
+  NodeGroup:
+    Type: AWS::EKS::Nodegroup
+    DependsOn:
+      - VpcCniAddon
+      - PodIdentityAgentAddon
+    Properties:
+      ClusterName: !Ref Cluster
+      NodegroupName: acme
+      NodeRole: !GetAtt NodeRole.Arn
+      Subnets: !If
+        - UseExistingVpc
+        - !Ref PrivateSubnetIds
+        - - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
+      InstanceTypes:
+        - t3.large
+      ScalingConfig:
+        MinSize: 1
+        DesiredSize: 1
+        MaxSize: 2
+      Tags:
+        Installation: !Ref Name
+
+  KubeProxyAddon:
+    Type: AWS::EKS::Addon
+    DependsOn: NodeGroup
+    Properties:
+      ClusterName: !Ref Cluster
+      AddonName: kube-proxy
+      ResolveConflicts: OVERWRITE
+      Tags:
+        - Key: Installation
+          Value: !Ref Name
+
+  CoreDnsAddon:
+    Type: AWS::EKS::Addon
+    DependsOn: NodeGroup
+    Properties:
+      ClusterName: !Ref Cluster
+      AddonName: coredns
+      ResolveConflicts: OVERWRITE
+      Tags:
+        - Key: Installation
+          Value: !Ref Name
+
+  EbsCsiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${IamNamePrefix}${Name}-ebs"
+      Path: !Ref IamRolePath
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref IamPermissionsBoundary, !Ref "AWS::NoValue"]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: pods.eks.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy"
+      Tags:
+        - Key: Installation
+          Value: !Ref Name
+
+  EbsCsiPodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    DependsOn: PodIdentityAgentAddon
+    Properties:
+      ClusterName: !Ref Cluster
+      Namespace: kube-system
+      ServiceAccount: ebs-csi-controller-sa
+      RoleArn: !GetAtt EbsCsiRole.Arn
+      Tags:
+        - Key: Installation
+          Value: !Ref Name
+
+  EbsCsiAddon:
+    Type: AWS::EKS::Addon
+    DependsOn:
+      - NodeGroup
+      - EbsCsiPodIdentity
+    Properties:
+      ClusterName: !Ref Cluster
+      AddonName: aws-ebs-csi-driver
+      ResolveConflicts: OVERWRITE
+      Tags:
+        - Key: Installation
+          Value: !Ref Name
+
+  # ---------------------------------------------------------------------------
+  # Private Encrypted RDS PostgreSQL 16
+  # ---------------------------------------------------------------------------
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "Allow PostgreSQL 5432 from EKS cluster ${Name}"
+      VpcId: !If [CreateVpc, !Ref Vpc, !Ref VpcId]
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !GetAtt Cluster.ClusterSecurityGroupId
+          Description: EKS cluster nodes
+      Tags:
+        - Key: Name
+          Value: !Sub "${Name}-postgres"
+        - Key: Installation
+          Value: !Ref Name
+
+  DatabaseSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Ref Name
+      DBSubnetGroupDescription: !Sub "Private subnets for ${Name} PostgreSQL"
+      SubnetIds: !If
+        - UseExistingVpc
+        - !Ref PrivateSubnetIds
+        - - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
+      Tags:
+        - Key: Installation
+          Value: !Ref Name
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    Condition: TakeFinalSnapshot
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Ref Name
+      Engine: postgres
+      EngineVersion: "16"
+      DBInstanceClass: db.t4g.micro
+      AllocatedStorage: "20"
+      StorageType: gp3
+      StorageEncrypted: true
+      PubliclyAccessible: false
+      DBSubnetGroupName: !Ref DatabaseSubnetGroup
+      VPCSecurityGroups:
+        - !Ref DatabaseSecurityGroup
+      DBName: acme
+      MasterUsername: acme_admin
+      ManageMasterUserPassword: true
+      BackupRetentionPeriod: 7
+      DeletionProtection: !If [EnableDeletionProtection, true, false]
+      CopyTagsToSnapshot: true
+      AutoMinorVersionUpgrade: true
+      Tags:
+        - Key: Installation
+          Value: !Ref Name
+
+  DatabaseNoSnapshot:
+    Type: AWS::RDS::DBInstance
+    Condition: SkipFinalSnapshot
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Ref Name
+      Engine: postgres
+      EngineVersion: "16"
+      DBInstanceClass: db.t4g.micro
+      AllocatedStorage: "20"
+      StorageType: gp3
+      StorageEncrypted: true
+      PubliclyAccessible: false
+      DBSubnetGroupName: !Ref DatabaseSubnetGroup
+      VPCSecurityGroups:
+        - !Ref DatabaseSecurityGroup
+      DBName: acme
+      MasterUsername: acme_admin
+      ManageMasterUserPassword: true
+      BackupRetentionPeriod: 7
+      DeletionProtection: !If [EnableDeletionProtection, true, false]
+      CopyTagsToSnapshot: true
+      AutoMinorVersionUpgrade: true
+      Tags:
+        - Key: Installation
+          Value: !Ref Name
+
+  # ---------------------------------------------------------------------------
+  # Self-Contained Installer (Inline Python Lambda + Scoped VPC CodeBuild)
+  # ---------------------------------------------------------------------------
+  InstallerBuildLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/codebuild/${Name}-installer"
+      RetentionInDays: 14
+      Tags:
+        - Key: Installation
+          Value: !Ref Name
+
+  InstallerLambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${Name}-installer"
+      RetentionInDays: 14
+      Tags:
+        - Key: Installation
+          Value: !Ref Name
+
+  InstallerBuildSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "Outbound-only security group for ${Name} installer CodeBuild"
+      VpcId: !If [CreateVpc, !Ref Vpc, !Ref VpcId]
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+          Description: Outbound access to EKS API, AWS APIs, and OCI registry
+      Tags:
+        - Key: Name
+          Value: !Sub "${Name}-installer-build"
+        - Key: Installation
+          Value: !Ref Name
+
+  ClusterApiFromInstaller:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt Cluster.ClusterSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !Ref InstallerBuildSecurityGroup
+      Description: Allow installer CodeBuild to reach private EKS API endpoint
+
+  InstallerBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${IamNamePrefix}${Name}-cfn-build"
+      Path: !Ref IamRolePath
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref IamPermissionsBoundary, !Ref "AWS::NoValue"]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InstallerBuildScopedAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !GetAtt InstallerBuildLogGroup.Arn
+                  - !Sub "${InstallerBuildLogGroup.Arn}:*"
+              - Sid: CodeBuildVpcDescribeAndEni
+                Effect: Allow
+                Action:
+                  - ec2:CreateNetworkInterface
+                  - ec2:DescribeDhcpOptions
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:DeleteNetworkInterface
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeVpcs
+                  - ec2:DescribeVolumes
+                Resource: "*"
+              - Sid: CodeBuildEniPermission
+                Effect: Allow
+                Action:
+                  - ec2:CreateNetworkInterfacePermission
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*"
+                Condition:
+                  StringEquals:
+                    ec2:AuthorizedService: codebuild.amazonaws.com
+              - Sid: DescribeTargetCluster
+                Effect: Allow
+                Action:
+                  - eks:DescribeCluster
+                Resource: !GetAtt Cluster.Arn
+              - Sid: ReadRdsMasterSecret
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !If
+                  - TakeFinalSnapshot
+                  - !GetAtt Database.MasterUserSecret.SecretArn
+                  - !GetAtt DatabaseNoSnapshot.MasterUserSecret.SecretArn
+              - Sid: ReadAndDeleteEphemeralSetupCode
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:DeleteSecret
+                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${Name}-setup-*"
+      Tags:
+        - Key: Installation
+          Value: !Ref Name
+
+  InstallerAccessEntry:
+    Type: AWS::EKS::AccessEntry
+    Properties:
+      ClusterName: !Ref Cluster
+      PrincipalArn: !GetAtt InstallerBuildRole.Arn
+      Type: STANDARD
+      AccessPolicies:
+        - PolicyArn: !Sub "arn:${AWS::Partition}:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
+          AccessScope:
+            Type: cluster
+      Tags:
+        - Key: Installation
+          Value: !Ref Name
+
+  InstallerProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub "${Name}-installer"
+      Description: !Sub "Installs and cleanly uninstalls ${Chart} on EKS cluster ${Name}"
+      ServiceRole: !GetAtt InstallerBuildRole.Arn
+      TimeoutInMinutes: 60
+      Artifacts:
+        Type: NO_ARTIFACTS
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref InstallerBuildLogGroup
+      VpcConfig:
+        VpcId: !If [CreateVpc, !Ref Vpc, !Ref VpcId]
+        Subnets: !If
+          - UseExistingVpc
+          - !Ref PrivateSubnetIds
+          - - !Ref PrivateSubnet1
+            - !Ref PrivateSubnet2
+        SecurityGroupIds:
+          - !Ref InstallerBuildSecurityGroup
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        PrivilegedMode: false
+        EnvironmentVariables:
+          - Name: CLUSTER_NAME
+            Value: !Ref Cluster
+          - Name: DB_HOST
+            Value: !If
+              - TakeFinalSnapshot
+              - !GetAtt Database.Endpoint.Address
+              - !GetAtt DatabaseNoSnapshot.Endpoint.Address
+          - Name: DB_SECRET_ARN
+            Value: !If
+              - TakeFinalSnapshot
+              - !GetAtt Database.MasterUserSecret.SecretArn
+              - !GetAtt DatabaseNoSnapshot.MasterUserSecret.SecretArn
+          - Name: INSTALLATION_NAME
+            Value: !Ref Name
+          - Name: REGISTRY
+            Value: !Ref Registry
+          - Name: CHART
+            Value: !Ref Chart
+          - Name: NAMESPACE
+            Value: !Ref Namespace
+          - Name: KUBECTL_VERSION
+            Value: v1.35.12
+          - Name: KUBECTL_SHA256
+            Value: 8f92535a14b567adbda5b48f8192105ad42f53027d9b5f9edb869451809917e6
+          - Name: HELM_VERSION
+            Value: v3.22.2
+          - Name: HELM_SHA256
+            Value: ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: |
+          version: 0.2
+          phases:
+            build:
+              commands:
+                - |
+                  set +x
+                  set -euo pipefail
+                  umask 077
+                  AWS_REGION="${AWS_REGION:-${AWS_DEFAULT_REGION}}"
+                  WORKDIR="$(mktemp -d)"
+                  export HELM_REGISTRY_CONFIG="$WORKDIR/registry.json"
+                  CFN_SENT=0
+                  LAST_STEP="initializing"
+
+                  send_cfn() {
+                    local status="$1"
+                    local reason="$2"
+                    python3 - "$status" "$reason" <<'PY'
+                  import json, os, sys, urllib.request
+                  payload = json.dumps({
+                      "Status": sys.argv[1],
+                      "Reason": sys.argv[2][:1024],
+                      "PhysicalResourceId": os.environ["CFN_PHYSICAL_ID"],
+                      "StackId": os.environ["CFN_STACK_ID"],
+                      "RequestId": os.environ["CFN_REQUEST_ID"],
+                      "LogicalResourceId": os.environ["CFN_LOGICAL_ID"],
+                      "Data": {
+                          "ClusterName": os.environ["CLUSTER_NAME"],
+                          "Namespace": os.environ["NAMESPACE"],
+                          "Release": os.environ["CHART"],
+                      },
+                  }).encode("utf-8")
+                  req = urllib.request.Request(
+                      os.environ["CFN_RESPONSE_URL"],
+                      data=payload,
+                      method="PUT",
+                      headers={"content-type": "", "content-length": str(len(payload))},
+                  )
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      resp.read()
+                  PY
+                    CFN_SENT=1
+                  }
+
+                  cleanup_ephemeral() {
+                    if [ -n "${SETUP_CODE_SECRET_ARN:-}" ]; then
+                      aws secretsmanager delete-secret \
+                        --region "$AWS_REGION" \
+                        --secret-id "$SETUP_CODE_SECRET_ARN" \
+                        --force-delete-without-recovery >/dev/null 2>&1 || true
+                      SETUP_CODE_SECRET_ARN=""
+                    fi
+                  }
+
+                  on_exit() {
+                    local rc=$?
+                    cleanup_ephemeral
+                    rm -rf "$WORKDIR"
+                    if [ "$CFN_SENT" -eq 0 ]; then
+                      send_cfn "FAILED" "Installer failed during ${LAST_STEP} (exit ${rc}). See CloudWatch log group /aws/codebuild/${INSTALLATION_NAME}-installer."
+                    fi
+                  }
+                  trap on_exit EXIT
+
+                  install_tools() {
+                    LAST_STEP="downloading and verifying kubectl and helm"
+                    curl -sSfL --retry 5 --retry-all-errors \
+                      "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
+                      -o "$WORKDIR/kubectl"
+                    echo "${KUBECTL_SHA256}  $WORKDIR/kubectl" | sha256sum -c -
+                    chmod 0755 "$WORKDIR/kubectl"
+
+                    curl -sSfL --retry 5 --retry-all-errors \
+                      "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" \
+                      -o "$WORKDIR/helm.tgz"
+                    echo "${HELM_SHA256}  $WORKDIR/helm.tgz" | sha256sum -c -
+                    tar -xzf "$WORKDIR/helm.tgz" -C "$WORKDIR" linux-amd64/helm
+                    mv "$WORKDIR/linux-amd64/helm" "$WORKDIR/helm"
+                    chmod 0755 "$WORKDIR/helm"
+                    export PATH="$WORKDIR:$PATH"
+                  }
+
+                  if [ "$CFN_REQUEST_TYPE" = "Delete" ]; then
+                    LAST_STEP="checking EKS cluster status for delete"
+                    if ! aws eks describe-cluster --region "$AWS_REGION" --name "$CLUSTER_NAME" >/dev/null 2>&1; then
+                      echo "Cluster ${CLUSTER_NAME} is already absent; completing delete."
+                      send_cfn "SUCCESS" "Cluster already absent"
+                      exit 0
+                    fi
+
+                    install_tools
+                    LAST_STEP="configuring kubeconfig for delete"
+                    export KUBECONFIG="$WORKDIR/kubeconfig"
+                    aws eks update-kubeconfig --region "$AWS_REGION" --name "$CLUSTER_NAME" --kubeconfig "$KUBECONFIG"
+
+                    LAST_STEP="uninstalling Helm release"
+                    if helm status "$CHART" -n "$NAMESPACE" >/dev/null 2>&1; then
+                      helm uninstall "$CHART" -n "$NAMESPACE" --wait --timeout 10m
+                    fi
+
+                    LAST_STEP="deleting RabbitMQ PVC and namespaces"
+                    kubectl delete pvc "data-${CHART}-rabbitmq-0" -n "$NAMESPACE" --ignore-not-found=true --wait=true --timeout=5m
+                    kubectl delete namespace db-bootstrap --ignore-not-found=true --wait=true --timeout=5m
+                    kubectl delete namespace "$NAMESPACE" --ignore-not-found=true --wait=true --timeout=5m
+
+                    LAST_STEP="waiting for tagged EBS volumes to delete"
+                    volumes="$(aws ec2 describe-volumes --region "$AWS_REGION" --filters \
+                      "Name=tag:Installation,Values=${INSTALLATION_NAME}" \
+                      "Name=tag:ebs.csi.aws.com/cluster,Values=true" \
+                      --query 'Volumes[].VolumeId' --output text)"
+                    for volume in $volumes; do
+                      if [ -n "$volume" ] && [ "$volume" != "None" ]; then
+                        echo "Waiting for EBS volume ${volume} to reach deleted state"
+                        aws ec2 wait volume-deleted --region "$AWS_REGION" --volume-ids "$volume"
+                      fi
+                    done
+
+                    send_cfn "SUCCESS" "Helm release and EBS volumes removed cleanly"
+                    exit 0
+                  fi
+
+                  # Create path
+                  install_tools
+
+                  LAST_STEP="configuring kubeconfig"
+                  export KUBECONFIG="$WORKDIR/kubeconfig"
+                  aws eks update-kubeconfig --region "$AWS_REGION" --name "$CLUSTER_NAME" --kubeconfig "$KUBECONFIG"
+
+                  LAST_STEP="creating default encrypted gp3 StorageClass"
+                  kubectl annotate sc gp2 storageclass.kubernetes.io/is-default-class- >/dev/null 2>&1 || true
+                  kubectl apply -f - <<EOF
+                  apiVersion: storage.k8s.io/v1
+                  kind: StorageClass
+                  metadata:
+                    name: gp3
+                    annotations:
+                      storageclass.kubernetes.io/is-default-class: "true"
+                  provisioner: ebs.csi.aws.com
+                  volumeBindingMode: WaitForFirstConsumer
+                  reclaimPolicy: Delete
+                  parameters:
+                    type: gp3
+                    encrypted: "true"
+                    tagSpecification_1: "Installation=${INSTALLATION_NAME}"
+                  EOF
+
+                  LAST_STEP="downloading regional RDS CA bundle"
+                  curl -sSfL --retry 5 --retry-all-errors \
+                    "https://truststore.pki.rds.amazonaws.com/${AWS_REGION}/${AWS_REGION}-bundle.pem" \
+                    -o "$WORKDIR/rds-ca.pem"
+
+                  LAST_STEP="preparing PostgreSQL credentials and namespaces"
+                  aws secretsmanager get-secret-value \
+                    --region "$AWS_REGION" \
+                    --secret-id "$DB_SECRET_ARN" \
+                    --query SecretString --output text \
+                    | python3 -c 'import json,sys; sys.stdout.write(json.load(sys.stdin)["password"])' \
+                    > "$WORKDIR/admin-pw"
+                  python3 -c 'import secrets,string,sys; a=string.ascii_letters+string.digits; sys.stdout.write("".join(secrets.choice(a) for _ in range(32)))' \
+                    > "$WORKDIR/app-pw"
+
+                  kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+                  kubectl create namespace db-bootstrap --dry-run=client -o yaml | kubectl apply -f -
+
+                  python3 - "$WORKDIR/app-pw" "$NAMESPACE" <<'PY' | kubectl apply -f -
+                  import json, sys
+                  pw = open(sys.argv[1], "r", encoding="utf-8").read()
+                  print(json.dumps({
+                      "apiVersion": "v1",
+                      "kind": "Secret",
+                      "metadata": {"name": "acme-postgres", "namespace": sys.argv[2]},
+                      "type": "Opaque",
+                      "stringData": {"password": pw},
+                  }))
+                  PY
+
+                  python3 - "$WORKDIR/admin-pw" "$WORKDIR/app-pw" <<'PY' | kubectl apply -f -
+                  import json, sys
+                  admin_pw = open(sys.argv[1], "r", encoding="utf-8").read()
+                  app_pw = open(sys.argv[2], "r", encoding="utf-8").read()
+                  print(json.dumps({
+                      "apiVersion": "v1",
+                      "kind": "Secret",
+                      "metadata": {"name": "postgres", "namespace": "db-bootstrap"},
+                      "type": "Opaque",
+                      "stringData": {"PGPASSWORD": admin_pw, "APP_PASSWORD": app_pw},
+                  }))
+                  PY
+
+                  LAST_STEP="running prepare-postgres Job"
+                  kubectl -n db-bootstrap delete job prepare-postgres --ignore-not-found=true --wait=true
+                  python3 - "$DB_HOST" "$WORKDIR/rds-ca.pem" <<'PY' | kubectl apply -f -
+                  import json, sys
+                  db_host = sys.argv[1]
+                  rds_ca = open(sys.argv[2], "r", encoding="utf-8").read()
+                  script = "\n".join([
+                      "export PGUSER=acme_admin PGDATABASE=acme PGSSLMODE=verify-full PGSSLROOTCERT=/tmp/ca.pem",
+                      "printf '%s\\n' \"$RDS_CA\" > \"$PGSSLROOTCERT\"",
+                      "psql -X -v ON_ERROR_STOP=1 <<'SQL'",
+                      "CREATE EXTENSION IF NOT EXISTS vector;",
+                      "SELECT 'CREATE ROLE acme LOGIN' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'acme')",
+                      "\\gexec",
+                      "GRANT USAGE, CREATE ON SCHEMA public TO acme;",
+                      "SQL",
+                      "printf '%s\\n' \"$APP_PASSWORD\" \"$APP_PASSWORD\" | psql -X -v ON_ERROR_STOP=1 -c '\\password acme'",
+                  ])
+                  job = {
+                      "apiVersion": "batch/v1",
+                      "kind": "Job",
+                      "metadata": {"name": "prepare-postgres", "namespace": "db-bootstrap"},
+                      "spec": {
+                          "backoffLimit": 3,
+                          "template": {
+                              "spec": {
+                                  "automountServiceAccountToken": False,
+                                  "restartPolicy": "Never",
+                                  "containers": [{
+                                      "name": "psql",
+                                      "image": "postgres:16-alpine",
+                                      "command": ["sh", "-ec", script],
+                                      "envFrom": [{"secretRef": {"name": "postgres"}}],
+                                      "env": [
+                                          {"name": "PGHOST", "value": db_host},
+                                          {"name": "RDS_CA", "value": rds_ca},
+                                      ],
+                                      "securityContext": {
+                                          "runAsUser": 70,
+                                          "runAsNonRoot": True,
+                                          "allowPrivilegeEscalation": False,
+                                          "capabilities": {"drop": ["ALL"]},
+                                      },
+                                  }],
+                              },
+                          },
+                      },
+                  }
+                  print(json.dumps(job))
+                  PY
+
+                  for _ in $(seq 1 120); do
+                    if kubectl -n db-bootstrap get job prepare-postgres -o jsonpath='{.status.conditions[?(@.type=="Complete")].status}' | grep -q '^True$'; then
+                      break
+                    fi
+                    if kubectl -n db-bootstrap get job prepare-postgres -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' | grep -q '^True$'; then
+                      kubectl -n db-bootstrap logs job/prepare-postgres --tail=50 || true
+                      exit 1
+                    fi
+                    sleep 5
+                  done
+                  kubectl -n db-bootstrap get job prepare-postgres -o jsonpath='{.status.conditions[?(@.type=="Complete")].status}' | grep -q '^True$'
+
+                  LAST_STEP="removing db-bootstrap namespace"
+                  kubectl delete namespace db-bootstrap --ignore-not-found=true --wait=true --timeout=5m
+
+                  LAST_STEP="pre-creating RabbitMQ PVC on gp3"
+                  kubectl apply -f - <<EOF
+                  apiVersion: v1
+                  kind: PersistentVolumeClaim
+                  metadata:
+                    name: data-${CHART}-rabbitmq-0
+                    namespace: ${NAMESPACE}
+                  spec:
+                    accessModes:
+                      - ReadWriteOnce
+                    storageClassName: gp3
+                    resources:
+                      requests:
+                        storage: 1Gi
+                  EOF
+
+                  LAST_STEP="logging into chart registry and installing Helm release"
+                  aws secretsmanager get-secret-value \
+                    --region "$AWS_REGION" \
+                    --secret-id "$SETUP_CODE_SECRET_ARN" \
+                    --query SecretString --output text > "$WORKDIR/setup-code"
+
+                  REGISTRY_HOST="${REGISTRY%%/*}"
+                  helm registry login "$REGISTRY_HOST" --username setup --password-stdin < "$WORKDIR/setup-code"
+
+                  python3 - "$WORKDIR/rds-ca.pem" "$DB_HOST" "$CHART" "$WORKDIR/setup-code" "$WORKDIR/values.yaml" <<'PY'
+                  import json, sys
+                  ca = open(sys.argv[1], "r", encoding="utf-8").read()
+                  db_host, chart = sys.argv[2], sys.argv[3]
+                  code = open(sys.argv[4], "r", encoding="utf-8").read().strip()
+                  values = {
+                      "global": {"caBundle": ca},
+                      "postgres": {
+                          "external": {
+                              "host": db_host,
+                              "database": "acme",
+                              "user": "acme",
+                              "sslmode": "verify-full",
+                          },
+                          "existingSecret": "acme-postgres",
+                      },
+                      f"{chart}-operator": {
+                          "identityProof": {"enabled": True},
+                          "enrollment": {"code": code},
+                      },
+                  }
+                  with open(sys.argv[5], "w", encoding="utf-8") as fh:
+                      json.dump(values, fh)
+                  PY
+                  chmod 0600 "$WORKDIR/values.yaml"
+
+                  helm upgrade --install "$CHART" "oci://${REGISTRY}/charts/${CHART}" \
+                    --namespace "$NAMESPACE" \
+                    --values "$WORKDIR/values.yaml" \
+                    --wait --timeout 20m
+
+                  cleanup_ephemeral
+                  send_cfn "SUCCESS" "Installed ${CHART} in namespace ${NAMESPACE}"
+      Tags:
+        - Key: Installation
+          Value: !Ref Name
+
+  InstallerLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${IamNamePrefix}${Name}-cfn-fn"
+      Path: !Ref IamRolePath
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref IamPermissionsBoundary, !Ref "AWS::NoValue"]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InstallerLambdaScopedAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !GetAtt InstallerLambdaLogGroup.Arn
+                  - !Sub "${InstallerLambdaLogGroup.Arn}:*"
+              - Sid: StartInstallerBuild
+                Effect: Allow
+                Action:
+                  - codebuild:StartBuild
+                Resource: !GetAtt InstallerProject.Arn
+              - Sid: EphemeralSetupCodeSecret
+                Effect: Allow
+                Action:
+                  - secretsmanager:CreateSecret
+                  - secretsmanager:DeleteSecret
+                  - secretsmanager:TagResource
+                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${Name}-setup-*"
+      Tags:
+        - Key: Installation
+          Value: !Ref Name
+
+  InstallerFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: InstallerLambdaLogGroup
+    Properties:
+      FunctionName: !Sub "${Name}-installer"
+      Description: !Sub "Dispatches ${Name} Helm install/uninstall to CodeBuild; Update is a no-op."
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt InstallerLambdaRole.Arn
+      Timeout: 60
+      MemorySize: 128
+      Code:
+        ZipFile: |
+          import json
+          import re
+          import secrets
+          import urllib.request
+          import boto3
+
+          def _send(event, physical_id, status, reason, data=None):
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": reason[:1024],
+                  "PhysicalResourceId": physical_id,
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": data or {},
+              }).encode("utf-8")
+              req = urllib.request.Request(
+                  event["ResponseURL"],
+                  data=body,
+                  method="PUT",
+                  headers={"content-type": "", "content-length": str(len(body))},
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  resp.read()
+
+          def _scrub(msg, secret):
+              text = str(msg)
+              if secret:
+                  text = text.replace(secret, "[REDACTED]")
+              return text
+
+          def handler(event, _context):
+              props = event.get("ResourceProperties", {})
+              req_type = event["RequestType"]
+              name = props["InstallationName"]
+              chart = props["Chart"]
+              namespace = props["Namespace"]
+              project = props["ProjectName"]
+              setup_code = props.get("SetupCode", "")
+              physical_id = event.get("PhysicalResourceId") or f"alien-helm-{name}-{namespace}-{chart}"
+
+              if req_type == "Update":
+                  # From install onward, the operator owns Helm chart upgrades.
+                  _send(event, physical_id, "SUCCESS", "Operator owns Helm upgrades; no-op on stack update", {
+                      "Action": "NoOpUpdate",
+                      "Release": chart,
+                      "Namespace": namespace,
+                  })
+                  return
+
+              env = [
+                  {"name": "CFN_REQUEST_TYPE", "value": req_type, "type": "PLAINTEXT"},
+                  {"name": "CFN_RESPONSE_URL", "value": event["ResponseURL"], "type": "PLAINTEXT"},
+                  {"name": "CFN_STACK_ID", "value": event["StackId"], "type": "PLAINTEXT"},
+                  {"name": "CFN_REQUEST_ID", "value": event["RequestId"], "type": "PLAINTEXT"},
+                  {"name": "CFN_LOGICAL_ID", "value": event["LogicalResourceId"], "type": "PLAINTEXT"},
+                  {"name": "CFN_PHYSICAL_ID", "value": physical_id, "type": "PLAINTEXT"},
+              ]
+              secret_arn = None
+              sm = None
+              try:
+                  if req_type == "Create":
+                      sm = boto3.client("secretsmanager")
+                      req_short = re.sub(r"[^A-Za-z0-9-]", "", event["RequestId"])[:12]
+                      secret_name = f"{name}-setup-{req_short}-{secrets.token_hex(4)}"
+                      res = sm.create_secret(
+                          Name=secret_name,
+                          SecretString=setup_code,
+                          Tags=[{"Key": "Installation", "Value": name}],
+                      )
+                      secret_arn = res["ARN"]
+                      env.append({"name": "SETUP_CODE_SECRET_ARN", "value": secret_arn, "type": "PLAINTEXT"})
+                  cb = boto3.client("codebuild")
+                  cb.start_build(projectName=project, environmentVariablesOverride=env)
+              except Exception as exc:
+                  if secret_arn and sm is not None:
+                      try:
+                          sm.delete_secret(SecretId=secret_arn, ForceDeleteWithoutRecovery=True)
+                      except Exception:
+                          pass
+                  err_code = getattr(exc, "response", {}).get("Error", {}).get("Code")
+                  if req_type == "Delete" and err_code == "ResourceNotFoundException":
+                      _send(event, physical_id, "SUCCESS", "Installer project already absent")
+                      return
+                  _send(event, physical_id, "FAILED", _scrub(f"Installer dispatch failed: {exc}", setup_code))
+      Tags:
+        - Key: Installation
+          Value: !Ref Name
+
+  Installer:
+    Type: Custom::AlienHelmInstall
+    DependsOn:
+      - NodeGroup
+      - VpcCniAddon
+      - KubeProxyAddon
+      - CoreDnsAddon
+      - PodIdentityAgentAddon
+      - EbsCsiPodIdentity
+      - EbsCsiAddon
+      - InstallerAccessEntry
+      - ClusterApiFromInstaller
+    Properties:
+      ServiceToken: !GetAtt InstallerFunction.Arn
+      ProjectName: !Ref InstallerProject
+      InstallationName: !Ref Name
+      Chart: !Ref Chart
+      Namespace: !Ref Namespace
+      SetupCode: !Ref SetupCode
+      # Ensure VPC NAT and routes remain intact throughout Create and Delete.
+      PrivateRouteReady: !If [CreateVpc, !Ref PrivateDefaultRoute, "existing-vpc"]
+      PublicRouteReady: !If [CreateVpc, !Ref PublicDefaultRoute, "existing-vpc"]
+      PrivateSubnet1AssocReady: !If [CreateVpc, !Ref PrivateSubnet1RouteTableAssociation, "existing-vpc"]
+      PrivateSubnet2AssocReady: !If [CreateVpc, !Ref PrivateSubnet2RouteTableAssociation, "existing-vpc"]
+
+Outputs:
+  ClusterName:
+    Description: Name of the created EKS cluster.
+    Value: !Ref Cluster
+
+  ClusterEndpoint:
+    Description: Kubernetes API endpoint of the EKS cluster.
+    Value: !GetAtt Cluster.Endpoint
+
+  DatabaseEndpoint:
+    Description: Private RDS PostgreSQL 16 endpoint address.
+    Value: !If
+      - TakeFinalSnapshot
+      - !GetAtt Database.Endpoint.Address
+      - !GetAtt DatabaseNoSnapshot.Endpoint.Address
+
+  Namespace:
+    Description: Kubernetes namespace holding the Helm release.
+    Value: !Ref Namespace
+
+  KubeconfigCommand:
+    Description: AWS CLI command to configure kubectl for this cluster.
+    Value: !Sub "aws eks update-kubeconfig --region ${AWS::Region} --name ${Cluster}"
+
+  InstallSummary:
+    Description: Summary of the installation and local access command.
+    Value: !Sub >-
+      Installed ${Chart} in namespace ${Namespace} on EKS cluster ${Cluster}
+      with private RDS PostgreSQL 16. Verify pods with: kubectl get pods -n
+      ${Namespace} and open the web UI with: kubectl -n ${Namespace}
+      port-forward service/${Chart}-web 8080:80
