@@ -160,14 +160,18 @@ impl ComputeClusterMutation {
 }
 
 /// The inputs known to turn on a gated daemon or container, so the capacity check counts what
-/// they run on every machine. They resolve as the deployment does after the mutations: the
-/// provided value, else the input's boolean default. A gate that resolves off, or not at all,
-/// is left out; a gate a recorded setup answer turned off was already removed from `stack`.
+/// they run on every machine. They resolve with the precedence the deployment applies after the
+/// mutations ([`alien_core::live_gate_resolves_true`]): the provided value, else the recorded setup
+/// answer while the input still gates a setup-created resource, else the input's boolean default.
+/// `stack` has had its recorded declines stripped already, so a setup-created gated resource still
+/// in it stands for a recorded "yes", read as the preflight runner reads it. A gate that resolves
+/// off, or not at all, is left out.
 fn enabled_workload_gates(
     stack: &Stack,
     config: &DeploymentConfig,
     platform: Platform,
 ) -> HashSet<String> {
+    let (answers, still_frozen_gating) = alien_core::surviving_frozen_gate_answers(stack);
     stack
         .resources
         .iter()
@@ -177,14 +181,16 @@ fn enabled_workload_gates(
         })
         .filter_map(|(id, entry)| {
             let input_id = entry.enabled_when.as_deref()?;
-            alien_core::gate_resolves_true(
+            alien_core::live_gate_resolves_true(
                 &stack.inputs,
                 input_id,
                 &config.input_values,
+                &answers,
+                &still_frozen_gating,
                 id,
                 platform,
             )
-            .is_ok_and(|enabled| enabled)
+            .is_ok_and(|(enabled, _source)| enabled)
             .then(|| input_id.to_string())
         })
         .collect()
@@ -1898,6 +1904,34 @@ mod tests {
             )
             .await
             .expect("an 8 vCPU machine holds the agent and the worker");
+    }
+
+    /// A recorded setup "yes" outranks a `false` default while the input still gates a
+    /// setup-created resource: the deployment keeps the worker when an update omits the input,
+    /// so the capacity check counts it too. The frozen strip has already removed the bucket of
+    /// a recorded "no", so the bucket being in the stack is that "yes".
+    #[tokio::test]
+    async fn a_recorded_setup_yes_counts_the_gated_container_when_the_update_omits_the_input() {
+        let mut stack = gated_worker_stack(Some(false));
+        let mut objects = Stack::new("objects".to_string())
+            .add(
+                alien_core::Storage::new("objects".to_string()).build(),
+                ResourceLifecycle::Frozen,
+            )
+            .build()
+            .resources["objects"]
+            .clone();
+        objects.enabled_when = Some("workerEnabled".into());
+        stack.resources.insert("objects".to_string(), objects);
+        let error = ComputeClusterMutation
+            .mutate(
+                stack,
+                &StackState::new(Platform::Aws),
+                &deployment_config_with_compute_pool("m7i.xlarge", 2, 2),
+            )
+            .await
+            .expect_err("the recorded yes keeps the worker next to the agent");
+        assert!(error.to_string().contains(GATED_WORKER_REFUSAL), "{error}");
     }
 
     #[tokio::test]
