@@ -1,0 +1,6 @@
+*.tfvars
+*.tfvars.json
+*.tfplan
+.terraform/
+*.tfstate
+*.tfstate.*

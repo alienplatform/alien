@@ -24,6 +24,12 @@ variable "setup_code" {
   sensitive   = true
 }
 
+variable "identity_proof" {
+  description = "Enable operator identity proof when the setup command requests it."
+  type        = bool
+  default     = false
+}
+
 variable "log_level" {
   description = "Acme API log level."
   type        = string
