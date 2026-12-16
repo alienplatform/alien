@@ -1,0 +1,613 @@
+//! A pool whose machines run a daemon next to a container replica, through setup registration.
+//! On 2 x m7g.xlarge the 2 vCPU agent and the 2 vCPU worker do not fit on one machine (3.50 vCPU
+//! after the system reserve).
+
+use super::*;
+use alien_core::import::ImportContext;
+use alien_core::{
+    emits_package_scaffolding, ClientConfig, ComputeCluster, Container, ContainerCode, Daemon,
+    DaemonCode, DeploymentConfig, EnvironmentVariablesSnapshot, ExternalBindings,
+    InitialSetupAuthority, Resource, ResourceSpec, SetupManagement, SetupTarget,
+    StackInputDefinition,
+};
+use alien_preflights::runner::PreflightRunner;
+
+const REFUSAL: &str = "Pool 'general' needs 4.00 vCPU and 3.0 GiB on each machine (daemons 'agent': 2.00 vCPU, 1.0 GiB; largest container replica 'worker': 2.00 vCPU, 2.0 GiB) but machine type m7g.xlarge has 3.50 vCPU";
+
+/// Records a delivered resource with the config registration prepared, as the cluster importer
+/// does: a re-import replaces the recorded config and keeps the controller's progress.
+struct RecordsPreparedConfig;
+
+impl alien_core::import::ResourceImporter for RecordsPreparedConfig {
+    type ImportData = serde_json::Value;
+
+    fn import(
+        &self,
+        _: serde_json::Value,
+        ctx: &ImportContext<'_>,
+    ) -> alien_core::Result<StackResourceState> {
+        let mut state = StackResourceState::new_pending(
+            ctx.resource.config.resource_type().to_string(),
+            ctx.resource.config.clone(),
+            Some(ctx.resource.lifecycle),
+            ctx.resource.dependencies.clone(),
+        );
+        state.status = ResourceStatus::Provisioning;
+        Ok(state)
+    }
+
+    fn merge_reimport(
+        &self,
+        mut existing: StackResourceState,
+        imported: StackResourceState,
+        _: &ImportContext<'_>,
+    ) -> alien_core::Result<StackResourceState> {
+        existing.config = imported.config;
+        Ok(existing)
+    }
+}
+
+fn importers(registry: &mut alien_infra::ImporterRegistry) {
+    for resource_type in [
+        ComputeCluster::RESOURCE_TYPE,
+        Network::RESOURCE_TYPE,
+        ServiceAccount::RESOURCE_TYPE,
+        Storage::RESOURCE_TYPE,
+        RemoteStackManagement::RESOURCE_TYPE,
+        alien_core::Vault::RESOURCE_TYPE,
+    ] {
+        registry.register(resource_type, Platform::Aws, RecordsPreparedConfig);
+    }
+}
+
+fn release(agent_cpu: &str) -> Stack {
+    let spec = |value: &str| ResourceSpec {
+        min: value.to_string(),
+        desired: value.to_string(),
+    };
+    let agent = Daemon::new("agent".to_string())
+        .code(DaemonCode::Image {
+            image: "agent:1".to_string(),
+        })
+        .cpu(spec(agent_cpu))
+        .memory(spec("1Gi"))
+        .cluster("compute".to_string())
+        .permissions("agent".to_string())
+        .build();
+    let mut worker = Container::new("worker".to_string())
+        .code(ContainerCode::Image {
+            image: "worker:1".to_string(),
+        })
+        .cpu(spec("2"))
+        .memory(spec("2Gi"))
+        .permissions("worker".to_string())
+        .build();
+    worker.replicas = Some(1);
+    Stack::new("imported".to_string())
+        .permission("agent", PermissionProfile::new())
+        .permission("worker", PermissionProfile::new())
+        .add(
+            ComputeCluster::new("compute".to_string()).build(),
+            ResourceLifecycle::Frozen,
+        )
+        .add(agent, ResourceLifecycle::Live)
+        .add(worker, ResourceLifecycle::Live)
+        .build()
+}
+
+/// [`release`] with the worker behind the deployer input `workerEnabled`.
+fn gated_release(default: bool) -> Stack {
+    let mut stack = release("2");
+    stack.resources.get_mut("worker").unwrap().enabled_when = Some("workerEnabled".into());
+    stack.inputs.push(StackInputDefinition::deployer_boolean(
+        "workerEnabled",
+        "Worker",
+        "Run the worker",
+        Some(default),
+    ));
+    stack
+}
+
+fn settings(management: SetupManagement, machine: Option<&str>) -> StackSettings {
+    StackSettings {
+        setup_management: management,
+        compute: Some(ComputeSettings {
+            containers: Default::default(),
+            pools: HashMap::from([(
+                "general".to_string(),
+                ComputePoolSelection::Fixed {
+                    machines: 2,
+                    machine: machine.map(str::to_string),
+                    failure_domains: None,
+                    data_disk_gib: None,
+                },
+            )]),
+        }),
+        ..StackSettings::default()
+    }
+}
+
+fn config(request: &StackImportRequest) -> DeploymentConfig {
+    DeploymentConfig::builder()
+        .deployment_name(request.deployment_name.clone())
+        .stack_settings(request.stack_settings.clone())
+        .maybe_management_config(request.management_config.clone())
+        .input_values(request.input_values.clone())
+        .environment_variables(EnvironmentVariablesSnapshot {
+            variables: Vec::new(),
+            hash: String::new(),
+            created_at: "2024-01-01T00:00:00Z".to_string(),
+        })
+        .allow_frozen_changes(false)
+        .external_bindings(ExternalBindings::default())
+        .compute_backend(alien_core::ComputeBackend::Horizon(
+            alien_core::HorizonConfig {
+                url: "https://containers.example.invalid".into(),
+                horizon_machine_image: None,
+                clusters: Default::default(),
+            },
+        ))
+        .build()
+}
+
+/// A registration of the setup resources `release` installs. The agent does not decide which
+/// those are, so they are derived with a small one that fits on every machine.
+async fn registration(release_id: Option<String>, settings: StackSettings) -> StackImportRequest {
+    registration_with(release_id, settings, release("0.1")).await
+}
+
+async fn registration_with(
+    release_id: Option<String>,
+    settings: StackSettings,
+    stack: Stack,
+) -> StackImportRequest {
+    let mut request = aws_s3_import_request("acme-prod", "us-east-1", "unused", "unused");
+    request.release_id = release_id;
+    request.stack_settings = settings;
+    let prepared = PreflightRunner::new()
+        .apply_mutations(stack, &StackState::new(Platform::Aws), &config(&request))
+        .await
+        .expect("the setup prepares");
+    request.resources = prepared
+        .resources()
+        .filter(|(_, entry)| {
+            emits_package_scaffolding(
+                entry,
+                request.stack_settings.setup_management,
+                SetupTarget::new(Platform::Aws, None),
+            )
+        })
+        .map(|(id, entry)| ImportedResource {
+            id: id.clone(),
+            resource_type: entry.config.resource_type(),
+            import_data: serde_json::json!({}),
+        })
+        .collect();
+    request
+}
+
+async fn fixture(stack: Stack) -> Fixture {
+    let mut fixture = make_fixture(Some(stack)).await;
+    fixture.state.host_registrations = alien_infra::HostRegistrations {
+        importers,
+        ..alien_infra::HostRegistrations::NONE
+    };
+    fixture
+}
+
+async fn publish(fixture: &Fixture, stack: Stack) -> String {
+    fixture
+        .state
+        .release_store
+        .create_release(
+            &alien_manager::auth::Subject::system(),
+            CreateReleaseParams {
+                project_id: "default".to_string(),
+                stacks: HashMap::from([(Platform::Aws, stack)]),
+                git_commit_sha: None,
+                git_commit_ref: None,
+                git_commit_message: None,
+                signed_stacks: Default::default(),
+                setup_templates: Default::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .id
+}
+
+async fn register(
+    fixture: &Fixture,
+    request: &StackImportRequest,
+) -> (StatusCode, serde_json::Value) {
+    post_import(fixture, Some(&fixture.dg_token), request).await
+}
+
+fn machine_in(resource: &Resource) -> String {
+    resource
+        .downcast_ref::<ComputeCluster>()
+        .unwrap()
+        .capacity_groups
+        .iter()
+        .find(|group| group.group_id == "general")
+        .and_then(|group| group.instance_type.clone())
+        .expect("the pool has a machine")
+}
+
+/// The machine the deployment's recorded state has for the pool.
+async fn recorded_machine(fixture: &Fixture, id: &str) -> String {
+    let state = stored(fixture, id).await.stack_state.unwrap();
+    machine_in(&state.resources["compute"].config)
+}
+
+/// Runs the deployment on `stack` with everything its setup prepared, the agent in
+/// `agent_status`.
+async fn run(
+    fixture: &Fixture,
+    id: &str,
+    stack: Stack,
+    release_id: &str,
+    agent_status: ResourceStatus,
+) {
+    let record = stored(fixture, id).await;
+    let mut metadata = record.runtime_metadata.unwrap();
+    let prepared = metadata.prepared_stack.as_mut().unwrap();
+    let agent = |stack: &mut Stack| -> Daemon {
+        let entry = stack.resources.get_mut("agent").unwrap();
+        entry.config.downcast_mut::<Daemon>().unwrap().clone()
+    };
+    let cpu = agent(&mut stack.clone()).cpu;
+    let mut running = agent(prepared);
+    running.cpu = cpu;
+    prepared.resources.get_mut("agent").unwrap().config = Resource::new(running);
+    let mut state = record.stack_state.unwrap();
+    for (resource_id, entry) in &prepared.resources {
+        let mut resource = StackResourceState::new_pending(
+            entry.config.resource_type().to_string(),
+            entry.config.clone(),
+            Some(entry.lifecycle),
+            entry.dependencies.clone(),
+        );
+        resource.status = if resource_id == "agent" {
+            agent_status
+        } else {
+            ResourceStatus::Running
+        };
+        resource.internal_state = Some(serde_json::json!({ "state": "ready" }));
+        state.resources.insert(resource_id.clone(), resource);
+    }
+    fixture
+        .deployment_store
+        .reconcile(
+            &alien_manager::auth::Subject::system(),
+            ReconcileData {
+                deployment_id: id.to_string(),
+                session: "test-reconcile".to_string(),
+                execution_claim: None,
+                state: DeploymentState {
+                    status: DeploymentStatus::Running,
+                    platform: Platform::Aws,
+                    current_release: Some(ReleaseInfo {
+                        release_id: Some(release_id.to_string()),
+                        version: None,
+                        description: None,
+                        stack,
+                        signed: None,
+                        signer_lists: Vec::new(),
+                    }),
+                    target_release: None,
+                    stack_state: Some(state),
+                    error: None,
+                    environment_info: record.environment_info,
+                    runtime_metadata: Some(metadata),
+                    retry_requested: false,
+                    protocol_version: record.deployment_protocol_version,
+                },
+                update_heartbeat: false,
+                suggested_delay_ms: None,
+                heartbeats: vec![],
+                observed_inventory_batches: vec![],
+                capabilities: vec![],
+                operator_version: None,
+                operations_report: None,
+            },
+        )
+        .await
+        .expect("the deployment runs");
+}
+
+/// The approved reservation that an ongoing-management registration completes.
+async fn reserve(fixture: &Fixture, request: &StackImportRequest) {
+    fixture
+        .deployment_store
+        .create_with_state(
+            &alien_manager::auth::Subject::system(),
+            CreateImportedDeploymentParams {
+                name: request.deployment_name.clone(),
+                deployment_group_id: fixture.deployment_group_id.clone(),
+                platform: Platform::Aws,
+                deployment_protocol_version: alien_core::CURRENT_DEPLOYMENT_PROTOCOL_VERSION,
+                base_platform: None,
+                stack_settings: request.stack_settings.clone(),
+                stack_state: StackState::new(Platform::Aws),
+                environment_info: None,
+                runtime_metadata: RuntimeMetadata::default(),
+                status: "pending".into(),
+                current_release_id: None,
+                desired_release_id: None,
+                import_source: Some(ImportSourceKind::CloudFormation),
+                setup_metadata: Some(serde_json::json!({
+                    "setupReservation": { "releaseId": request.release_id }
+                })),
+                setup_target: request.setup_target.clone(),
+                setup_fingerprint: request.setup_fingerprint.clone(),
+                setup_fingerprint_version: request.setup_fingerprint_version,
+                deployment_token: None,
+                management_config: None,
+                input_values: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// An install that runs the 2 vCPU agent and the 2 vCPU worker on 2 x m7g.xlarge, with the
+/// registration that runs its setup again. It was set up with a smaller agent, which fits.
+async fn short_install(
+    management: SetupManagement,
+    machine: Option<&str>,
+    agent_status: ResourceStatus,
+) -> (Fixture, String, StackImportRequest) {
+    let fixture = fixture(release("0.1")).await;
+    let mut request = registration(fixture.release_id.clone(), settings(management, machine)).await;
+    if management == SetupManagement::Automatic {
+        reserve(&fixture, &request).await;
+    }
+    let (status, json) = register(&fixture, &request).await;
+    assert!(status.is_success(), "{json:#}");
+    let id = serde_json::from_value::<StackImportResponse>(json)
+        .unwrap()
+        .deployment_id;
+    let running = publish(&fixture, release("2")).await;
+    fixture
+        .deployment_store
+        .set_deployment_desired_release(&alien_manager::auth::Subject::system(), &id, &running)
+        .await
+        .unwrap();
+    run(&fixture, &id, release("2"), &running, agent_status).await;
+    assert_eq!(recorded_machine(&fixture, &id).await, "m7g.xlarge");
+    request.release_id = Some(running);
+    (fixture, id, request)
+}
+
+/// Plans the waiting update as the deployment does, from the record registration left.
+async fn plan_update(
+    fixture: &Fixture,
+    id: &str,
+    stack: Stack,
+    request: &StackImportRequest,
+) -> Result<(Stack, bool), String> {
+    let record = stored(fixture, id).await;
+    let metadata = record.runtime_metadata.unwrap();
+    PreflightRunner::new()
+        .run_deployment_time_preflights(
+            stack,
+            &record.stack_state.unwrap(),
+            &config(request),
+            &ClientConfig::Local {
+                state_directory: "/unused".into(),
+            },
+            metadata.prepared_stack.as_ref(),
+            metadata.setup_update_authorization.as_ref(),
+            Some(InitialSetupAuthority::ImportedHandoff),
+        )
+        .await
+        .map(|(stack, _, authorized)| (stack, authorized))
+        .map_err(|error| format!("{error:?}"))
+}
+
+#[tokio::test]
+async fn setup_run_again_on_a_chosen_machine_without_daemon_room_is_accepted() {
+    let (fixture, id, request) = short_install(
+        SetupManagement::Manual,
+        Some("m7g.xlarge"),
+        ResourceStatus::Running,
+    )
+    .await;
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::OK, "{json:#}");
+    assert_eq!(recorded_machine(&fixture, &id).await, "m7g.xlarge");
+}
+
+/// The agent never came up, so a release on this pool is refused. Setup run again with the same
+/// choices is not where that is reported.
+#[tokio::test]
+async fn setup_run_again_is_accepted_while_the_agent_is_not_running() {
+    let (fixture, id, request) = short_install(
+        SetupManagement::Manual,
+        Some("m7g.xlarge"),
+        ResourceStatus::ProvisionFailed,
+    )
+    .await;
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::OK, "{json:#}");
+    assert_eq!(recorded_machine(&fixture, &id).await, "m7g.xlarge");
+}
+
+#[tokio::test]
+async fn setup_run_again_keeps_the_machines_of_an_automatic_pool() {
+    let (fixture, id, request) =
+        short_install(SetupManagement::Manual, None, ResourceStatus::Running).await;
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::OK, "{json:#}");
+    assert_eq!(recorded_machine(&fixture, &id).await, "m7g.xlarge");
+}
+
+/// A release with a new setup-created bucket needs setup's authorization. Setup registers it,
+/// and the deployment plans the stack that was authorized, on the machines it has.
+async fn assert_takes_a_setup_update(management: SetupManagement) {
+    let (fixture, id, _) = short_install(management, None, ResourceStatus::Running).await;
+    let next = release("2").add_extra_storage("extras");
+    let next_id = publish(&fixture, next.clone()).await;
+    let mut update = registration_with(
+        Some(next_id),
+        settings(management, None),
+        release("0.1").add_extra_storage("extras"),
+    )
+    .await;
+    update.setup_fingerprint = "updated".to_string();
+    let (status, json) = register(&fixture, &update).await;
+    assert_eq!(status, StatusCode::OK, "{json:#}");
+    let (planned, authorized) = plan_update(&fixture, &id, next, &update)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(authorized);
+    assert_eq!(
+        machine_in(&planned.resources["compute"].config),
+        "m7g.xlarge"
+    );
+}
+
+#[tokio::test]
+async fn an_automatic_pool_setup_owns_takes_a_setup_update_on_the_machines_it_has() {
+    assert_takes_a_setup_update(SetupManagement::Manual).await;
+}
+
+#[tokio::test]
+async fn an_automatic_pool_the_manager_owns_takes_a_setup_update_on_the_machines_it_has() {
+    assert_takes_a_setup_update(SetupManagement::Automatic).await;
+}
+
+/// Terraform sends the answer as a boolean, a CloudFormation parameter as text.
+#[tokio::test]
+async fn a_worker_the_deployer_turned_off_does_not_count_at_registration() {
+    for answer in [serde_json::json!(false), serde_json::json!("false")] {
+        let fixture = fixture(gated_release(true)).await;
+        let mut request = registration(
+            fixture.release_id.clone(),
+            settings(SetupManagement::Manual, Some("m7g.xlarge")),
+        )
+        .await;
+        request
+            .input_values
+            .insert("workerEnabled".into(), answer.clone());
+        let (status, json) = register(&fixture, &request).await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}: {json:#}");
+    }
+}
+
+/// The deployer fixes a short pool by running setup again with a bigger machine.
+#[tokio::test]
+async fn setup_run_again_with_a_machine_that_fits_is_accepted() {
+    let (fixture, id, mut request) = short_install(
+        SetupManagement::Manual,
+        Some("m7g.xlarge"),
+        ResourceStatus::ProvisionFailed,
+    )
+    .await;
+    request.stack_settings = settings(SetupManagement::Manual, Some("m7g.2xlarge"));
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::OK, "{json:#}");
+    assert_eq!(recorded_machine(&fixture, &id).await, "m7g.2xlarge");
+}
+
+#[tokio::test]
+async fn a_new_install_on_a_machine_without_daemon_room_is_refused() {
+    let fixture = fixture(release("2")).await;
+    let request = registration(
+        fixture.release_id.clone(),
+        settings(SetupManagement::Manual, Some("m7g.xlarge")),
+    )
+    .await;
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json:#}");
+    assert!(json.to_string().contains(REFUSAL), "{json:#}");
+}
+
+/// The release leaves the worker off; the deployer turned it on.
+#[tokio::test]
+async fn a_worker_the_deployer_turned_on_counts_at_registration() {
+    let fixture = fixture(gated_release(false)).await;
+    let mut request = registration(
+        fixture.release_id.clone(),
+        settings(SetupManagement::Manual, Some("m7g.xlarge")),
+    )
+    .await;
+    request
+        .input_values
+        .insert("workerEnabled".into(), serde_json::json!(true));
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json:#}");
+    assert!(json.to_string().contains(REFUSAL), "{json:#}");
+}
+
+#[tokio::test]
+async fn setup_run_again_that_moves_to_a_machine_without_daemon_room_is_refused() {
+    let fixture = fixture(release("2")).await;
+    let mut request = registration(
+        fixture.release_id.clone(),
+        settings(SetupManagement::Manual, Some("m7g.2xlarge")),
+    )
+    .await;
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::CREATED, "{json:#}");
+    let id = serde_json::from_value::<StackImportResponse>(json)
+        .unwrap()
+        .deployment_id;
+    let release_id = fixture.release_id.clone().unwrap();
+    run(
+        &fixture,
+        &id,
+        release("2"),
+        &release_id,
+        ResourceStatus::Running,
+    )
+    .await;
+    request.stack_settings = settings(SetupManagement::Manual, Some("m7g.xlarge"));
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json:#}");
+    assert!(json.to_string().contains(REFUSAL), "{json:#}");
+    assert_eq!(recorded_machine(&fixture, &id).await, "m7g.2xlarge");
+}
+
+/// An automatic pool gets a machine with room at its first registration and keeps it when
+/// setup runs again.
+#[tokio::test]
+async fn a_new_automatic_pool_gets_daemon_room_and_keeps_it() {
+    let fixture = fixture(release("2")).await;
+    let request = registration(
+        fixture.release_id.clone(),
+        settings(SetupManagement::Manual, None),
+    )
+    .await;
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::CREATED, "{json:#}");
+    let id = serde_json::from_value::<StackImportResponse>(json)
+        .unwrap()
+        .deployment_id;
+    assert_eq!(recorded_machine(&fixture, &id).await, "m7g.2xlarge");
+    let release_id = fixture.release_id.clone().unwrap();
+    run(
+        &fixture,
+        &id,
+        release("2"),
+        &release_id,
+        ResourceStatus::Running,
+    )
+    .await;
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::OK, "{json:#}");
+    assert_eq!(recorded_machine(&fixture, &id).await, "m7g.2xlarge");
+    assert_eq!(
+        stored(&fixture, &id).await.stack_settings,
+        Some(request.stack_settings.clone()),
+        "the stored choice stays automatic"
+    );
+    let (planned, _) = plan_update(&fixture, &id, release("2"), &request)
+        .await
+        .unwrap();
+    assert_eq!(
+        machine_in(&planned.resources["compute"].config),
+        "m7g.2xlarge"
+    );
+}
