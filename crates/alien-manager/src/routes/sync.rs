@@ -6120,11 +6120,20 @@ pub(crate) mod tests {
             "retryable": false, "internal": false
         });
         let failed = Some(DeploymentStatus::UpdateFailed);
+        let refused = json!({
+            "code": "ENVIRONMENT_VARIABLE_CONFLICT",
+            "message": "Environment variable 'API_KEY' is set by both stack input 'first' and \
+                        stack input 'second' on workload 'web'. Use two variable names, or \
+                        separate their targets if they overlap",
+            "retryable": false, "internal": false
+        });
         for (status, error, claims, expected) in [
             ("update-pending", None, true, failed),
             ("update-pending", None, false, failed),
             ("running", None, true, None),
             ("running", Some(shown), true, None),
+            // The next sync of the failed update, without claims, writes nothing again.
+            ("update-failed", Some(refused.clone()), false, None),
         ] {
             let mut record =
                 pull_record_in_cluster(status, alien_core::KubernetesClusterOwnership::Existing);
@@ -6150,7 +6159,9 @@ pub(crate) mod tests {
                 },
             )
             .await;
-            assert_eq!(sync.status, StatusCode::BAD_REQUEST, "{}", sync.response);
+            if status != "update-failed" {
+                assert_eq!(sync.status, StatusCode::BAD_REQUEST, "{}", sync.response);
+            }
             let failed = sync
                 .reconciled
                 .iter()
@@ -7475,6 +7486,19 @@ async fn agent_sync(
                         Ok(target) => Some(target),
                         Err(response) => {
                             return match pull_inputs_refusal(&state, &deployment).await {
+                                // Without a claim the next sync finds the same refusal saved.
+                                Some(error)
+                                    if execution_claim.is_none()
+                                        && deployment.status.ends_with("-failed")
+                                        && deployment
+                                            .error
+                                            .as_ref()
+                                            .and_then(|saved| saved.get("message"))
+                                            .and_then(|message| message.as_str())
+                                            == Some(error.message.as_str()) =>
+                                {
+                                    error.into_response()
+                                }
                                 Some(error) => {
                                     save_pull_render_failure(
                                         &state,
