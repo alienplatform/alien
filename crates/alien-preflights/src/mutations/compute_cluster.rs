@@ -2307,36 +2307,47 @@ mod tests {
         assert!(picks[1] >= 8, "{picks:?}");
     }
 
-    /// The quota put the pool on Dsv6, and it is short of room for its daemon. Setup registers
-    /// again without reading the quota, and the unchanged pool keeps the machines it runs.
-    #[tokio::test]
-    async fn setup_run_again_keeps_the_azure_series_the_quota_chose() {
-        let mut stack = generated_pool_stack();
+    /// Setup registers again, without reading the quota, an automatic pool installed on
+    /// `installed` next to a daemon of `agent_cpu` and `agent_memory`, which runs or never came
+    /// up, and a 1 vCPU container of `container_memory`. Returns the machine the pool gets, or the refusal.
+    async fn azure_setup_run_again(
+        installed: &str,
+        agent_cpu: &str,
+        agent_memory: &str,
+        container_memory: &str,
+        agent_runs: bool,
+    ) -> std::result::Result<String, String> {
+        let spec = |value: &str| ResourceSpec {
+            min: value.to_string(),
+            desired: value.to_string(),
+        };
         let agent = Daemon::new("agent".to_string())
             .code(DaemonCode::Image {
                 image: "test:latest".to_string(),
             })
-            .cpu(ResourceSpec {
-                min: "3".to_string(),
-                desired: "3".to_string(),
-            })
-            .memory(ResourceSpec {
-                min: "1Gi".to_string(),
-                desired: "1Gi".to_string(),
-            })
+            .cpu(spec(agent_cpu))
+            .memory(spec(agent_memory))
             .cluster("compute".to_string())
             .permissions("agent".to_string())
             .build();
-        stack = Stack {
-            resources: Stack::new("agent".to_string())
+        let mut stack = generated_pool_stack();
+        stack
+            .resources
+            .get_mut("gw")
+            .unwrap()
+            .config
+            .downcast_mut::<Container>()
+            .unwrap()
+            .memory = spec(container_memory);
+        stack.resources.insert(
+            "agent".to_string(),
+            Stack::new("agent".to_string())
                 .add(agent, ResourceLifecycle::Live)
                 .build()
                 .resources
-                .into_iter()
-                .chain(stack.resources)
-                .collect(),
-            ..stack
-        };
+                .shift_remove("agent")
+                .unwrap(),
+        );
         let config = general_selection(ComputePoolSelection::Autoscale {
             min: 1,
             max: 2,
@@ -2347,12 +2358,17 @@ mod tests {
         let placed = ComputeClusterMutation
             .mutate(stack.clone(), &azure_state(vec![]), &config)
             .await
-            .unwrap();
-        let mut state = installed_state("Standard_D4s_v6");
-        for id in ["agent", "gw"] {
+            .map_err(|error| format!("{error:?}"))?;
+        let mut state = installed_state(installed);
+        let running: &[&str] = if agent_runs {
+            &["agent", "gw"]
+        } else {
+            &["gw"]
+        };
+        for id in running {
             let mut resource = StackResourceState::new_pending(
-                placed.resources[id].config.resource_type().to_string(),
-                placed.resources[id].config.clone(),
+                placed.resources[*id].config.resource_type().to_string(),
+                placed.resources[*id].config.clone(),
                 Some(ResourceLifecycle::Live),
                 Vec::new(),
             );
@@ -2369,17 +2385,75 @@ mod tests {
         let prepared = DeploymentComputeClusterMutation(deployment)
             .mutate(stack, &state, &config)
             .await
-            .unwrap();
-        let group = prepared.resources["compute"]
-            .config
-            .downcast_ref::<ComputeCluster>()
-            .unwrap()
-            .capacity_groups
-            .iter()
-            .find(|group| group.group_id == "general")
-            .unwrap()
-            .clone();
-        assert_eq!(group.instance_type.as_deref(), Some("Standard_D4s_v6"));
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(
+            cluster_machine(prepared.resources.values().map(|e| &e.config), "general")
+                .unwrap()
+                .to_string(),
+        )
+    }
+
+    /// The quota put the pool on Dsv6. When setup registers again without reading the quota,
+    /// the pool stays in Dsv6: an unchanged pool short of room for its daemon keeps its
+    /// machines, and one that needs a bigger machine grows within the series.
+    #[tokio::test]
+    async fn setup_run_again_keeps_the_azure_series_the_quota_chose() {
+        assert_eq!(
+            azure_setup_run_again("Standard_D4s_v6", "3", "1Gi", "2Gi", true).await,
+            Ok("Standard_D4s_v6".to_string())
+        );
+        assert_eq!(
+            azure_setup_run_again("Standard_D4s_v6", "3", "1Gi", "2Gi", false).await,
+            Ok("Standard_D8s_v6".to_string())
+        );
+    }
+
+    /// What setup run again plans when the series an Azure pool runs cannot grow to what its
+    /// daemon needs, or when the installed machine is not in the catalog.
+    #[tokio::test]
+    async fn setup_run_again_where_the_installed_azure_series_has_no_machine_big_enough() {
+        let mut outcomes = Vec::new();
+        for (installed, cpu, memory, container_memory) in [
+            ("Standard_D4s_v6", "0.5", "34Gi", "30Gi"),
+            ("Standard_D4s_v6", "12", "1Gi", "2Gi"),
+            ("Standard_D4s_v6", "16", "1Gi", "2Gi"),
+            ("Standard_X4s_v9", "3", "1Gi", "2Gi"),
+        ] {
+            outcomes
+                .push(azure_setup_run_again(installed, cpu, memory, container_memory, false).await);
+        }
+        let refusal = |outcome: &std::result::Result<String, String>, text: &str| {
+            outcome.as_ref().is_err_and(|error| error.contains(text))
+        };
+        // The series' biggest machine has no room for the daemon next to the container, and
+        // the pool is not moved to another series.
+        assert!(
+            refusal(
+                &outcomes[0],
+                "Pool 'general' needs 1.50 vCPU and 64.0 GiB on each machine (daemons 'agent': 0.50 vCPU, 34.0 GiB; largest container replica 'gw': 1.00 vCPU, 30.0 GiB) but machine type Standard_D16s_v6 has 15.50 vCPU and 63.0 GiB after the system reserve. Choose a bigger machine type."
+            ),
+            "{outcomes:#?}"
+        );
+        assert_eq!(outcomes[1], Ok("Standard_D16s_v6".to_string()));
+        // No automatic machine of any series holds the daemon, as without the installed series.
+        assert!(
+            refusal(
+                &outcomes[2],
+                "Pool 'general': Failed to select azure machine: no azure machine can fit one replica"
+            ),
+            "{outcomes:#?}"
+        );
+        // A machine the catalog does not know names no series, so the pool chooses as a new one.
+        assert_eq!(outcomes[3], Ok("Standard_D8s_v5".to_string()));
+    }
+
+    /// A pool the install does not run yet chooses from every series.
+    #[test]
+    fn a_new_azure_pool_next_to_an_installed_one_chooses_freely() {
+        let installed = InstalledSeries::of(&installed_state("Standard_D4s_v6"));
+        let d4s_v5 = instance_catalog::find_instance_type(Platform::Azure, "Standard_D4s_v5");
+        assert!(!installed.has_room("general", d4s_v5.unwrap(), 1));
+        assert!(installed.has_room("new", d4s_v5.unwrap(), 1));
     }
 
     #[cfg(feature = "runtime-checks")]
