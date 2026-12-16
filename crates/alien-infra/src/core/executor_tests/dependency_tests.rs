@@ -621,6 +621,46 @@ mod update_during_dependency_change {
         Ok(())
     }
 
+    /// The same holds for a dependent that failed its first start and is updated in place: a
+    /// cluster that waits for the daemon's new config would otherwise never finish.
+    #[tokio::test]
+    async fn dependent_that_failed_its_create_updates_only_when_both_opt_in() -> Result<()> {
+        for (dependents_may_update, updates_during_dependency_change) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let both = dependents_may_update && updates_during_dependency_change;
+            let mut state = cluster_changing(
+                ResourceStatus::Updating,
+                dependents_may_update,
+                updates_during_dependency_change,
+            )
+            .await?;
+            let daemon = state.resources.get_mut("daemon").expect("daemon state");
+            let mut failed = daemon.get_internal_controller_typed::<TestWorkerController>()?;
+            let mut checkpoint = failed.clone();
+            checkpoint.state = TestWorkerState::CreateWorkerPolling;
+            failed.state = TestWorkerState::CreateFailed;
+            daemon.status = ResourceStatus::ProvisionFailed;
+            daemon.set_internal_controller(Some(Box::new(failed)))?;
+            daemon.set_last_failed_controller(Some(Box::new(checkpoint)))?;
+
+            let executor = new_executor(&stack("v2"))?;
+            assert!(executor
+                .pending_recovery_updates(&state)?
+                .contains("daemon"));
+            let next = executor.step(state).await?.next_state;
+            assert_eq!(get_status(&next, "cluster"), Some(ResourceStatus::Updating));
+            let (status, image) = if both {
+                (ResourceStatus::Updating, "daemon-v2")
+            } else {
+                (ResourceStatus::ProvisionFailed, "daemon-v1")
+            };
+            assert_eq!(get_status(&next, "daemon"), Some(status));
+            assert_eq!(daemon_image(&next), image);
+        }
+        Ok(())
+    }
+
     /// `daemon` also depends on `config`. A desired stack that changes only `config` to v2
     /// while `cluster` is still updating: `daemon`'s own config is the same, and it waits for
     /// `config` to roll first, with or without the opt-ins on `cluster`.

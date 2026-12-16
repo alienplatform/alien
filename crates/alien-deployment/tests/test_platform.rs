@@ -21,6 +21,8 @@ use tokio::sync::MutexGuard;
 
 #[path = "test_platform/dependent_rollout.rs"]
 mod dependent_rollout;
+#[path = "test_platform/failed_first_start_recovery.rs"]
+mod failed_first_start_recovery;
 #[path = "test_platform/interrupted_update_recovery.rs"]
 mod interrupted_update_recovery;
 #[path = "test_platform/interruptible_update_takeover.rs"]

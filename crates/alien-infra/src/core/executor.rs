@@ -217,6 +217,18 @@ fn status_allows_update_planning(status: ResourceStatus) -> bool {
     )
 }
 
+/// The controller an update of this resource starts from: the checkpoint a failed create
+/// stopped at, or the current state otherwise.
+fn controller_to_update(
+    current: &StackResourceState,
+) -> Result<Option<Box<dyn ResourceController>>> {
+    if current.status == ResourceStatus::ProvisionFailed {
+        current.get_last_failed_controller()
+    } else {
+        current.get_internal_controller()
+    }
+}
+
 fn controller_platform_for_entry(
     stack_platform: Platform,
     base_platform: Option<Platform>,
@@ -1692,7 +1704,23 @@ impl StackExecutor {
         Ok(pending)
     }
 
-    /// Failed updates superseded by the desired configuration but still waiting to start.
+    /// Whether a retry resumes the failed resource where it stopped, instead of updating it. The
+    /// configs may still differ in deployer-secret metadata, which an update applies once the
+    /// resource runs.
+    fn retry_resumes(
+        &self,
+        resource_id: &str,
+        current: &StackResourceState,
+        desired: &ResourceConfig,
+    ) -> Result<bool> {
+        Ok(
+            crate::core::retry_config_unchanged(&current.config, &desired.resource)
+                && current.dependencies == desired.dependencies
+                && !self.external_binding_drifted(resource_id, current)?,
+        )
+    }
+
+    /// Failed resources superseded by the desired configuration whose update has yet to start.
     ///
     /// These records retain the dependencies their current resources actually use. Treating
     /// them as fresh failures would interrupt their dependencies' recovery; transitioning
@@ -1703,15 +1731,21 @@ impl StackExecutor {
             let Some(desired) = self.resources.get(id) else {
                 continue;
             };
-            if matches!(
-                current.status,
-                ResourceStatus::UpdateFailed | ResourceStatus::RefreshFailed
-            ) && (desired.resource != current.config
-                || desired.dependencies != current.dependencies
-                || self.external_binding_drifted(id, current)?)
-                && current
-                    .get_internal_controller()?
-                    .is_some_and(|mut controller| controller.transition_to_update().is_ok())
+            let owes_update = match current.status {
+                // A retry resumes this create as it was recorded, so its failure stands until then.
+                ResourceStatus::ProvisionFailed => !self.retry_resumes(id, current, desired)?,
+                ResourceStatus::UpdateFailed | ResourceStatus::RefreshFailed => {
+                    desired.resource != current.config
+                        || desired.dependencies != current.dependencies
+                        || self.external_binding_drifted(id, current)?
+                }
+                _ => continue,
+            };
+            if !owes_update {
+                continue;
+            }
+            if controller_to_update(current)?
+                .is_some_and(|mut controller| controller.transition_to_update().is_ok())
             {
                 pending.insert(id.as_str());
             }
@@ -1924,18 +1958,15 @@ impl StackExecutor {
                                 // flow, reconcile that resource in place rather than issuing a
                                 // second create. Controllers opt in by listing the relevant create
                                 // checkpoint in their Update flow's `from` states.
-                                let can_reconcile_in_place = current_resource_state
-                                    .get_last_failed_controller()?
-                                    .is_some_and(|mut controller| {
-                                        controller.transition_to_update().is_ok()
-                                    });
-                                let mut dependencies_ready = true;
-                                for dependency in &desired_config.dependencies {
-                                    if !self.dependency_rolled(dependency.id(), state)? {
-                                        dependencies_ready = false;
-                                        break;
-                                    }
-                                }
+                                let can_reconcile_in_place =
+                                    controller_to_update(current_resource_state)?.is_some_and(
+                                        |mut controller| controller.transition_to_update().is_ok(),
+                                    );
+                                let dependencies_ready = self.dependencies_allow_update(
+                                    current_resource_state,
+                                    desired_config,
+                                    state,
+                                )?;
 
                                 if can_reconcile_in_place && dependencies_ready {
                                     current_resource_state
@@ -2629,10 +2660,7 @@ impl StackExecutor {
                 let Some(desired) = self.resources.get(resource_id) else {
                     continue;
                 };
-                if !crate::core::retry_config_unchanged(&resource_state.config, &desired.resource)
-                    || resource_state.dependencies != desired.dependencies
-                    || self.external_binding_drifted(resource_id, resource_state)?
-                {
+                if !self.retry_resumes(resource_id, resource_state, desired)? {
                     continue;
                 }
                 if resource_state.retry_failed()? {
@@ -3036,13 +3064,7 @@ impl StackExecutor {
                 };
 
                 // Try to get the controller and transition to update
-                let controller = if current_state.status == ResourceStatus::ProvisionFailed {
-                    update_state.get_last_failed_controller()
-                } else {
-                    update_state.get_internal_controller()
-                };
-
-                match controller {
+                match controller_to_update(&update_state) {
                     Ok(Some(mut controller)) => {
                         match controller.transition_to_update() {
                             Ok(()) => {

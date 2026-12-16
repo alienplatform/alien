@@ -214,6 +214,116 @@ resource "terraform_data" "access" {
     );
 }
 
+/// An install whose first apply stopped before it recorded its retention inventory: the helper
+/// refuses, says how to record the inventory alone, and then detaches so the destroy plan runs.
+#[test]
+fn a_first_apply_that_stopped_before_the_inventory_can_still_be_removed() {
+    let root = tempfile::tempdir().unwrap();
+    let module = root.path().join("module");
+    fs::create_dir(&module).unwrap();
+    fs::write(
+        module.join("main.tf"),
+        r#"
+resource "terraform_data" "retention_inventory" {
+  input = { version = 1, addresses = ["terraform_data.data"] }
+}
+resource "terraform_data" "data" {
+  input = "empty"
+  lifecycle { prevent_destroy = true }
+}
+resource "terraform_data" "access" {
+  input = terraform_data.data.output
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("main.tf"),
+        "module \"deployment\" { source = \"./module\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        module.join("retain-data.py"),
+        include_str!("../src/templates/retain-data.py"),
+    )
+    .unwrap();
+    fs::write(
+        module.join("retained-data.json"),
+        r#"["terraform_data.data"]"#,
+    )
+    .unwrap();
+    success(terraform(
+        root.path(),
+        &["init", "-input=false", "-no-color"],
+    ));
+    // The first apply got as far as the protected resource, not the inventory.
+    success(terraform(
+        root.path(),
+        &[
+            "apply",
+            "-auto-approve",
+            "-input=false",
+            "-no-color",
+            "-target=module.deployment.terraform_data.data",
+        ],
+    ));
+    let denied = terraform(
+        root.path(),
+        &["plan", "-destroy", "-input=false", "-no-color"],
+    );
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("prevent_destroy"));
+    let receipt = root.path().join("receipts");
+    let invoke = || {
+        Command::new("python3")
+            .current_dir(root.path())
+            .arg(module.join("retain-data.py"))
+            .args([
+                "--module-address",
+                "module.deployment",
+                "--detach",
+                "--receipt-dir",
+            ])
+            .arg(&receipt)
+            .output()
+            .unwrap()
+    };
+    let refused = invoke();
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    let record = "terraform apply -target='module.deployment.terraform_data.retention_inventory'";
+    assert!(stderr.contains(record), "{stderr}");
+    assert!(!receipt.exists());
+    // The command the refusal names, as written.
+    success(terraform(
+        root.path(),
+        &[
+            "apply",
+            "-auto-approve",
+            "-input=false",
+            "-no-color",
+            "-target=module.deployment.terraform_data.retention_inventory",
+        ],
+    ));
+    success(invoke());
+    success(terraform(
+        root.path(),
+        &[
+            "plan",
+            "-destroy",
+            "-input=false",
+            "-no-color",
+            "-out=destroy.plan",
+        ],
+    ));
+    success(terraform(
+        root.path(),
+        &["apply", "-input=false", "-no-color", "destroy.plan"],
+    ));
+    assert!(success(terraform(root.path(), &["state", "list"]))
+        .trim()
+        .is_empty());
+}
+
 #[cfg(unix)]
 #[test]
 fn failed_state_read_or_mutation_never_loses_recovery_inventory() {
