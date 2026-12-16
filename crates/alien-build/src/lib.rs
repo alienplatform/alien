@@ -1824,12 +1824,13 @@ pub async fn push_stack_to_destinations(
 
                     let artifact_push_started = Instant::now();
                     let agent_image = gcp_sandbox_image::sandbox_agent_image();
+                    let tag = target.unique_tag();
                     let result = tokio::select! {
                         result = push_target(
                             &target,
                             &platform,
                             &repository,
-                            &target.unique_tag(),
+                            &tag,
                             &push_opts,
                             &agent_image,
                         ) => result,

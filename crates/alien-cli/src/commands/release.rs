@@ -1,4 +1,6 @@
 use crate::execution_context::{ExecutionMode, ManagerContext};
+#[cfg(feature = "platform")]
+use crate::execution_context::OtherManager;
 use crate::get_current_dir;
 use crate::git_utils::collect_git_metadata;
 use crate::output::print_json;
@@ -2097,12 +2099,7 @@ async fn push_platform_stack(
     )
     .await;
     let mut pushed = match first {
-        Err(error)
-            if matches!(
-                error.error,
-                Some(alien_build::error::ErrorData::ImagePushRepositoryRenamed { .. })
-            ) =>
-        {
+        Err(error) if repository_renamed(&error) => {
             let current =
                 resolve_push_destinations(args, ctx, project_id, platform, &built_stack).await?;
             if current.settings.repository == destinations.settings.repository
@@ -2155,6 +2152,14 @@ async fn push_platform_stack(
     Ok((pushed, unpinned))
 }
 
+/// Whether a registry refused a push because its repositories were renamed after they were resolved.
+fn repository_renamed(error: &AlienError<alien_build::error::ErrorData>) -> bool {
+    matches!(
+        error.error,
+        Some(alien_build::error::ErrorData::ImagePushRepositoryRenamed { .. })
+    )
+}
+
 /// Pushes the released images to the project's other managers too: a deployment pulls only from
 /// the registry of its own manager.
 ///
@@ -2162,8 +2167,8 @@ async fn push_platform_stack(
 /// never holds the release back from the others. Its deployments refuse the release until one
 /// reaches its registry.
 #[cfg(feature = "platform")]
-async fn push_to_other_managers(
-    default: &ManagerContext,
+async fn push_to_other_managers<'a>(
+    default: &'a ManagerContext,
     ctx: &ExecutionMode,
     project_id: &str,
     platform: Platform,
@@ -2177,22 +2182,30 @@ async fn push_to_other_managers(
     if !built_images {
         return;
     }
+    let push_to = |other: &'a OtherManager| async move {
+        let manager = default
+            .connect_other(other, project_id, platform.as_str())
+            .await?;
+        let destinations =
+            manager_push_destinations(manager, ctx, project_id, platform, built_stack).await?;
+        let pushed = alien_build::push_released_images(
+            built_stack,
+            released,
+            platform,
+            &destinations.settings,
+            destinations.image_destinations(),
+        )
+        .await;
+        Ok::<_, AlienError<ErrorData>>(pushed)
+    };
     let pushes = default.other_managers.iter().map(|other| async move {
         let pushed: Result<()> = async {
-            let manager = default
-                .connect_other(other, project_id, platform.as_str())
-                .await?;
-            let destinations =
-                manager_push_destinations(manager, ctx, project_id, platform, built_stack).await?;
-            alien_build::push_released_images(
-                built_stack,
-                released,
-                platform,
-                &destinations.settings,
-                destinations.image_destinations(),
-            )
-            .await
-            .context(ErrorData::ReleaseFailed {
+            let mut pushed = push_to(other).await?;
+            // The same rename that `push_platform_stack` resolves again for, on this manager.
+            if pushed.as_ref().is_err_and(repository_renamed) {
+                pushed = push_to(other).await?;
+            }
+            pushed.context(ErrorData::ReleaseFailed {
                 message: format!("Failed to push images for {} platform", platform.as_str()),
             })
         }
@@ -4562,21 +4575,23 @@ mod tests {
         let upstream = format!("http://{}", registry.bound_addr());
         let resolves = Arc::new(AtomicUsize::new(0));
         let resolved = resolves.clone();
+        let resolve = move || {
+            let repository = if resolved.fetch_add(1, Ordering::SeqCst) == 0 {
+                "acme-artifacts/prj_a"
+            } else {
+                "artifacts/prj_a"
+            };
+            std::future::ready(axum::Json(serde_json::json!({
+                "repositoryName": repository,
+                "name": repository,
+            })))
+        };
         let client = reqwest::Client::new();
         let app = axum::Router::new()
+            .route("/v1/build-config", axum::routing::get(resolve.clone()))
             .route(
-                "/v1/build-config",
-                axum::routing::get(move || {
-                    let resolved = resolved.clone();
-                    async move {
-                        let repository = if resolved.fetch_add(1, Ordering::SeqCst) == 0 {
-                            "acme-artifacts/prj_a"
-                        } else {
-                            "artifacts/prj_a"
-                        };
-                        axum::Json(serde_json::json!({ "repositoryName": repository }))
-                    }
-                }),
+                "/v1/artifact-registry/repositories/prj_a",
+                axum::routing::get(resolve),
             )
             .fallback(move |request: axum::extract::Request| {
                 let client = client.clone();
@@ -5212,6 +5227,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Each manager renames its own repositories in its own rollout, so a push another manager
+    /// refuses for that is pushed again there under its current name.
+    #[cfg(feature = "platform")]
+    #[tokio::test]
+    async fn a_rename_on_another_manager_is_pushed_again_there() {
+        let (second_url, resolves) = start_renaming_manager(is_write).await;
+        let others = serde_json::json!([{ "managerName": "second", "managerUrl": second_url }]);
+        let (url, _) =
+            start_hosted_manager(false, Arc::new(std::sync::Mutex::new(Some(others)))).await;
+        let output = tempfile::tempdir().unwrap();
+        let output_dir = output.path().to_path_buf();
+        let artifact = output_dir.join("build/aws/jobs");
+        write_arm64_artifact(&artifact, "jobs").await;
+        let worker = Worker::new("jobs".to_string())
+            .code(WorkerCode::Image {
+                image: artifact.display().to_string(),
+            })
+            .permissions("execution".to_string())
+            .build();
+        let stack = Stack::new("renamed".to_string())
+            .add(worker, ResourceLifecycle::Live)
+            .build();
+        let ctx = ExecutionMode::Platform {
+            base_url: url.clone(),
+            api_key: Some("test-key".to_string()),
+            no_browser: true,
+            workspace: Some("sample-workspace".to_string()),
+            project: Some("prj_a".to_string()),
+        };
+        let args = ReleaseArgs::try_parse_from(["release"]).unwrap();
+
+        let (released, _) = push_platform_stack(
+            &args,
+            &ctx,
+            "prj_a",
+            Platform::Aws,
+            stack,
+            &output_dir,
+            false,
+        )
+        .await
+        .expect("pushes");
+
+        let (_, entry) = released.resources().next().unwrap();
+        let on_second = code_image(&entry.config).unwrap().replace(
+            url.trim_start_matches("http://"),
+            second_url.trim_start_matches("http://"),
+        );
+        assert!(on_second.contains("/artifacts/prj_a:"), "{on_second}");
+        let options = dockdash::PushOptions {
+            protocol: ClientProtocol::Http,
+            ..Default::default()
+        };
+        let digest = alien_build::registry::manifest_digest(&on_second, &options).await;
+        assert!(digest.unwrap().is_some(), "{on_second} is missing");
+        assert_eq!(resolves.load(Ordering::SeqCst), 2);
     }
 
     fn test_container(name: &str, image: String) -> Container {

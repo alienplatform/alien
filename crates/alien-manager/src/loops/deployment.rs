@@ -7,7 +7,7 @@
 //! 4. Reconciles the result (via `DeploymentStore::reconcile`)
 //! 5. Releases the lock (via `DeploymentStore::release`)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -233,9 +233,9 @@ pub struct DeploymentLoop {
     /// so hold the last one instead of refetching and re-deserializing it.
     /// One entry per deployment, replaced when it moves to another release.
     settled_stack_cache: Mutex<HashMap<String, (String, Option<Stack>)>>,
-    /// The release whose images were last found in the registry, per deployment, so a rollout
-    /// does not look them up again on every tick.
-    images_found: Mutex<HashMap<String, String>>,
+    /// Releases whose images are all in the registry, so a rollout does not look them up again
+    /// for every deployment and tick.
+    releases_in_registry: Mutex<HashSet<String>>,
     http_client: reqwest::Client,
     /// Acquisition backoff shared by deployment and heartbeat ticks. The retry
     /// deadline itself comes from persisted retry state, never from this cache.
@@ -352,11 +352,11 @@ impl DeploymentLoop {
             _ => false,
         };
         let found = || {
-            self.images_found
+            self.releases_in_registry
                 .lock()
-                .expect("images_found poisoned")
+                .expect("releases_in_registry poisoned")
         };
-        if !rolling_out || found().get(&deployment.id).is_some_and(|id| id == release_id) {
+        if !rolling_out || found().contains(release_id) {
             return Ok(());
         }
         let all_answered = crate::release_images::ensure_in_registry(
@@ -368,7 +368,7 @@ impl DeploymentLoop {
         )
         .await?;
         if all_answered {
-            found().insert(deployment.id.clone(), release_id.to_string());
+            found().insert(release_id.to_string());
         }
         Ok(())
     }
@@ -392,7 +392,7 @@ impl DeploymentLoop {
             dev_status_tx,
             local_bindings_cache: Mutex::new(HashMap::new()),
             settled_stack_cache: Mutex::new(HashMap::new()),
-            images_found: Mutex::new(HashMap::new()),
+            releases_in_registry: Mutex::new(HashSet::new()),
             http_client: reqwest::Client::new(),
             deferred: Mutex::new(HashMap::new()),
             membership_failing: Mutex::new(std::collections::HashSet::new()),
