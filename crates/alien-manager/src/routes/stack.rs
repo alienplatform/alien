@@ -49,6 +49,7 @@ use alien_core::{
 };
 use alien_error::{AlienError, Context, IntoAlienError};
 use alien_preflights::compatibility::PermissionProfilesUnchangedCheck;
+use alien_preflights::mutations::{DeploymentCompute, RegisteredCompute};
 
 use super::{auth, AppState};
 use crate::auth::{verified_setup::VerifiedSetupImport, Role, Scope, Subject};
@@ -778,15 +779,11 @@ async fn stack_import_as(
     let installed = existing_deployment
         .as_ref()
         .filter(|existing| !is_pending_setup_reservation(existing, &release.id));
-    let prepared_settings = match settings_with_daemon_room(&source_stack, &req, installed) {
-        Ok(settings) => settings,
+    let prepared_stack = match prepare_registered_stack(source_stack.clone(), &req, installed).await
+    {
+        Ok(stack) => stack,
         Err(e) => return e.into_response(),
     };
-    let prepared_stack =
-        match prepare_import_stack(source_stack.clone(), &req, &prepared_settings).await {
-            Ok(stack) => stack,
-            Err(e) => return e.into_response(),
-        };
 
     if let Err(error) = migrate_legacy_remote_bindings_handoff(&mut req, &prepared_stack) {
         return error.into_response();
@@ -2772,76 +2769,47 @@ fn changed_stack_settings(
     Ok(changed)
 }
 
-/// The settings to prepare a registration with: the requested ones, with room for the daemons
-/// in each pool that chooses its machine automatically. They are judged by what the deployment
-/// runs and by the deployer's answers, as its own preflights judge them, so both plan the same
-/// machines.
+/// [`prepare_import_stack`] for the deployment being registered, on machines with room for its
+/// daemons. It is judged by what the deployment has installed and by the deployer's answers,
+/// as its own preflights judge it, so both plan the same machines.
 ///
-/// A new install, or a changed compute choice, without that room is refused here: the first
-/// deployment of an imported setup does not run those preflights. Setup run again with the
-/// compute the deployment has is not refused; the deployment reports it at its next update.
-fn settings_with_daemon_room(
-    source_stack: &Stack,
+/// A new install, or a changed choice, without that room is refused here: the first deployment
+/// of an imported setup does not run those preflights.
+async fn prepare_registered_stack(
+    source_stack: Stack,
     req: &StackImportRequest,
-    installed: Option<&DeploymentRecord>,
-) -> crate::error::Result<StackSettings> {
-    let new_install = StackState::new(req.platform);
-    let stack_state = installed
-        .and_then(|existing| existing.stack_state.as_ref())
-        .unwrap_or(&new_install);
-    let config = DeploymentConfig::builder()
-        .stack_settings(req.stack_settings.clone())
-        .input_values(req.input_values.clone())
-        .environment_variables(EnvironmentVariablesSnapshot {
-            variables: Vec::new(),
-            hash: "empty".to_string(),
-            created_at: "1970-01-01T00:00:00Z".to_string(),
-        })
-        .allow_frozen_changes(false)
-        .external_bindings(ExternalBindings::default())
-        .build();
-    match alien_preflights::mutations::ComputeClusterMutation.make_room_for_daemons(
-        source_stack.clone(),
-        stack_state,
-        &config,
-    ) {
-        Ok(config) => Ok(config.stack_settings),
-        Err(_)
-            if installed
-                .and_then(|existing| existing.stack_settings.as_ref())
-                .is_some_and(|settings| same_machine_choices(settings, &req.stack_settings)) =>
-        {
-            Ok(req.stack_settings.clone())
-        }
-        Err(error) => Err(AlienError::new(ErrorData::BadRequest {
-            reason: format!(
-                "Failed to derive expected setup stack from import settings: {}",
-                root_cause_message(&error)
-            ),
-        })),
-    }
-}
-
-/// Whether two settings choose the same machines and container sizes. Volume sizes do not
-/// count: a setup source may still carry the size from before a volume grew.
-fn same_machine_choices(installed: &StackSettings, requested: &StackSettings) -> bool {
-    let choices = |settings: &StackSettings| {
-        let mut compute = settings.compute.clone().unwrap_or_default();
-        for container in compute.containers.values_mut() {
-            container.volume_size_gib = None;
-        }
-        compute
-            .containers
-            .retain(|_, container| *container != Default::default());
-        compute
+    existing: Option<&DeploymentRecord>,
+) -> crate::error::Result<Stack> {
+    let nothing_installed = StackState::new(req.platform);
+    let deployment = DeploymentCompute {
+        installed: existing
+            .and_then(|existing| existing.stack_state.as_ref())
+            .unwrap_or(&nothing_installed),
+        input_values: &req.input_values,
+        registered: existing.map(|existing| RegisteredCompute {
+            compute: existing
+                .stack_settings
+                .as_ref()
+                .and_then(|settings| settings.compute.as_ref()),
+            input_values: &existing.input_values,
+        }),
     };
-    choices(installed) == choices(requested)
+    prepare_import_stack_for(source_stack, req, &req.stack_settings, Some(deployment)).await
 }
 
 async fn prepare_import_stack(
     source_stack: Stack,
     req: &StackImportRequest,
     stack_settings: &StackSettings,
+) -> crate::error::Result<Stack> {
+    prepare_import_stack_for(source_stack, req, stack_settings, None).await
+}
+
+async fn prepare_import_stack_for(
+    source_stack: Stack,
+    req: &StackImportRequest,
+    stack_settings: &StackSettings,
+    deployment: Option<DeploymentCompute<'_>>,
 ) -> crate::error::Result<Stack> {
     let imported_quota_activation = req
         .resources
@@ -2859,6 +2827,7 @@ async fn prepare_import_stack(
             imported_management_identity: req.resources.iter().any(|resource| {
                 resource.resource_type == alien_core::RemoteStackManagement::RESOURCE_TYPE
             }),
+            deployment,
         },
         stack_settings,
     )
@@ -2932,6 +2901,8 @@ pub(super) struct PrepareSetupStack<'a> {
     pub imported_quota_activation: bool,
     /// The setup delivered the management identity (`RemoteStackManagement`).
     pub imported_management_identity: bool,
+    /// The deployment whose pools need room for their daemons, when one is being registered.
+    pub deployment: Option<DeploymentCompute<'a>>,
 }
 
 /// Derives the stack setup installs: the source stack after template
@@ -3032,7 +3003,7 @@ pub(super) async fn prepare_setup_stack(
 
     let quota_activation_declared = source_stack.resources.contains_key("enable-cloud-quotas");
     let mut prepared = runner
-        .apply_mutations(source_stack, &stack_state, &config)
+        .apply_mutations_for(source_stack, &stack_state, &config, req.deployment)
         .await
         .map_err(|err| {
             AlienError::new(ErrorData::BadRequest {
@@ -4314,8 +4285,7 @@ mod setup_update_authorization_tests {
     /// update back before B2's release was applied. Bp's setup registering again must restore,
     /// with no allowance for a row lane that differs from the recorded one.
     #[test]
-    fn a_rollback_to_a_failed_updates_setup_restores_when_the_row_carries_that_setup()
-    {
+    fn a_rollback_to_a_failed_updates_setup_restores_when_the_row_carries_that_setup() {
         let (mut existing, _) = previous_setup_record();
         let bp_stack = stack("worker", "bp-data");
         let metadata = existing.runtime_metadata.as_mut().unwrap();

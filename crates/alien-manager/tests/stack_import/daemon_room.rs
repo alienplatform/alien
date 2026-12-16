@@ -5,10 +5,11 @@
 use super::*;
 use alien_core::import::ImportContext;
 use alien_core::{
-    emits_package_scaffolding, ClientConfig, ComputeCluster, Container, ContainerCode, Daemon,
-    DaemonCode, DeploymentConfig, EnvironmentVariablesSnapshot, ExternalBindings,
-    InitialSetupAuthority, Resource, ResourceSpec, SetupManagement, SetupTarget,
-    StackInputDefinition,
+    emits_package_scaffolding, CapacityGroup, ClientConfig, ComputeCluster, Container,
+    ContainerCode, ContainerResourceSelection, Daemon, DaemonCode, DeploymentConfig,
+    EnvironmentVariablesSnapshot, ExternalBindings, InitialSetupAuthority, PersistentStorage,
+    Resource, ResourceEntry, ResourceSpec, Sandbox, SandboxCode, SandboxEgress,
+    SandboxLifecyclePolicy, SetupManagement, SetupTarget, StackInputDefinition,
 };
 use alien_preflights::runner::PreflightRunner;
 
@@ -93,6 +94,24 @@ fn release(agent_cpu: &str) -> Stack {
         .add(agent, ResourceLifecycle::Live)
         .add(worker, ResourceLifecycle::Live)
         .build()
+}
+
+fn cluster_with(groups: &[(&str, Option<&str>)]) -> Resource {
+    let mut cluster = ComputeCluster::new("compute".to_string()).build();
+    cluster.capacity_groups = groups
+        .iter()
+        .map(|(id, machine)| CapacityGroup {
+            group_id: id.to_string(),
+            instance_type: machine.map(str::to_string),
+            profile: None,
+            min_size: 2,
+            max_size: 2,
+            scale_policy: None,
+            nested_virtualization: None,
+            data_disk_gib_range: None,
+        })
+        .collect();
+    Resource::new(cluster)
 }
 
 /// [`release`] with the worker behind the deployer input `workerEnabled`.
@@ -224,12 +243,16 @@ async fn register(
 }
 
 fn machine_in(resource: &Resource) -> String {
+    machine_of(resource, "general")
+}
+
+fn machine_of(resource: &Resource, pool: &str) -> String {
     resource
         .downcast_ref::<ComputeCluster>()
         .unwrap()
         .capacity_groups
         .iter()
-        .find(|group| group.group_id == "general")
+        .find(|group| group.group_id == pool)
         .and_then(|group| group.instance_type.clone())
         .expect("the pool has a machine")
 }
@@ -387,6 +410,27 @@ async fn short_install(
     assert_eq!(recorded_machine(&fixture, &id).await, "m7g.xlarge");
     request.release_id = Some(running);
     (fixture, id, request)
+}
+
+/// Plans a first deployment.
+async fn plan_install(stack: Stack, settings: StackSettings) -> Result<Stack, String> {
+    let mut request = aws_s3_import_request("acme-prod", "us-east-1", "unused", "unused");
+    request.stack_settings = settings;
+    PreflightRunner::new()
+        .run_deployment_time_preflights(
+            stack,
+            &StackState::new(Platform::Aws),
+            &config(&request),
+            &ClientConfig::Local {
+                state_directory: "/unused".into(),
+            },
+            None,
+            None,
+            Some(InitialSetupAuthority::ImportedHandoff),
+        )
+        .await
+        .map(|(stack, _, _)| stack)
+        .map_err(|error| format!("{error:?}"))
 }
 
 /// Plans the waiting update as the deployment does, from the record registration left.
@@ -692,4 +736,297 @@ async fn setup_run_again_authorizes_the_bigger_machine_a_waiting_update_needs() 
         machine_in(&planned.resources["compute"].config),
         "m7g.2xlarge"
     );
+}
+
+/// Setup still sends the size the volume had before it grew, as a CloudFormation parameter does.
+/// That is not a compute change: an automatic pool keeps its machine, and a bigger machine can
+/// still be chosen.
+#[tokio::test]
+async fn setup_run_again_with_the_volume_size_from_before_it_grew_plans_the_same_machines() {
+    for (installed, requested, expected) in [
+        (None, None, "m7g.2xlarge"),
+        (Some("m7g.2xlarge"), Some("m7g.4xlarge"), "m7g.4xlarge"),
+    ] {
+        let stateful = |agent_cpu: &str| {
+            let mut stack = release(agent_cpu);
+            stack.resources.get_mut("compute").unwrap().config = cluster_with(&[("general", None)]);
+            let worker = stack.resources.get_mut("worker").unwrap();
+            let worker = worker.config.downcast_mut::<Container>().unwrap();
+            worker.stateful = true;
+            worker.pool = Some("general".to_string());
+            worker.persistent_storage = Some(PersistentStorage {
+                size: "10Gi".to_string(),
+                mount_path: "/data".to_string(),
+                encryption_key: None,
+                backups: Default::default(),
+            });
+            stack
+        };
+        let with_volume = |machine, size| {
+            let mut settings = settings(SetupManagement::Manual, machine);
+            settings.compute.as_mut().unwrap().containers.insert(
+                "worker".to_string(),
+                ContainerResourceSelection {
+                    volume_size_gib: Some(size),
+                    ..Default::default()
+                },
+            );
+            settings
+        };
+        let fixture = fixture(stateful("2")).await;
+        let release_id = fixture.release_id.clone().unwrap();
+        let mut request = registration_with(
+            Some(release_id.clone()),
+            with_volume(installed, 20),
+            stateful("0.1"),
+        )
+        .await;
+        let (status, json) = register(&fixture, &request).await;
+        assert_eq!(status, StatusCode::CREATED, "{json:#}");
+        let id = serde_json::from_value::<StackImportResponse>(json)
+            .unwrap()
+            .deployment_id;
+        run(
+            &fixture,
+            &id,
+            stateful("2"),
+            &release_id,
+            DeploymentStatus::Running,
+            ResourceStatus::Running,
+        )
+        .await;
+
+        request.stack_settings = with_volume(requested, 10);
+        let (status, json) = register(&fixture, &request).await;
+        assert_eq!(status, StatusCode::OK, "{requested:?}: {json:#}");
+        let record = stored(&fixture, &id).await;
+        assert_eq!(recorded_machine(&fixture, &id).await, expected);
+        assert_eq!(
+            record
+                .runtime_metadata
+                .unwrap()
+                .setup_update_authorization
+                .is_some(),
+            installed != requested,
+            "only a new machine is a setup change"
+        );
+    }
+}
+
+/// One pool is short on its chosen machine. Setup run again is accepted, and the other pool,
+/// which chose its machine automatically, keeps it.
+#[tokio::test]
+async fn a_short_pool_does_not_move_another_pool_when_setup_runs_again() {
+    let two_pools = |agent_cpu: &str| {
+        let mut stack = release(agent_cpu);
+        stack.resources.get_mut("compute").unwrap().config =
+            cluster_with(&[("general", None), ("batch", None)]);
+        for id in ["agent", "worker"] {
+            let config = &mut stack.resources.get_mut(id).unwrap().config;
+            if let Some(daemon) = config.downcast_mut::<Daemon>() {
+                daemon.pool = Some("general".to_string());
+            } else {
+                config.downcast_mut::<Container>().unwrap().pool = Some("general".to_string());
+            }
+        }
+        let full = release("2");
+        for id in ["agent", "worker"] {
+            let mut entry = full.resources[id].clone();
+            let batch_id = format!("batch-{id}");
+            if let Some(daemon) = entry.config.downcast_mut::<Daemon>() {
+                daemon.id = batch_id.clone();
+                daemon.pool = Some("batch".to_string());
+            } else {
+                let container = entry.config.downcast_mut::<Container>().unwrap();
+                container.id = batch_id.clone();
+                container.pool = Some("batch".to_string());
+            }
+            stack.resources.insert(batch_id, entry);
+        }
+        stack
+    };
+    let mut settings = settings(SetupManagement::Manual, Some("m7g.xlarge"));
+    settings.compute.as_mut().unwrap().pools.insert(
+        "batch".to_string(),
+        ComputePoolSelection::Fixed {
+            machines: 2,
+            machine: None,
+            failure_domains: None,
+            data_disk_gib: None,
+        },
+    );
+    let fixture = fixture(two_pools("0.1")).await;
+    let mut request =
+        registration_with(fixture.release_id.clone(), settings, two_pools("0.1")).await;
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::CREATED, "{json:#}");
+    let id = serde_json::from_value::<StackImportResponse>(json)
+        .unwrap()
+        .deployment_id;
+    let running = publish(&fixture, two_pools("2")).await;
+    fixture
+        .deployment_store
+        .set_deployment_desired_release(&alien_manager::auth::Subject::system(), &id, &running)
+        .await
+        .unwrap();
+    run(
+        &fixture,
+        &id,
+        two_pools("2"),
+        &running,
+        DeploymentStatus::Running,
+        ResourceStatus::ProvisionFailed,
+    )
+    .await;
+
+    request.release_id = Some(running);
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::OK, "{json:#}");
+    let state = stored(&fixture, &id).await.stack_state.unwrap();
+    let cluster = &state.resources["compute"].config;
+    assert_eq!(machine_of(cluster, "general"), "m7g.xlarge");
+    assert_eq!(machine_of(cluster, "batch"), "m7g.2xlarge");
+}
+
+/// Preparing a stack can add containers of its own to a pool, such as the gateway of a sandbox
+/// with internet egress. An automatic pool gets a machine that holds them too.
+#[tokio::test]
+async fn an_automatic_pool_has_room_for_the_containers_preparation_adds() {
+    let mut machines = Vec::new();
+    for agent in [None, Some("2")] {
+        let mut stack = release(agent.unwrap_or("2"));
+        if agent.is_none() {
+            stack.resources.shift_remove("agent");
+        }
+        let worker = stack.resources.get_mut("worker").unwrap();
+        worker.config.downcast_mut::<Container>().unwrap().cpu = ResourceSpec {
+            min: "1.2".to_string(),
+            desired: "1.2".to_string(),
+        };
+        let sandbox = Sandbox::new("sandbox".into())
+            .code(SandboxCode::Image {
+                image: "example.invalid/base:1".into(),
+                bundled_from: None,
+            })
+            .egress(SandboxEgress::Internet)
+            .lifecycle(SandboxLifecyclePolicy {
+                max_lifetime_seconds: None,
+                idle_pause_seconds: None,
+                ..Default::default()
+            })
+            .build();
+        stack.resources.insert(
+            "sandbox".to_string(),
+            ResourceEntry {
+                config: Resource::new(sandbox),
+                ..stack.resources["worker"].clone()
+            },
+        );
+        let mut settings = settings(SetupManagement::Manual, None);
+        settings.compute.as_mut().unwrap().pools.insert(
+            "general".to_string(),
+            ComputePoolSelection::Fixed {
+                machines: 1,
+                machine: None,
+                failure_domains: None,
+                data_disk_gib: None,
+            },
+        );
+        machines.push(match plan_install(stack, settings).await {
+            Ok(planned) => machine_in(&planned.resources["compute"].config).to_string(),
+            Err(error) => error.to_string(),
+        });
+    }
+    assert_eq!(machines, ["t4g.xlarge", "m7g.2xlarge"]);
+}
+
+/// A pool nothing runs on yet still gets a machine when it chooses one automatically.
+#[tokio::test]
+async fn an_automatic_pool_without_workloads_gets_a_machine() {
+    let mut stack = release("2");
+    stack.resources.retain(|id, _| id == "compute");
+    stack.resources.get_mut("compute").unwrap().config = cluster_with(&[("general", None)]);
+    let planned = plan_install(stack, settings(SetupManagement::Manual, None))
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        machine_in(&planned.resources["compute"].config),
+        "m7g.xlarge"
+    );
+}
+
+/// The first deployment of an imported setup does not check daemon room, so a worker turned on
+/// when setup runs again is checked at registration even though the machines are the same.
+#[tokio::test]
+async fn setup_run_again_with_a_worker_turned_on_is_refused_without_room_for_it() {
+    let fixture = fixture(gated_release(false)).await;
+    let mut request = registration(
+        fixture.release_id.clone(),
+        settings(SetupManagement::Manual, Some("m7g.xlarge")),
+    )
+    .await;
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::CREATED, "{json:#}");
+    let id = serde_json::from_value::<StackImportResponse>(json)
+        .unwrap()
+        .deployment_id;
+    let release_id = fixture.release_id.clone().unwrap();
+    run(
+        &fixture,
+        &id,
+        gated_release(false),
+        &release_id,
+        DeploymentStatus::ProvisioningFailed,
+        ResourceStatus::ProvisionFailed,
+    )
+    .await;
+    request
+        .input_values
+        .insert("workerEnabled".into(), serde_json::json!(true));
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json:#}");
+    assert!(json.to_string().contains(REFUSAL), "{json:#}");
+}
+
+/// An install from before compute choices were stored: the release names the machine and the
+/// setup sends no choice.
+#[tokio::test]
+async fn setup_run_again_without_a_compute_choice_is_accepted_on_a_short_pool() {
+    let declared = |agent_cpu: &str| {
+        let mut stack = release(agent_cpu);
+        stack.resources.get_mut("compute").unwrap().config =
+            cluster_with(&[("general", Some("m7g.xlarge"))]);
+        stack
+    };
+    let fixture = fixture(declared("0.1")).await;
+    let mut request = registration_with(
+        fixture.release_id.clone(),
+        StackSettings::default(),
+        declared("0.1"),
+    )
+    .await;
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::CREATED, "{json:#}");
+    let id = serde_json::from_value::<StackImportResponse>(json)
+        .unwrap()
+        .deployment_id;
+    let running = publish(&fixture, declared("2")).await;
+    fixture
+        .deployment_store
+        .set_deployment_desired_release(&alien_manager::auth::Subject::system(), &id, &running)
+        .await
+        .unwrap();
+    run(
+        &fixture,
+        &id,
+        declared("2"),
+        &running,
+        DeploymentStatus::Running,
+        ResourceStatus::ProvisionFailed,
+    )
+    .await;
+    request.release_id = Some(running);
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::OK, "{json:#}");
+    assert_eq!(recorded_machine(&fixture, &id).await, "m7g.xlarge");
 }

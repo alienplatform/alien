@@ -134,7 +134,7 @@ pub use azure_resource_group::AzureResourceGroupMutation;
 pub use azure_service_activation::AzureServiceActivationMutation;
 pub use azure_service_bus_namespace::AzureServiceBusNamespaceMutation;
 pub use azure_storage_account::AzureStorageAccountMutation;
-pub use compute_cluster::ComputeClusterMutation;
+pub use compute_cluster::{ComputeClusterMutation, DeploymentCompute, RegisteredCompute};
 pub use container_resources::ContainerResourcesMutation;
 pub use extension_identity::ExtensionIdentityMutation;
 pub use gcp_agent_platform_engine::GcpAgentPlatformEngineMutation;
