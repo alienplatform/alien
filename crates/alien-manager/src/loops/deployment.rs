@@ -342,7 +342,7 @@ impl DeploymentLoop {
                 .lock()
                 .expect("releases_in_registry poisoned")
         };
-        // Remembered only while the deployment provisions.
+        // Remembered while the deployment provisions; dropped at its next check or its deletion.
         if !provisioning {
             found().remove(&deployment.id);
         }
@@ -1145,6 +1145,10 @@ impl DeploymentLoop {
                     .lock()
                     .expect("local_bindings_cache poisoned")
                     .remove(&deployment_id);
+                self.releases_in_registry
+                    .lock()
+                    .expect("releases_in_registry poisoned")
+                    .remove(&deployment_id);
                 self.deployment_store
                     .delete_deployment(&system, &deployment_id)
                     .await?;
@@ -1697,6 +1701,10 @@ impl DeploymentLoop {
             self.local_bindings_cache
                 .lock()
                 .expect("local_bindings_cache poisoned")
+                .remove(&deployment_id);
+            self.releases_in_registry
+                .lock()
+                .expect("releases_in_registry poisoned")
                 .remove(&deployment_id);
             info!(deployment_id = %deployment_id, "Deployment deleted, removing record");
             let caller = Subject::system();
@@ -3356,8 +3364,7 @@ mod tests {
         let registry = server.address().to_string();
         let refusal = "Release 'rel_new' can't run on this instance: the image of 'api' is not in its registry. Create a new release";
 
-        // A provisioning deployment whose images were found is not looked up again, until it
-        // moves on.
+        // A provisioning deployment whose images were found is remembered, until it moves on.
         let held = || release_of_worker("manager.test/artifacts-prj_a:held");
         for (statuses, remembered) in [
             (&["provisioning"][..], 1),
