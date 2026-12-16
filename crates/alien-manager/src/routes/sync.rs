@@ -6132,11 +6132,17 @@ pub(crate) mod tests {
             ("update-pending", None, false, failed),
             ("running", None, true, None),
             ("running", Some(shown), true, None),
-            // The next sync of the failed update, without claims, writes nothing again.
+            // The next sync of the failed update, without claims, writes nothing again, unless
+            // its owner asked for a retry.
             ("update-failed", Some(refused.clone()), false, None),
+            ("update-failed+retry", Some(refused.clone()), false, failed),
         ] {
-            let mut record =
-                pull_record_in_cluster(status, alien_core::KubernetesClusterOwnership::Existing);
+            let retry = status.ends_with("+retry");
+            let mut record = pull_record_in_cluster(
+                status.trim_end_matches("+retry"),
+                alien_core::KubernetesClusterOwnership::Existing,
+            );
+            record.retry_requested = retry;
             record.error = error;
             for id in ["first", "second"] {
                 record
@@ -6159,9 +6165,9 @@ pub(crate) mod tests {
                 },
             )
             .await;
-            if status != "update-failed" {
-                assert_eq!(sync.status, StatusCode::BAD_REQUEST, "{}", sync.response);
-            }
+            assert_eq!(sync.status, StatusCode::BAD_REQUEST, "{}", sync.response);
+            let answered = sync.response.to_string();
+            assert!(answered.contains("'API_KEY'") && answered.contains("'second'"), "{answered}");
             let failed = sync
                 .reconciled
                 .iter()
@@ -6172,6 +6178,7 @@ pub(crate) mod tests {
                 "{status}, claims {claims}"
             );
             if let Some(failed) = failed {
+                assert!(!failed.state.retry_requested, "{status}");
                 let error = serde_json::to_string(&failed.state.error).unwrap();
                 assert!(
                     ["'first'", "'second'", "'API_KEY'", "'web'"]
@@ -7486,9 +7493,11 @@ async fn agent_sync(
                         Ok(target) => Some(target),
                         Err(response) => {
                             return match pull_inputs_refusal(&state, &deployment).await {
-                                // Without a claim the next sync finds the same refusal saved.
+                                // Already saved, with no claim to release and no retry to
+                                // answer: nothing to write again.
                                 Some(error)
                                     if execution_claim.is_none()
+                                        && !deployment.retry_requested
                                         && deployment.status.ends_with("-failed")
                                         && deployment
                                             .error
@@ -7740,10 +7749,11 @@ async fn agent_sync(
 }
 
 /// Answers a sync whose target can't render: the management identity doesn't
-/// resolve, or stack inputs conflict. Under the execution claim this sync acquired, the failure
-/// is saved in the phase's failed status, so it shows on the deployment and the
-/// target isn't offered again until a retry; without one (an Operator that
-/// predates claims) the Operator gets the error on each sync.
+/// resolve, or stack inputs conflict. Under the execution claim this sync
+/// acquired, the failure is saved in the phase's failed status, so it shows on
+/// the deployment and the target isn't offered again until a retry. Without a
+/// claim only a refusal is saved, where the store has no claims; otherwise the
+/// Operator gets the error on each sync.
 async fn save_pull_render_failure(
     state: &AppState,
     subject: &crate::auth::Subject,
