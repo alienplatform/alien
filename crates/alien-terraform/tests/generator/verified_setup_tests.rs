@@ -25,6 +25,7 @@ use super::helpers::{linter_files, test_utils};
 
 const ENROLLMENT_CODE: &str =
     "ax_setup_v1_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const EXTERNAL_ID: &str = "0123456789abcdef0123456789abcdef";
 
 /// Arguments Terraform itself interprets; everything else belongs to the provider.
 const META_ARGUMENTS: [&str; 2] = ["count", "depends_on"];
@@ -414,6 +415,130 @@ fn aws_module_registers_with_an_enrollment_code_or_a_token() {
 #[test]
 fn gcp_module_registers_with_an_enrollment_code_or_a_token() {
     assert_both_paths(TerraformTarget::Gcp);
+}
+
+/// A managing role whose own policy allows only `sts:AssumeRole` on
+/// `*-management` roles cannot use the bucket policy of another account. It
+/// reads the record through a role of this account that can do nothing else.
+#[test]
+fn aws_module_creates_a_role_that_only_reads_its_own_record() {
+    let module = module(TerraformTarget::Aws);
+    let mut files = stand_in_files(&module);
+    let common = common_variables(TerraformTarget::Aws);
+    let tests = format!(
+        r#"
+mock_provider "aws" {{
+  override_data {{
+    target = data.aws_caller_identity.current
+    values = {{ account_id = "123456789012" }}
+  }}
+  override_resource {{
+    target = aws_s3_bucket.setup_record
+    values = {{ arn = "arn:aws:s3:::acme-setup-record", id = "acme-setup-record" }}
+  }}
+  override_resource {{
+    target = aws_iam_role.setup_record
+    values = {{ arn = "arn:aws:iam::123456789012:role/dep_test-management" }}
+  }}
+}}
+mock_provider "random" {{}}
+
+variables {{{common}}}
+
+run "the_role_reads_one_object_and_requires_the_external_id" {{
+  command = apply
+  variables {{
+    setup_reservation_id   = "dep_test"
+    enrollment_code        = "{ENROLLMENT_CODE}"
+    setup_record_bucket    = "acme-setup-record"
+    management_external_id = "{EXTERNAL_ID}"
+  }}
+  assert {{
+    condition     = aws_iam_role.setup_record[0].name == "dep_test-management" && aws_iam_role_policy.setup_record[0].role == aws_iam_role.setup_record[0].id
+    error_message = "The role is named after the deployment, in the shape managing roles may assume."
+  }}
+  assert {{
+    condition = nonsensitive(aws_iam_role.setup_record[0].assume_role_policy) == jsonencode({{
+      Version = "2012-10-17"
+      Statement = [{{
+        Sid       = "AllowManagingRole"
+        Effect    = "Allow"
+        Principal = {{ AWS = "arn:aws:iam::210987654321:role/manager" }}
+        Action    = "sts:AssumeRole"
+        Condition = {{ StringEquals = {{
+          "aws:PrincipalArn" = "arn:aws:iam::210987654321:role/manager"
+          "sts:ExternalId"   = "{EXTERNAL_ID}"
+        }} }}
+      }}]
+    }})
+    error_message = "Only the managing role with this installation's ExternalId may assume the role."
+  }}
+  assert {{
+    condition = aws_iam_role_policy.setup_record[0].policy == jsonencode({{
+      Version = "2012-10-17"
+      Statement = [
+        {{
+          Sid      = "ReadSetupRecord"
+          Effect   = "Allow"
+          Action   = "s3:GetObject"
+          Resource = "arn:aws:s3:::acme-setup-record/setup/dep_test/intent.json"
+        }},
+        {{
+          Sid      = "ListSetupRecord"
+          Effect   = "Allow"
+          Action   = "s3:ListBucket"
+          Resource = "arn:aws:s3:::acme-setup-record"
+        }},
+      ]
+    }})
+    error_message = "The role may read the exact record and list its bucket, nothing else."
+  }}
+  assert {{
+    condition     = !strcontains(nonsensitive(jsonencode([terraform_data.this.input, aws_s3_object.setup_record[0].content])), "dep_test-management")
+    error_message = "The role is not part of the registration or of the record."
+  }}
+}}
+
+run "no_role_without_an_external_id" {{
+  command = apply
+  variables {{
+    setup_reservation_id = "dep_test"
+    enrollment_code      = "{ENROLLMENT_CODE}"
+    setup_record_bucket  = "acme-setup-record"
+  }}
+  assert {{
+    condition     = length(aws_iam_role.setup_record) == 0 && length(aws_iam_role_policy.setup_record) == 0 && length(aws_s3_bucket_policy.setup_record) == 1
+    error_message = "A role that any caller of the managing role could use must not exist."
+  }}
+}}
+
+run "no_role_with_a_token" {{
+  command = apply
+  variables {{
+    token                  = "legacy-token"
+    management_external_id = "{EXTERNAL_ID}"
+  }}
+  assert {{
+    condition     = length(aws_iam_role.setup_record) == 0 && length(aws_iam_role_policy.setup_record) == 0
+    error_message = "A token module has no setup record to read."
+  }}
+}}
+"#
+    );
+    run_terraform_tests(&mut files, tests, "aws setup record role");
+    files.shift_remove("verified-setup.tftest.hcl");
+    for grant in [
+        "aws_iam_role.setup_record",
+        "aws_iam_role_policy.setup_record",
+        "aws_s3_bucket_policy.setup_record",
+    ] {
+        assert_destroy_order(
+            &files,
+            "aws_s3_object.setup_record",
+            grant,
+            TerraformTarget::Aws,
+        );
+    }
 }
 
 #[test]

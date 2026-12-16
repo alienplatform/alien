@@ -12,7 +12,12 @@ use crate::{
         customer_key_connection_condition, AWS_PARTITIONS, CUSTOMER_KEY_CONNECTION_SUFFIX,
         KMS_KEY_ARN_PATTERN,
     },
-    expr, ModuleFiles,
+    expr,
+    verified_setup::{
+        SETUP_RECORD_BUCKET_CHARS, SETUP_RECORD_BUCKET_CONDITION, SETUP_RESERVATION_ID_CHARS,
+        SETUP_RESERVATION_ID_CONDITION,
+    },
+    ModuleFiles,
 };
 use alien_core::{new_id, ErrorData, IdType, Result};
 use alien_error::{AlienError, Context, IntoAlienError};
@@ -547,6 +552,16 @@ impl<'a> Module<'a> {
             }
             ("var", ["managing_account_id"]) => Ok(lengths.managing_account_id),
             ("var", ["managing_role_arn"]) => Ok(lengths.managing_role_arn),
+            ("var", ["setup_reservation_id"])
+                if self.validates("setup_reservation_id", SETUP_RESERVATION_ID_CONDITION)? =>
+            {
+                Ok(SETUP_RESERVATION_ID_CHARS)
+            }
+            ("var", ["setup_record_bucket"])
+                if self.validates("setup_record_bucket", SETUP_RECORD_BUCKET_CONDITION)? =>
+            {
+                Ok(SETUP_RECORD_BUCKET_CHARS)
+            }
             // An existing cluster's name, which EKS caps at 100 characters.
             ("var", ["eks_cluster_name"]) => Ok(EKS_CLUSTER_NAME),
             // The key's identity postcondition admits only a KMS key ARN in this deployment's
@@ -728,6 +743,10 @@ impl<'a> Module<'a> {
                     .map_or(length as usize, |value| value.min(length as usize))),
                 _ => Err(unbounded(expression, "invalid substring length")),
             },
+            // The result is one of the arguments.
+            ("coalesce", values) => values.iter().try_fold(0, |size, value| {
+                Ok(size.max(self.string_chars(value, depth)?))
+            }),
             ("sha1", [_]) => Ok(40),
             ("sha256", [_]) => Ok(64),
             ("md5", [_]) => Ok(32),
