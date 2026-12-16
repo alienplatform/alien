@@ -336,6 +336,16 @@ impl DeploymentLoop {
         release_id: Option<&str>,
         stack: Option<&Stack>,
     ) -> crate::error::Result<()> {
+        let provisioning = status == DeploymentStatus::Provisioning;
+        let found = || {
+            self.releases_in_registry
+                .lock()
+                .expect("releases_in_registry poisoned")
+        };
+        // Remembered only while the deployment provisions.
+        if !provisioning {
+            found().remove(&deployment.id);
+        }
         let (Platform::Aws, Some(release_id), Some(stack)) =
             (deployment.platform, release_id, stack)
         else {
@@ -350,7 +360,6 @@ impl DeploymentLoop {
             .as_ref()
             .and_then(|metadata| metadata.pending_prepared_release_id.as_deref())
             .is_none_or(|applied| applied == release_id);
-        let provisioning = status == DeploymentStatus::Provisioning;
         let starts = match status {
             DeploymentStatus::Pending | DeploymentStatus::UpdatePending => true,
             DeploymentStatus::PreflightsFailed | DeploymentStatus::UpdateFailed => {
@@ -358,11 +367,6 @@ impl DeploymentLoop {
             }
             DeploymentStatus::ProvisioningFailed => deployment.retry_requested && applies_target,
             _ => provisioning && applies_target,
-        };
-        let found = || {
-            self.releases_in_registry
-                .lock()
-                .expect("releases_in_registry poisoned")
         };
         let already_found = provisioning
             && found()
@@ -3152,6 +3156,19 @@ mod tests {
         release: Stack,
         prepare: impl FnOnce(&mut DeploymentRecord),
     ) -> (String, String) {
+        let (status, error, _) = ticks_with_release(registry, &[status], release, prepare).await;
+        (status, error)
+    }
+
+    /// One tick per status of [`tick_with_release`]'s deployment on one manager, and how many
+    /// deployments that manager then remembers as having their release's images.
+    #[cfg(feature = "sqlite")]
+    async fn ticks_with_release(
+        registry: &str,
+        statuses: &[&str],
+        release: Stack,
+        prepare: impl FnOnce(&mut DeploymentRecord),
+    ) -> (String, String, usize) {
         use crate::routes::registry_proxy::{RegistryRoute, RegistryRoutingTable};
 
         // A manager's builder sets the key; this loop runs without one.
@@ -3197,7 +3214,6 @@ mod tests {
             .unwrap()
             .remove(0);
         item.deployment.project_id = "prj_a".to_string();
-        item.deployment.status = status.to_string();
         item.deployment.desired_release_id = Some("rel_new".to_string());
         item.deployment.supplied_stacks = Some(SuppliedStacks {
             desired: Some(release),
@@ -3247,7 +3263,7 @@ mod tests {
                 .unwrap(),
             ),
         });
-        DeploymentLoop::new(
+        let manager = DeploymentLoop::new(
             Arc::new(crate::config::ManagerConfig {
                 base_url: Some("https://manager.test".to_string()),
                 ..Default::default()
@@ -3257,14 +3273,24 @@ mod tests {
             Arc::new(TestCredentials),
             bindings,
             None,
-        )
-        .process_deployment(
-            item.deployment,
-            item.execution_claim,
-            "manager-session",
-            ProcessOptions::deployment_tick(),
-        )
-        .await;
+        );
+        for status in statuses {
+            let mut deployment = item.deployment.clone();
+            deployment.status = status.to_string();
+            manager
+                .process_deployment(
+                    deployment,
+                    item.execution_claim.clone(),
+                    "manager-session",
+                    ProcessOptions::deployment_tick(),
+                )
+                .await;
+        }
+        let remembered = manager
+            .releases_in_registry
+            .lock()
+            .expect("releases_in_registry poisoned")
+            .len();
         let stored = store
             .get_deployment(&caller, &deployment.id)
             .await
@@ -3276,6 +3302,7 @@ mod tests {
                 .error
                 .map(|error| error.to_string())
                 .unwrap_or_default(),
+            remembered,
         )
     }
 
@@ -3328,6 +3355,17 @@ mod tests {
             .await;
         let registry = server.address().to_string();
         let refusal = "Release 'rel_new' can't run on this instance: the image of 'api' is not in its registry. Create a new release";
+
+        // A provisioning deployment whose images were found is not looked up again, until it
+        // moves on.
+        let held = || release_of_worker("manager.test/artifacts-prj_a:held");
+        for (statuses, remembered) in [
+            (&["provisioning"][..], 1),
+            (&["provisioning", "update-pending"][..], 0),
+        ] {
+            let (_, _, count) = ticks_with_release(&registry, statuses, held(), |_| {}).await;
+            assert_eq!(count, remembered, "{statuses:?}");
+        }
 
         // An image released under a prefix the registry used before is looked up there.
         let (_, error) =

@@ -3326,10 +3326,12 @@ fn save_push_cache(
 /// `worker:worker-a1b2c3d4` for `/path/to/.alien/build/aws/worker-a1b2c3d4`. A sandbox's key also
 /// folds in the agent this CLI layers onto it on `platform`, as its artifact hash does at build, so
 /// releasing a `--prebuilt` artifact with a CLI carrying another agent pushes that agent.
+/// A sandbox pushed before its manifest dropped the builder's annotations has another digest than
+/// a copy pushed to another manager now, so its old entry is not reused.
 fn push_cache_key(kind: &str, path: &str, platform: Platform) -> Option<String> {
     let name = PathBuf::from(path).file_name()?.to_str()?.to_string();
     let name = if kind == Sandbox::RESOURCE_TYPE.as_ref() {
-        alien_build::sandbox_image_hash(name, platform)
+        format!("v2:{}", alien_build::sandbox_image_hash(name, platform))
     } else {
         name
     };
@@ -4116,6 +4118,9 @@ mod tests {
         // Keyed by the artifact and the agent layered onto it, so another agent misses.
         let key = push_cache_key("sandbox", &local_path, Platform::Aws).expect("a key");
         assert_ne!(key, "sandbox:sbx-9f8e7d6c");
+        // An entry from before sandbox manifests dropped their annotations names another digest.
+        let annotated = alien_build::sandbox_image_hash("sbx-9f8e7d6c".to_string(), Platform::Aws);
+        assert_ne!(key, format!("sandbox:{annotated}"));
         let cache = HashMap::from([(key.clone(), "registry.example.com/base:tag".to_string())]);
         let hits = apply_push_cache(
             &mut stack,
