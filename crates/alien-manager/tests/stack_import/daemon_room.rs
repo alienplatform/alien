@@ -12,6 +12,7 @@ use alien_core::{
     SandboxLifecyclePolicy, SetupManagement, SetupTarget, StackInputDefinition,
 };
 use alien_preflights::runner::PreflightRunner;
+use serde_json::Value;
 
 const REFUSAL: &str = "Pool 'general' needs 4.00 vCPU and 3.0 GiB on each machine (daemons 'agent': 2.00 vCPU, 1.0 GiB; largest container replica 'worker': 2.00 vCPU, 2.0 GiB) but machine type m7g.xlarge has 3.50 vCPU";
 
@@ -1029,4 +1030,260 @@ async fn setup_run_again_without_a_compute_choice_is_accepted_on_a_short_pool() 
     let (status, json) = register(&fixture, &request).await;
     assert_eq!(status, StatusCode::OK, "{json:#}");
     assert_eq!(recorded_machine(&fixture, &id).await, "m7g.xlarge");
+}
+
+/// Stands in for the cluster's setup emitters, which live outside this repository: setup creates
+/// the machines' identity and network, and the first deployment creates the machines.
+struct ClusterSetup;
+
+impl alien_terraform::TfEmitter for ClusterSetup {
+    fn emit(
+        &self,
+        _: &alien_core::import::EmitContext<'_>,
+    ) -> alien_core::Result<alien_terraform::TfFragment> {
+        Ok(Default::default())
+    }
+
+    fn emit_import_ref(
+        &self,
+        _: &alien_core::import::EmitContext<'_>,
+    ) -> alien_core::Result<hcl::expr::Expression> {
+        Ok(hcl::expr::Expression::Object(Default::default()))
+    }
+}
+
+impl alien_cloudformation::CfEmitter for ClusterSetup {
+    fn emit_resources(
+        &self,
+        _: &alien_core::import::EmitContext<'_>,
+    ) -> alien_core::Result<Vec<alien_cloudformation::CfResource>> {
+        Ok(Vec::new())
+    }
+
+    fn emit_import_ref(
+        &self,
+        _: &alien_core::import::EmitContext<'_>,
+    ) -> alien_core::Result<alien_cloudformation::CfExpression> {
+        Ok(alien_cloudformation::CfExpression::object([(
+            "clusterId",
+            alien_cloudformation::CfExpression::from("compute"),
+        )]))
+    }
+}
+
+/// The `compute` settings a CloudFormation stack created with the default parameters registers.
+/// The registration handler reads number parameters back from their strings.
+fn cloudformation_compute(prepared: &Stack, source: &Stack, settings: &StackSettings) -> Value {
+    fn find<'a>(value: &'a Value) -> Option<&'a Value> {
+        match value {
+            Value::Object(map) => map
+                .get("compute")
+                .filter(|compute| compute.get("pools").is_some())
+                .or_else(|| map.values().find_map(find)),
+            Value::Array(items) => items.iter().find_map(find),
+            _ => None,
+        }
+    }
+    fn resolve(value: &Value, parameters: &Value) -> Value {
+        match value {
+            Value::Object(map) => match map.get("Ref").and_then(Value::as_str) {
+                Some(name) if parameters[name]["Type"] == "Number" => {
+                    let default = &parameters[name]["Default"];
+                    default.as_str().map_or_else(
+                        || default.clone(),
+                        |text| text.parse::<u64>().unwrap().into(),
+                    )
+                }
+                Some(name) => parameters[name]["Default"].clone(),
+                None => map
+                    .iter()
+                    .map(|(key, value)| (key.clone(), resolve(value, parameters)))
+                    .collect(),
+            },
+            value => value.clone(),
+        }
+    }
+    let mut registry = alien_cloudformation::CfRegistry::built_in();
+    for resource_type in [
+        ComputeCluster::RESOURCE_TYPE,
+        Container::RESOURCE_TYPE,
+        Daemon::RESOURCE_TYPE,
+    ] {
+        registry.register(resource_type, Platform::Aws, ClusterSetup);
+    }
+    let template = alien_cloudformation::generate_cloudformation_template(
+        prepared,
+        alien_cloudformation::CloudFormationOptions {
+            registry: &registry,
+            target: alien_cloudformation::CloudFormationTarget::Aws,
+            source_stack: source,
+            stack_settings: settings.clone(),
+            setup_target: "aws".to_string(),
+            setup_fingerprint: "test".to_string(),
+            setup_fingerprint_version: 1,
+            registration: alien_cloudformation::RegistrationMode::CustomResource {
+                lambda_arn: "arn:aws:lambda:us-east-1:111122223333:function:register".to_string(),
+                callback_url: None,
+            },
+            description: None,
+            management_trust: Default::default(),
+            pins: Default::default(),
+        },
+    )
+    .expect("the template renders");
+    let template = serde_json::to_value(&template).unwrap();
+    for section in ["Resources", "Outputs"] {
+        assert!(
+            !template[section].to_string().contains("m7g."),
+            "{section} name a machine"
+        );
+    }
+    let compute = find(&template["Resources"]).expect("the registration carries the pools");
+    resolve(compute, &template["Parameters"])
+}
+
+/// The `compute` settings a Terraform module applied with the default variables registers.
+fn terraform_compute(prepared: &Stack, settings: &StackSettings) -> Value {
+    let mut registry = alien_terraform::TfRegistry::built_in();
+    for resource_type in [
+        ComputeCluster::RESOURCE_TYPE,
+        Container::RESOURCE_TYPE,
+        Daemon::RESOURCE_TYPE,
+    ] {
+        registry.register(resource_type, Platform::Aws, ClusterSetup);
+    }
+    let module = alien_terraform::generate_terraform_module(
+        prepared,
+        alien_terraform::TerraformTarget::Aws,
+        alien_terraform::TerraformOptions {
+            registry: &registry,
+            display_name: None,
+            stack_settings: settings.clone(),
+            registration: None,
+            setup_identity: None,
+            helm_install: None,
+            supported_aws_regions: Vec::new(),
+            pins: Default::default(),
+        },
+    )
+    .expect("the module renders");
+    for (name, body) in module.iter() {
+        assert!(!body.contains("m7g."), "{name} names a machine");
+    }
+    let variables = module
+        .iter()
+        .find(|(name, _)| *name == "variables.tf")
+        .map(|(_, body)| body.to_string())
+        .unwrap();
+    let variables: hcl::Body = hcl::parse(&variables).unwrap();
+    variables
+        .blocks()
+        .flat_map(|block| block.body().attributes())
+        .filter_map(|attribute| match attribute.expr() {
+            hcl::Expression::String(default) => serde_json::from_str::<Value>(default).ok(),
+            _ => None,
+        })
+        .find_map(|settings| settings.get("compute").cloned())
+        .expect("the module's settings carry the pools")
+}
+
+/// A setup template is prepared without the daemon rule, so it plans a smaller machine than
+/// registration. Nothing setup creates or sends may carry that machine: the deployment runs the
+/// one registration planned, and the next release neither asks for setup nor replaces machines.
+#[tokio::test]
+async fn an_automatic_pool_whose_template_planned_a_smaller_machine_runs_the_bigger_one() {
+    let automatic = settings(SetupManagement::Manual, None);
+    let request = aws_s3_import_request("acme-prod", "us-east-1", "unused", "unused");
+    let template_config = DeploymentConfig {
+        stack_settings: automatic.clone(),
+        ..config(&request)
+    };
+    let prepared = PreflightRunner::new()
+        .apply_mutations(
+            release("2"),
+            &StackState::new(Platform::Aws),
+            &template_config,
+        )
+        .await
+        .expect("the setup prepares");
+    assert_eq!(
+        machine_in(&prepared.resources["compute"].config),
+        "m7g.xlarge",
+        "the template plans without the daemons"
+    );
+    for (setup, compute) in [
+        (
+            "CloudFormation",
+            cloudformation_compute(&prepared, &release("2"), &automatic),
+        ),
+        ("Terraform", terraform_compute(&prepared, &automatic)),
+    ] {
+        let registered = StackSettings {
+            compute: Some(serde_json::from_value(compute).unwrap()),
+            ..automatic.clone()
+        };
+        assert_eq!(registered, automatic, "{setup} registers no machine");
+
+        let fixture = fixture(release("2")).await;
+        let request = registration_with(fixture.release_id.clone(), registered, release("2")).await;
+        let (status, json) = register(&fixture, &request).await;
+        assert_eq!(status, StatusCode::CREATED, "{setup}: {json:#}");
+        let id = serde_json::from_value::<StackImportResponse>(json)
+            .unwrap()
+            .deployment_id;
+
+        // The first deployment runs what registration recorded.
+        let metadata = stored(&fixture, &id).await.runtime_metadata.unwrap();
+        let recorded = metadata.prepared_stack.unwrap();
+        assert_eq!(
+            machine_in(&recorded.resources["compute"].config),
+            "m7g.2xlarge",
+            "{setup}"
+        );
+        assert_eq!(recorded_machine(&fixture, &id).await, "m7g.2xlarge");
+        assert!(metadata.setup_update_authorization.is_none(), "{setup}");
+
+        // Planned again before anything runs, it stays the same.
+        let (planned, _) = plan_update(&fixture, &id, release("2"), &request)
+            .await
+            .unwrap_or_else(|error| panic!("{setup}: {error}"));
+        assert_eq!(
+            planned.setup_update_digest(),
+            recorded.setup_update_digest(),
+            "{setup}"
+        );
+
+        run(
+            &fixture,
+            &id,
+            release("2"),
+            fixture.release_id.as_deref().unwrap(),
+            DeploymentStatus::Running,
+            ResourceStatus::Running,
+        )
+        .await;
+        let mut next = release("2");
+        next.resources
+            .get_mut("worker")
+            .unwrap()
+            .config
+            .downcast_mut::<Container>()
+            .unwrap()
+            .code = ContainerCode::Image {
+            image: "worker:2".to_string(),
+        };
+        let (planned, _) = plan_update(&fixture, &id, next, &request)
+            .await
+            .unwrap_or_else(|error| panic!("{setup}: {error}"));
+        assert_eq!(
+            planned.setup_update_digest(),
+            recorded.setup_update_digest(),
+            "{setup}: the release needs no setup"
+        );
+        let state = stored(&fixture, &id).await.stack_state.unwrap();
+        assert_eq!(
+            planned.resources["compute"].config, state.resources["compute"].config,
+            "{setup}: the cluster does not change"
+        );
+    }
 }
