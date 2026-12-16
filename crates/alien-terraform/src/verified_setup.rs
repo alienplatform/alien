@@ -36,7 +36,7 @@ use crate::{
 pub(crate) fn readme_inputs(target: TerraformTarget) -> String {
     let reader_role = match target.cloud_platform() {
         alien_core::Platform::Gcp => "",
-        _ => "- `management_external_id`: ExternalId shown with the reservation. With it the module creates the role `<setup_reservation_id>-management`: the managing identity can assume it, with that ExternalId, to read the setup record and list its bucket, and nothing else. Without this role, a managing identity that can only assume roles cannot read the record, so the deployment does not become active and `terraform destroy` cannot finish.\n",
+        _ => "- `management_external_id`: ExternalId shown with the reservation. With it the module creates the role `<setup_reservation_id>-management`: the managing identity can assume it, with that ExternalId, to read the setup record and list its bucket, and nothing else. Without this role, a managing identity that can only assume roles cannot read the record, so the deployment does not become active. Keep the value set afterwards: removing it deletes the role, and `terraform destroy` of an active deployment then cannot finish.\n",
     };
     format!("Verified setup (instead of `token`):\n\n- `setup_reservation_id`: deployment ID reserved for this setup.\n- `enrollment_code`: one-use code issued with the reservation. It is valid for one hour and needed only until the first apply succeeds.\n- `setup_record_bucket`: name of a new bucket this module creates. It holds the setup record at `setup/<setup_reservation_id>/intent.json`, which only the managing identity can read. The manager reads the record to activate the deployment, and checks that it is gone before it deletes the deployment on `terraform destroy`.\n{reader_role}\nSet either `token` or `setup_reservation_id`. A module applied with `token` keeps registering with it.")
 }
@@ -387,8 +387,9 @@ resource "aws_s3_bucket_policy" "setup_record" {
 }
 
 resource "aws_iam_role" "setup_record" {
-  count = local.setup_record_enabled && nonsensitive(var.management_external_id != "") ? 1 : 0
-  name  = "${var.setup_reservation_id}-management"
+  count       = local.setup_record_enabled && nonsensitive(var.management_external_id != "") ? 1 : 0
+  name        = "${var.setup_reservation_id}-management"
+  description = "Reads this deployment's setup record, and nothing else."
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
