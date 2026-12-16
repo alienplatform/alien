@@ -2545,7 +2545,17 @@ fn add_compute_parameters(
     runtime_scale: &HashMap<String, CapacityGroupScalePolicy>,
     compute: Option<&alien_core::ComputeSettings>,
 ) -> Result<()> {
-    let plan = alien_core::compute_planner::plan_compute(stack, Platform::Aws, compute)?;
+    // An install may run a machine without room for its daemons, and CloudFormation refuses a
+    // stack update whose parameter value is no longer allowed. Registration refuses such a
+    // machine for a new install.
+    let plan = alien_core::compute_planner::plan_compute_with_gates(
+        stack,
+        Platform::Aws,
+        compute,
+        None,
+        None,
+        None,
+    )?;
     for group in compute_capacity_groups(stack) {
         let Some(selection) = compute.and_then(|settings| settings.pools.get(&group.group_id))
         else {

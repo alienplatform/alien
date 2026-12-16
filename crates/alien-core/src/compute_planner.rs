@@ -217,7 +217,7 @@ pub fn plan_compute_with_room(
         selected_settings,
         previous_state,
         room,
-        &DaemonRoom::default(),
+        Some(&DaemonRoom::default()),
     )
 }
 
@@ -238,16 +238,16 @@ pub struct DaemonRoom {
 }
 
 /// [`plan_compute_with_room`] for a caller that knows the deployment's input values and
-/// installed state, as [`DaemonRoom`] describes.
+/// installed state, as [`DaemonRoom`] describes. `None` leaves the daemons' room out of the
+/// plan, for a caller that knows neither and must not refuse or move what an install runs.
 pub fn plan_compute_with_gates(
     stack: &Stack,
     platform: Platform,
     selected_settings: Option<&crate::ComputeSettings>,
     previous_state: Option<&StackState>,
     room: Option<&dyn MachineRoom>,
-    daemon_room: &DaemonRoom,
+    daemon_room: Option<&DaemonRoom>,
 ) -> Result<ComputePlan, ErrorData> {
-    let enabled_gates = &daemon_room.enabled_gates;
     let mut resolved_stack = stack.clone();
     crate::container_resources::resolve_container_resources(
         &mut resolved_stack,
@@ -327,7 +327,16 @@ pub fn plan_compute_with_gates(
         }
     }
     let stack = &resolved_stack;
-    let mut groups = collect_workload_groups(stack, enabled_gates)?;
+    let mut groups = match daemon_room {
+        Some(daemon_room) => collect_workload_groups(stack, &daemon_room.enabled_gates)?,
+        None => {
+            let mut groups = collect_workload_groups(stack, &HashSet::new())?;
+            for group in groups.values_mut() {
+                group.machine_load = PoolMachineLoad::default();
+            }
+            groups
+        }
+    };
     merge_explicit_compute_groups(stack, &mut groups)?;
 
     let mut pool_ids: Vec<String> = groups.keys().cloned().collect();
@@ -454,7 +463,9 @@ pub fn plan_compute_with_gates(
         // machines. A settled pool that moved to make room before picks the same way again,
         // and so keeps the machine it moved to.
         let load = &group.machine_load;
-        let installed_machine = daemon_room.settled_pools.get(&pool_id).map(String::as_str);
+        let installed_machine = daemon_room
+            .and_then(|daemon_room| daemon_room.settled_pools.get(&pool_id))
+            .map(String::as_str);
         if machine_override.is_none()
             && (installed_machine.is_none() || recommended.machine() != installed_machine)
             && recommended
@@ -3691,7 +3702,7 @@ mod tests {
             Some(&settings),
             None,
             None,
-            &daemon_room,
+            Some(&daemon_room),
         )
         .unwrap();
         plan.pools
@@ -3798,7 +3809,7 @@ mod tests {
                 Some(&settings),
                 None,
                 None,
-                &daemon_room,
+                Some(&daemon_room),
             )
             .unwrap()
             .pools

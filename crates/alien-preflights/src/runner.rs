@@ -474,6 +474,27 @@ impl PreflightRunner {
         Ok(changed.then_some(updated))
     }
 
+    /// [`Self::apply_mutations`] for a deployment, whose state and inputs are known: each pool
+    /// gets room for its daemons first.
+    #[cfg(feature = "runtime-checks")]
+    async fn apply_deployment_mutations(
+        &self,
+        stack: Stack,
+        stack_state: &StackState,
+        config: &DeploymentConfig,
+    ) -> Result<Stack> {
+        use crate::StackMutation as _;
+        let compute = crate::mutations::ComputeClusterMutation;
+        let config = compute
+            .make_room_for_daemons(stack.clone(), stack_state, config)
+            .context(ErrorData::StackMutationFailed {
+                mutation_name: compute.description().to_string(),
+                message: "Mutation execution failed".to_string(),
+                resource_id: None,
+            })?;
+        self.apply_mutations(stack, stack_state, &config).await
+    }
+
     /// Apply all stack mutations to a stack.
     ///
     /// Mutations are evaluated incrementally: each mutation's `should_run()` is checked
@@ -813,7 +834,10 @@ impl PreflightRunner {
             .await?;
         let config = chosen_config.as_ref().unwrap_or(config);
         let uses_extensions = uses_extension_features(&stack);
-        let mutated_stack = match self.apply_mutations(stack, stack_state, config).await {
+        let mutated_stack = match self
+            .apply_deployment_mutations(stack, stack_state, config)
+            .await
+        {
             Ok(mutated_stack) => mutated_stack,
             // An extension the compile checks refused can make a mutation fail on it too; the
             // refusal is what the developer has to fix, so it is reported first.

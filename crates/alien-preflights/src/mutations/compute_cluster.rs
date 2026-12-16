@@ -43,6 +43,7 @@ impl ComputeClusterMutation {
         stack_state: &StackState,
         config: &DeploymentConfig,
         room: Option<&dyn MachineRoom>,
+        check_daemon_room: bool,
     ) -> Result<DeploymentConfig> {
         let mut resolved_config = config.clone();
         if matches!(
@@ -61,8 +62,16 @@ impl ComputeClusterMutation {
                     .pools
                     .extend(installed.clone());
             }
-            let enabled_gates = enabled_workload_gates(stack, config, stack_state.platform);
-            let settled = settled_daemon_pools(stack, stack_state, config, &enabled_gates)
+            let daemon_room = check_daemon_room
+                .then(|| {
+                    let enabled_gates = enabled_workload_gates(stack, config, stack_state.platform);
+                    let settled = settled_daemon_pools(stack, stack_state, config, &enabled_gates)?;
+                    Ok(DaemonRoom {
+                        enabled_gates,
+                        settled_pools: settled.into_iter().collect(),
+                    })
+                })
+                .transpose()
                 .context(crate::error::ErrorData::StackMutationFailed {
                     mutation_name: self.description().to_string(),
                     message: "Could not resolve deployment compute choices".to_string(),
@@ -74,10 +83,7 @@ impl ComputeClusterMutation {
                 planning_settings.as_ref(),
                 Some(stack_state),
                 room,
-                &DaemonRoom {
-                    enabled_gates,
-                    settled_pools: settled.into_iter().collect(),
-                },
+                daemon_room.as_ref(),
             )
             .context(crate::error::ErrorData::StackMutationFailed {
                 mutation_name: self.description().to_string(),
@@ -157,7 +163,8 @@ impl ComputeClusterMutation {
         room: &dyn MachineRoom,
     ) -> Result<DeploymentConfig> {
         let stack = place_unplaced_cloud_containers(stack, stack_state.platform)?;
-        let resolved = self.resolve_compute_settings(&stack, stack_state, config, Some(room))?;
+        let resolved =
+            self.resolve_compute_settings(&stack, stack_state, config, Some(room), true)?;
         let installed: Vec<&str> = created_groups(stack_state);
         let mut chosen = config.clone();
         let Some(resolved) = resolved.stack_settings.compute else {
@@ -175,6 +182,50 @@ impl ComputeClusterMutation {
         }
         Ok(chosen)
     }
+
+    /// Settings in which each pool that chooses its machine automatically has one with room for
+    /// its daemons next to a container replica. Refuses a machine without that room, except on
+    /// an installed pool that already runs so.
+    ///
+    /// The mutation does not apply this rule: it also prepares setup templates and the stack a
+    /// registration installs, where the inputs and what is installed are unknown, and there the
+    /// rule would refuse or move a running install. `stack_state` and `config` must be the
+    /// deployment's own.
+    pub fn make_room_for_daemons(
+        &self,
+        stack: Stack,
+        stack_state: &StackState,
+        config: &DeploymentConfig,
+    ) -> Result<DeploymentConfig> {
+        let stack = place_unplaced_cloud_containers(stack, stack_state.platform)?;
+        let resolved = self.resolve_compute_settings(&stack, stack_state, config, None, true)?;
+        let mut chosen = config.clone();
+        let Some(resolved) = resolved.stack_settings.compute else {
+            return Ok(chosen);
+        };
+        let settings = chosen.stack_settings.compute.get_or_insert_default();
+        for (pool_id, selection) in resolved.pools {
+            let choice_is_automatic = match settings.pools.get(&pool_id) {
+                Some(saved) => saved.machine().is_none(),
+                None => release_machine(&stack, &pool_id).is_none(),
+            };
+            if choice_is_automatic {
+                settings.pools.insert(pool_id, selection);
+            }
+        }
+        Ok(chosen)
+    }
+}
+
+/// The machine the release's cluster names for a pool.
+fn release_machine<'a>(stack: &'a Stack, pool_id: &str) -> Option<&'a str> {
+    stack
+        .resources
+        .values()
+        .filter_map(|entry| entry.config.downcast_ref::<ComputeCluster>())
+        .flat_map(|cluster| &cluster.capacity_groups)
+        .find(|group| group.group_id == pool_id)
+        .and_then(|group| group.instance_type.as_deref())
 }
 
 /// The inputs known to turn on a gated daemon or container, so the capacity check counts what
@@ -214,25 +265,6 @@ fn enabled_workload_gates(
         .collect()
 }
 
-/// Whether a pool that runs daemons is not settled ([`settled_daemon_pools`]).
-fn unsettled_daemon_pool(
-    stack: &Stack,
-    stack_state: &StackState,
-    config: &DeploymentConfig,
-) -> bool {
-    let gates = enabled_workload_gates(stack, config, stack_state.platform);
-    let (Ok(loads), Ok(settled)) = (
-        pool_machine_loads(stack, &gates),
-        settled_daemon_pools(stack, stack_state, config, &gates),
-    ) else {
-        // The mutation reports the error.
-        return true;
-    };
-    loads
-        .iter()
-        .any(|(pool_id, load)| !load.daemons.is_empty() && !settled.contains_key(pool_id))
-}
-
 /// Pools whose daemon room failure only warns, with the machine each runs today.
 ///
 /// A pool is settled when its machines run (created in `stack_state`), the deployment asks for
@@ -260,15 +292,6 @@ fn settled_daemon_pools(
             ) && workload_pool(&state.config).as_deref() == Some(pool_id)
         })
     };
-    let release_machine = |pool_id: &str| {
-        stack
-            .resources
-            .values()
-            .filter_map(|entry| entry.config.downcast_ref::<ComputeCluster>())
-            .flat_map(|cluster| &cluster.capacity_groups)
-            .find(|group| group.group_id == pool_id)
-            .and_then(|group| group.instance_type.as_deref())
-    };
     let chosen = config.stack_settings.compute.as_ref();
     Ok(stack_state
         .resources
@@ -288,7 +311,9 @@ fn settled_daemon_pools(
                         && selection.min_size() == group.min_size
                         && selection.max_size() == group.max_size
                 }
-                None => release_machine(&group.group_id).is_none_or(|chosen| chosen == machine),
+                None => {
+                    release_machine(stack, &group.group_id).is_none_or(|chosen| chosen == machine)
+                }
             };
             let load = loads.get(&group.group_id)?;
             (unchanged
@@ -327,15 +352,6 @@ impl StackMutation for ComputeClusterMutation {
         }
         if stack_state.platform == Platform::Kubernetes {
             return false;
-        }
-        // A pool's daemon room is checked when a workload it counts does not run yet, even when
-        // the prepared cluster has nothing to change.
-        if matches!(
-            stack_state.platform,
-            Platform::Aws | Platform::Gcp | Platform::Azure
-        ) && unsettled_daemon_pool(stack, stack_state, config)
-        {
-            return true;
         }
         // A pool takes the deployment's data disk choice even when nothing else
         // would rerun the mutation: Machines pools have no provider machine to
@@ -481,7 +497,8 @@ impl StackMutation for ComputeClusterMutation {
         config: &DeploymentConfig,
     ) -> Result<Stack> {
         let stack = place_unplaced_cloud_containers(stack, stack_state.platform)?;
-        let resolved_config = self.resolve_compute_settings(&stack, stack_state, config, None)?;
+        let resolved_config =
+            self.resolve_compute_settings(&stack, stack_state, config, None, false)?;
         // Resolve only for this mutation. Persisted settings retain the absent
         // machine so the next resource update is planned automatically too.
         let config = &resolved_config;
@@ -1962,6 +1979,19 @@ mod tests {
         config
     }
 
+    /// The mutation as a deployment runs it, after each pool got room for its daemons.
+    async fn prepare_for_deployment(
+        stack: Stack,
+        stack_state: &StackState,
+        config: &DeploymentConfig,
+    ) -> Result<Stack> {
+        let config =
+            ComputeClusterMutation.make_room_for_daemons(stack.clone(), stack_state, config)?;
+        ComputeClusterMutation
+            .mutate(stack, stack_state, &config)
+            .await
+    }
+
     const GATED_WORKER_REFUSAL: &str = "Pool 'general' needs 4.00 vCPU and 3.0 GiB on each machine (daemons 'agent': 2.00 vCPU, 1.0 GiB; largest container replica 'worker': 2.00 vCPU, 2.0 GiB) but machine type m7i.xlarge has 3.50 vCPU and 15.0 GiB after the system reserve. Choose a bigger machine type.";
 
     #[tokio::test]
@@ -1980,13 +2010,12 @@ mod tests {
                 deployment_config_with_compute_pool("m7i.xlarge", 2, 2),
                 value,
             );
-            let result = ComputeClusterMutation
-                .mutate(
-                    gated_worker_stack(default),
-                    &StackState::new(Platform::Aws),
-                    &config,
-                )
-                .await;
+            let result = prepare_for_deployment(
+                gated_worker_stack(default),
+                &StackState::new(Platform::Aws),
+                &config,
+            )
+            .await;
             if refused {
                 let error = result.expect_err("a turned-on worker does not fit next to the agent");
                 assert_eq!(error.code, "STACK_MUTATION_FAILED");
@@ -2005,14 +2034,13 @@ mod tests {
             deployment_config_with_compute_pool("m7i.2xlarge", 2, 2),
             Some(true),
         );
-        ComputeClusterMutation
-            .mutate(
-                gated_worker_stack(Some(false)),
-                &StackState::new(Platform::Aws),
-                &config,
-            )
-            .await
-            .expect("an 8 vCPU machine holds the agent and the worker");
+        prepare_for_deployment(
+            gated_worker_stack(Some(false)),
+            &StackState::new(Platform::Aws),
+            &config,
+        )
+        .await
+        .expect("an 8 vCPU machine holds the agent and the worker");
     }
 
     /// A recorded setup "yes" outranks a `false` default while the input still gates a
@@ -2032,14 +2060,13 @@ mod tests {
             .clone();
         objects.enabled_when = Some("workerEnabled".into());
         stack.resources.insert("objects".to_string(), objects);
-        let error = ComputeClusterMutation
-            .mutate(
-                stack,
-                &StackState::new(Platform::Aws),
-                &deployment_config_with_compute_pool("m7i.xlarge", 2, 2),
-            )
-            .await
-            .expect_err("the recorded yes keeps the worker next to the agent");
+        let error = prepare_for_deployment(
+            stack,
+            &StackState::new(Platform::Aws),
+            &deployment_config_with_compute_pool("m7i.xlarge", 2, 2),
+        )
+        .await
+        .expect_err("the recorded yes keeps the worker next to the agent");
         assert!(error.to_string().contains(GATED_WORKER_REFUSAL), "{error}");
     }
 
@@ -2068,14 +2095,13 @@ mod tests {
         };
         let mut picks = Vec::new();
         for enabled in [false, true] {
-            let prepared = ComputeClusterMutation
-                .mutate(
-                    gated_worker_stack(Some(false)),
-                    &StackState::new(Platform::Aws),
-                    &automatic(enabled),
-                )
-                .await
-                .unwrap_or_else(|error| panic!("worker enabled {enabled}: {error}"));
+            let prepared = prepare_for_deployment(
+                gated_worker_stack(Some(false)),
+                &StackState::new(Platform::Aws),
+                &automatic(enabled),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("worker enabled {enabled}: {error}"));
             let group = prepared.resources["compute"]
                 .config
                 .downcast_ref::<ComputeCluster>()
