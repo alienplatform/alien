@@ -14,7 +14,8 @@ use alien_core::{
     compute_planner::{
         capacity_group_requirements, check_pool_capacity, default_persistent_failure_domains,
         generated_pool_scale_policy, plan_compute_with_gates, plan_compute_with_state,
-        pool_machine_loads, validate_compute_pool_selection, DaemonRoom, MachineRoom,
+        pool_machine_loads, validate_compute_pool_selection, workload_pool, DaemonRoom,
+        MachineRoom,
     },
     instance_catalog::{self, WorkloadRequirements},
     CapacityGroup, CapacityGroupScalePolicy, ComputeCluster, ComputePoolSelection, ComputeSettings,
@@ -75,7 +76,7 @@ impl ComputeClusterMutation {
                 room,
                 &DaemonRoom {
                     enabled_gates,
-                    settled_pools: settled.keys().cloned().collect(),
+                    settled_pools: settled.into_iter().collect(),
                 },
             )
             .context(crate::error::ErrorData::StackMutationFailed {
@@ -87,18 +88,13 @@ impl ComputeClusterMutation {
                 .stack_settings
                 .compute
                 .get_or_insert_default();
-            for mut pool in plan.pools {
+            for pool in plan.pools {
                 if !pool.warnings.is_empty() {
-                    if pool.selected.machine() == settled.get(&pool.pool_id).map(String::as_str) {
-                        warn!(
-                            pool = %pool.pool_id,
-                            "The installed pool has no room for its daemons on every machine; the release goes ahead on the machines it has, and the scheduler leaves a daemon off a full machine: {}",
-                            pool.warnings.join("; ")
-                        );
-                    } else {
-                        // The automatic machine moved anyway: that is a compute change.
-                        pool.errors.append(&mut pool.warnings);
-                    }
+                    warn!(
+                        pool = %pool.pool_id,
+                        "The installed pool has no room for its daemons on every machine; the release goes ahead on the machines it has, and the scheduler leaves a daemon off a full machine: {}",
+                        pool.warnings.join("; ")
+                    );
                 }
                 if !pool.errors.is_empty() {
                     if let Some(kept) = installed.get(&pool.pool_id) {
@@ -240,7 +236,8 @@ fn unsettled_daemon_pool(
 /// Pools whose daemon room failure only warns, with the machine each runs today.
 ///
 /// A pool is settled when its machines run (created in `stack_state`), the deployment asks for
-/// the same machine and count, and every workload the daemon rule counts on it already runs. A
+/// the same machine and count, and every workload the daemon rule counts on it already runs on
+/// it (a workload the release moves from another pool has not run here). A
 /// running install can be short of daemon room (the scheduler leaves a daemon off a full
 /// machine), so a release that changes nothing on the pool must not stop it. A new pool, a
 /// compute change, or a counted workload that does not run yet (new, turned on, or never came
@@ -252,7 +249,7 @@ fn settled_daemon_pools(
     enabled_gates: &HashSet<String>,
 ) -> alien_error::Result<BTreeMap<String, String>, alien_core::ErrorData> {
     let loads = pool_machine_loads(stack, enabled_gates)?;
-    let runs = |id: &String| {
+    let runs_on = |pool_id: &str, id: &String| {
         stack_state.resources.get(id).is_some_and(|state| {
             matches!(
                 state.status,
@@ -260,7 +257,7 @@ fn settled_daemon_pools(
                     | ResourceStatus::Updating
                     | ResourceStatus::UpdateFailed
                     | ResourceStatus::RefreshFailed
-            )
+            ) && workload_pool(&state.config).as_deref() == Some(pool_id)
         })
     };
     let release_machine = |pool_id: &str| {
@@ -294,8 +291,13 @@ fn settled_daemon_pools(
                 None => release_machine(&group.group_id).is_none_or(|chosen| chosen == machine),
             };
             let load = loads.get(&group.group_id)?;
-            (unchanged && load.daemons.iter().chain(&load.containers).all(runs))
-                .then(|| (group.group_id.clone(), machine.to_string()))
+            (unchanged
+                && load
+                    .daemons
+                    .iter()
+                    .chain(&load.containers)
+                    .all(|id| runs_on(&group.group_id, id)))
+            .then(|| (group.group_id.clone(), machine.to_string()))
         })
         .collect())
 }

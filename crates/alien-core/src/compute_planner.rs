@@ -230,9 +230,11 @@ pub struct DaemonRoom {
     /// since it may be off.
     pub enabled_gates: HashSet<String>,
     /// Pools that run today and that the release changes nothing for that the daemon rule
-    /// counts. Their automatic machine is not moved to make room for the daemons, and a
-    /// daemon rule failure is reported in [`ComputePoolPlan::warnings`] instead of `errors`.
-    pub settled_pools: HashSet<String>,
+    /// counts, with the machine each runs. An automatic pick that lands on that machine is
+    /// not moved to make room for the daemons, and a daemon rule failure on it is reported in
+    /// [`ComputePoolPlan::warnings`] instead of `errors`. Any other machine is checked as a
+    /// change.
+    pub settled_pools: HashMap<String, String>,
 }
 
 /// [`plan_compute_with_room`] for a caller that knows the deployment's input values and
@@ -447,12 +449,14 @@ pub fn plan_compute_with_gates(
         let mut recommended = pick(&sizing)?;
         // Daemons take room on every machine. When the automatic machine cannot hold them next
         // to the containers, pick again sized for that. A machine that holds them is kept, so
-        // only a pick the capacity check would refuse moves. A settled pool keeps its machine:
-        // a release that changes nothing on it does not replace its machines.
+        // only a pick the capacity check would refuse moves. A settled pool whose pick is the
+        // machine it runs keeps it: a release that changes nothing on it does not replace its
+        // machines. A settled pool that moved to make room before picks the same way again,
+        // and so keeps the machine it moved to.
         let load = &group.machine_load;
-        let settled = daemon_room.settled_pools.contains(&pool_id);
+        let installed_machine = daemon_room.settled_pools.get(&pool_id).map(String::as_str);
         if machine_override.is_none()
-            && !settled
+            && (installed_machine.is_none() || recommended.machine() != installed_machine)
             && recommended
                 .machine()
                 .and_then(|machine| instance_catalog::find_instance_type(platform, machine))
@@ -533,7 +537,7 @@ pub fn plan_compute_with_gates(
             } else if let Err(message) =
                 check_pool_daemon_room(platform, &pool_id, &selected_choice, &group.machine_load)
             {
-                if settled {
+                if installed_machine.is_some() && selected_choice.machine() == installed_machine {
                     warnings.push(message);
                 } else {
                     errors.push(message);
@@ -919,6 +923,22 @@ pub fn pool_machine_loads(
         .collect())
 }
 
+/// The pool a container or a cluster daemon runs on, as the planner places it. `None` for any
+/// other resource and for a daemon without a cluster.
+pub fn workload_pool(resource: &crate::Resource) -> Option<String> {
+    if let Some(container) = resource.downcast_ref::<Container>() {
+        return Some(
+            container
+                .pool
+                .clone()
+                .unwrap_or_else(|| needed_container_pool(container).to_string()),
+        );
+    }
+    let daemon = resource.downcast_ref::<Daemon>()?;
+    daemon.cluster.as_ref()?;
+    Some(daemon.pool.clone().unwrap_or_else(|| "general".to_string()))
+}
+
 fn collect_workload_groups(
     stack: &Stack,
     enabled_gates: &HashSet<String>,
@@ -932,30 +952,28 @@ fn collect_workload_groups(
             .enabled_when
             .as_ref()
             .is_none_or(|input| enabled_gates.contains(input));
-        if let Some(container) = entry.config.downcast_ref::<Container>() {
-            let pool = container
-                .pool
-                .clone()
-                .unwrap_or_else(|| needed_container_pool(container).to_string());
+        let Some(pool) = workload_pool(&entry.config) else {
+            continue;
+        };
+        let load = loads.entry(pool.clone()).or_default();
+        let workload = if let Some(container) = entry.config.downcast_ref::<Container>() {
             let workload = Workload::from_container(container)?;
             if certain {
-                loads
-                    .entry(pool.clone())
-                    .or_default()
-                    .add_container(&workload);
+                load.add_container(&workload);
             }
-            groups.entry(pool).or_default().push(workload);
-        }
-        if let Some(daemon) = entry.config.downcast_ref::<Daemon>() {
-            if daemon.cluster.is_some() {
-                let pool = daemon.pool.clone().unwrap_or_else(|| "general".to_string());
-                let workload = Workload::from_daemon(daemon)?;
-                if certain {
-                    loads.entry(pool.clone()).or_default().add_daemon(&workload);
-                }
-                groups.entry(pool).or_default().push(workload);
+            workload
+        } else {
+            let daemon = entry
+                .config
+                .downcast_ref::<Daemon>()
+                .expect("workload_pool places only containers and daemons");
+            let workload = Workload::from_daemon(daemon)?;
+            if certain {
+                load.add_daemon(&workload);
             }
-        }
+            workload
+        };
+        groups.entry(pool).or_default().push(workload);
     }
 
     let mut planned = HashMap::new();
@@ -3762,16 +3780,16 @@ mod tests {
         );
     }
 
-    /// A settled pool only warns about daemon room, and keeps refusing what the fleet and
-    /// one-replica checks refuse.
+    /// A settled pool only warns about daemon room on the machine it runs, and keeps refusing
+    /// what the fleet and one-replica checks refuse. Any other machine is a change.
     #[test]
     fn a_settled_pool_warns_about_daemon_room_and_still_refuses_a_fleet_too_small() {
-        let plan = |stack: &Stack, pool: serde_json::Value| {
+        let plan_on = |installed: &str, stack: &Stack, pool: serde_json::Value| {
             let settings: ComputeSettings =
                 serde_json::from_value(serde_json::json!({ "pools": { "general": pool } }))
                     .unwrap();
             let daemon_room = DaemonRoom {
-                settled_pools: ["general".to_string()].into(),
+                settled_pools: [("general".to_string(), installed.to_string())].into(),
                 ..Default::default()
             };
             plan_compute_with_gates(
@@ -3788,6 +3806,7 @@ mod tests {
             .find(|pool| pool.pool_id == "general")
             .unwrap()
         };
+        let plan = |stack: &Stack, pool: serde_json::Value| plan_on("m7i.xlarge", stack, pool);
         let stack = daemon_fit_stack(vec![
             daemon("agent", "2", "1Gi"),
             container("api", "2", "2Gi", 1),
@@ -3796,6 +3815,11 @@ mod tests {
         assert!(pool.errors.is_empty(), "{:?}", pool.errors);
         assert_eq!(pool.warnings.len(), 1, "{:?}", pool.warnings);
         assert!(pool.warnings[0].starts_with("Pool 'general' needs 4.00 vCPU"));
+
+        let pool = plan_on("m7i.2xlarge", &stack, fixed(2, "m7i.xlarge"));
+        assert_eq!(pool.warnings, Vec::<String>::new());
+        assert_eq!(pool.errors.len(), 1, "{:?}", pool.errors);
+        assert!(pool.errors[0].starts_with("Pool 'general' needs 4.00 vCPU"));
 
         let stack = daemon_fit_stack(vec![
             daemon("agent", "2", "1Gi"),
