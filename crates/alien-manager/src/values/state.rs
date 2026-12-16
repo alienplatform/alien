@@ -7,6 +7,7 @@
 
 use alien_core::{EnvironmentVariable, EnvironmentVariableType, Stack, StackState};
 
+use super::hydrate::replace_overlapping;
 use super::{StoredValue, ValueKind, ValueScope, ValueStore};
 use crate::auth::Subject;
 use crate::config::ManagerConfig;
@@ -175,6 +176,27 @@ impl HeldValues {
     }
 }
 
+/// The stack of the deployment's release, and the deployment with the values this manager
+/// stores for it now; `None` when the release is gone.
+pub async fn with_release_stack(
+    values: Option<&ValueStore>,
+    release_store: &dyn ReleaseStore,
+    deployment: &DeploymentRecord,
+) -> Result<Option<(Stack, DeploymentRecord)>> {
+    let Some(stack) = release_stack(release_store, deployment).await? else {
+        return Ok(None);
+    };
+    let stored = match values {
+        Some(values) => {
+            values
+                .list(&ValueScope::deployment(&deployment.id)?)
+                .await?
+        }
+        None => Vec::new(),
+    };
+    Ok(Some((stack, with_stored_values(deployment, &stored))))
+}
+
 /// The stack of the release a deployment runs or is moving to; `None` when
 /// the release is gone.
 async fn release_stack(
@@ -249,10 +271,9 @@ fn planned_targets(deployment: &DeploymentRecord, name: &str) -> Option<Vec<Stri
 /// against what the sender planned.
 fn with_stored_values(deployment: &DeploymentRecord, stored: &[StoredValue]) -> DeploymentRecord {
     let mut held = deployment.clone();
-    let variables = held.user_environment_variables.get_or_insert_with(Vec::new);
+    let mut variables = Vec::new();
     for value in stored {
         if let Some(name) = value.slot.env_name() {
-            variables.retain(|have| have.name != name);
             variables.push(EnvironmentVariable {
                 name: name.to_string(),
                 value: value.value.clone(),
@@ -268,6 +289,10 @@ fn with_stored_values(deployment: &DeploymentRecord, stored: &[StoredValue]) -> 
             }
         }
     }
+    replace_overlapping(
+        held.user_environment_variables.get_or_insert_with(Vec::new),
+        variables,
+    );
     held
 }
 

@@ -1442,31 +1442,31 @@ fn secrets_vault_is_addressable(stack_state: &StackState) -> bool {
             .is_some_and(|resource| resource.remote_binding_params.is_some())
 }
 
-/// Refuses two secrets of one name meant for different Workers that read the same vault: it
+/// Refuses a secret that has different values for two Workers that read the same vault: it
 /// holds one value per name, so one Worker would start with the other's.
 fn refuse_shared_vault_conflict(
     stack: &Stack,
     platform: Platform,
     config: &DeploymentConfig,
 ) -> Result<()> {
-    let vault_workers = alien_core::vault_backed_workers(stack, platform);
-    let variables = &config.environment_variables.variables;
-    for (index, first) in variables.iter().enumerate() {
-        for second in &variables[index + 1..] {
-            if first.name == ENV_ALIEN_COMMANDS_TOKEN
-                || first.value == second.value
-                || alien_core::shared_target(&first.target_resources, &second.target_resources)
-                    .is_some()
-            {
-                continue;
-            }
-            if let Some(shared) =
-                alien_core::environment_conflict(first.into(), second.into(), &vault_workers)
-            {
+    let mut values: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+    for worker in alien_core::vault_backed_workers(stack, platform) {
+        // The last variable of a name wins, as in a workload's environment.
+        let own: BTreeMap<&str, &str> = config
+            .environment_variables
+            .variables
+            .iter()
+            .filter(|var| var.var_type == EnvironmentVariableType::Secret)
+            .filter(|var| var.name != ENV_ALIEN_COMMANDS_TOKEN)
+            .filter(|var| alien_core::environment_variable_applies(&var.target_resources, worker))
+            .map(|var| (var.name.as_str(), var.value.as_str()))
+            .collect();
+        for (name, value) in own {
+            let (other, other_value) = *values.entry(name).or_insert((worker, value));
+            if other_value != value {
                 return Err(AlienError::new(ErrorData::InvalidEnvironmentVariables {
                     message: format!(
-                        "Secret '{}' has different values for {shared}. Use two variable names",
-                        first.name
+                        "Secret '{name}' has different values for Workers '{other}' and '{worker}', which read secrets from one shared vault. Use two variable names"
                     ),
                 }));
             }
@@ -2432,21 +2432,14 @@ mod tests {
         state.resources.insert("api".to_string(), recorded.clone());
         let outcome = resume_unchanged_failed_resources(&mut state, &stack_with(same), |_| true)
             .expect("retry");
-        assert_eq!(
-            outcome.retried,
-            ["api"],
-            "an unchanged refresh failure resumes"
-        );
+        assert_eq!(outcome.retried, ["api"], "an unchanged refresh failure resumes");
 
         let (fixed, _) = failed_worker_with_deployer_secret("api:v2", "1");
         let mut state = StackState::new(Platform::Aws);
         state.resources.insert("api".to_string(), recorded);
         let outcome = resume_unchanged_failed_resources(&mut state, &stack_with(fixed), |_| true)
             .expect("retry");
-        assert!(
-            outcome.retried.is_empty(),
-            "a changed config is not re-applied as it was"
-        );
+        assert!(outcome.retried.is_empty(), "a changed config is not re-applied as it was");
         assert_eq!(state.resources["api"].status, ResourceStatus::RefreshFailed);
         assert_eq!(outcome.unresumed.len(), 1);
     }
@@ -3570,6 +3563,16 @@ mod tests {
         assert!(error.message.contains("API_KEY") && error.message.contains("'jobs'"));
         assert!(!error.message.contains("for-"), "{}", error.message);
         assert!(refuse_shared_vault_conflict(&stack, Platform::Kubernetes, &shared).is_ok());
+
+        // A value for every workload and another one for a single Worker.
+        let everywhere = |value: &str| EnvironmentVariable {
+            target_resources: None,
+            ..secret(value, "")
+        };
+        let overridden = config(vec![everywhere("for-all"), secret("for-jobs", "jobs")]);
+        assert!(refuse_shared_vault_conflict(&stack, Platform::Aws, &overridden).is_err());
+        let replaced = config(vec![secret("for-jobs", "jobs"), everywhere("for-all")]);
+        assert!(refuse_shared_vault_conflict(&stack, Platform::Aws, &replaced).is_ok());
     }
 
     #[test]

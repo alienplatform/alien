@@ -13,7 +13,7 @@ use crate::traits::deployment_store::DeploymentRecord;
 /// Otherwise each slot's stored value must still match the digest the sender
 /// planned with, and its kind must match. A missing or changed value fails the
 /// whole deployment: nothing runs with a value the sender did not plan.
-/// Loaded variables replace same-named ones the record carries for the same workloads; loaded inputs
+/// Loaded variables replace same-named ones whose targets overlap theirs; loaded inputs
 /// are added to the record's and the config's `input_values`.
 pub async fn hydrate_held_values<'a>(
     store: Option<&ValueStore>,
@@ -59,13 +59,7 @@ pub async fn hydrate_held_values<'a>(
     let existing = hydrated
         .user_environment_variables
         .get_or_insert_with(Vec::new);
-    existing.retain(|have| {
-        !variables.iter().any(|held| {
-            held.name == have.name
-                && shared_target(&held.target_resources, &have.target_resources).is_some()
-        })
-    });
-    existing.extend(variables);
+    replace_overlapping(existing, variables);
     for (id, value) in inputs {
         if let Some(config) = hydrated.deployment_config.as_mut() {
             config.input_values.insert(id.clone(), value.clone());
@@ -73,6 +67,20 @@ pub async fn hydrate_held_values<'a>(
         hydrated.input_values.insert(id, value);
     }
     Ok(Cow::Owned(hydrated))
+}
+
+/// Adds `held`, dropping the variables whose name and workloads it takes over.
+pub(super) fn replace_overlapping(
+    variables: &mut Vec<EnvironmentVariable>,
+    held: Vec<EnvironmentVariable>,
+) {
+    variables.retain(|have| {
+        !held.iter().any(|held| {
+            held.name == have.name
+                && shared_target(&held.target_resources, &have.target_resources).is_some()
+        })
+    });
+    variables.extend(held);
 }
 
 /// The value `held` names, loaded from `store`.

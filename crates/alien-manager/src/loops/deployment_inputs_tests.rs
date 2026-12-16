@@ -1,5 +1,5 @@
 //! Deployments whose stack inputs map one variable name twice, run through the manager's
-//! deployment loop from the state a manager that skipped both inputs left behind.
+//! deployment loop starting with both inputs answered and neither variable delivered.
 
 use super::parity_tests::test_manager;
 use super::{DeploymentLoop, ProcessOptions};
@@ -19,8 +19,8 @@ use std::sync::Arc;
 const COLLECTOR_KEY: &str = "value-for-collector";
 const WEB_KEY: &str = "value-for-web";
 
-/// Two Workers and two inputs. `mapped` is false for the stack whose deployment looks the way
-/// a manager left it that skipped both inputs: no variable of either, both answers stored.
+/// Two Workers and two inputs. A deployment of the stack with `mapped` false has both answers
+/// stored and no variable of either.
 fn stack(mapped: bool, web_targets: &[&str]) -> Stack {
     let worker = |id: &str| {
         Worker::new(id.to_string())

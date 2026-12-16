@@ -2188,10 +2188,9 @@ pub(crate) fn resolve_input_environment(
 }
 
 /// The same set for the push loop, which never fails on it, with a sentence for
-/// each input it leaves out. Before inputs resolved here, a push delivered the
-/// deployment's own variables and could not fail, so an input that doesn't
-/// resolve, or that gives a workload a variable another input also gives it, is
-/// skipped rather than holding the deployment.
+/// each input it leaves out. An input that doesn't resolve, or that gives a
+/// workload a variable another input also gives it, must not hold a running
+/// deployment, so it is skipped.
 fn push_input_environment(
     stack: &alien_core::Stack,
     deployment: &DeploymentRecord,
@@ -2313,7 +2312,7 @@ fn input_conflicts(
 
 /// What a push of `stack` leaves out of the deployment's environment, to show on the
 /// deployment.
-fn inputs_not_applied(
+pub(crate) fn inputs_not_applied(
     stack: &alien_core::Stack,
     deployment: &DeploymentRecord,
 ) -> Option<AlienError> {
@@ -2326,14 +2325,17 @@ fn inputs_not_applied(
     })
 }
 
-fn is_inputs_not_applied(error: &AlienError) -> bool {
+pub(crate) fn is_inputs_not_applied(error: &AlienError) -> bool {
     error.code == "STACK_INPUTS_NOT_APPLIED"
 }
 
 /// Whether this step may start showing inputs it doesn't apply. A Running deployment that
 /// is only checked keeps the status it has: its owner learns of the inputs with the next
-/// update, and the error then stays for as long as it is true.
-fn shows_inputs_not_applied(status: DeploymentStatus, shown: Option<&AlienError>) -> bool {
+/// update, and the error then stays while it is true and no failure replaces it.
+pub(crate) fn shows_inputs_not_applied(
+    status: DeploymentStatus,
+    shown: Option<&AlienError>,
+) -> bool {
     !matches!(
         status,
         DeploymentStatus::Running | DeploymentStatus::RefreshFailed
@@ -8448,7 +8450,7 @@ fn needs_provision_capability(status: DeploymentStatus) -> bool {
     )
 }
 
-fn deployment_record_error(error: &Option<serde_json::Value>) -> Option<AlienError> {
+pub(crate) fn deployment_record_error(error: &Option<serde_json::Value>) -> Option<AlienError> {
     let error = error
         .clone()
         .and_then(|value| serde_json::from_value::<AlienError>(value).ok());
@@ -8456,7 +8458,7 @@ fn deployment_record_error(error: &Option<serde_json::Value>) -> Option<AlienErr
 }
 
 /// Parse a status string (kebab-case, as stored in the DB) to `DeploymentStatus`.
-fn parse_status(status: &str) -> DeploymentStatus {
+pub(crate) fn parse_status(status: &str) -> DeploymentStatus {
     match status {
         "pending" => DeploymentStatus::Pending,
         "preflights-failed" => DeploymentStatus::PreflightsFailed,

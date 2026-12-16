@@ -5,10 +5,10 @@ use alien_error::AlienError;
 use crate::error::Result;
 use crate::{CheckResult, CompileTimeCheck};
 use alien_core::{
-    environment_conflict, vault_backed_workers, Container, Daemon, ErrorData, Platform, Stack,
-    StackInputDefaultValue, StackInputDefinition, StackInputGenerate, StackInputKind,
-    StackInputProvider, StackInputValidation, Worker, STACK_INPUT_GENERATE_MAX_LENGTH,
-    STACK_INPUT_GENERATE_MIN_LENGTH,
+    environment_conflict, is_deployer_secret_input, vault_backed_workers, Container, Daemon,
+    ErrorData, Platform, Stack, StackInputDefaultValue, StackInputDefinition, StackInputGenerate,
+    StackInputKind, StackInputProvider, StackInputValidation, Worker,
+    STACK_INPUT_GENERATE_MAX_LENGTH, STACK_INPUT_GENERATE_MIN_LENGTH,
 };
 
 /// Validates stack input definitions before release/package generation.
@@ -109,10 +109,14 @@ impl CompileTimeCheck for StackInputEnvironmentConflictsCheck {
                 if never_apply_together(first, second) {
                     continue;
                 }
+                // One input has one value, and a deployer secret is stored under its input's id.
+                let one_vault_entry = first.id != second.id
+                    && !is_deployer_secret_input(first)
+                    && !is_deployer_secret_input(second);
                 let Some(shared) = environment_conflict(
                     first_mapping.delivery(&first.kind),
                     second_mapping.delivery(&second.kind),
-                    &vault_workers,
+                    if one_vault_entry { &vault_workers } else { &[] },
                 ) else {
                     continue;
                 };
@@ -128,7 +132,7 @@ impl CompileTimeCheck for StackInputEnvironmentConflictsCheck {
                     result.add_error(conflict);
                 } else {
                     result.add_warning(format!(
-                        "{conflict}. A deployment that answers both inputs is refused"
+                        "{conflict}. A deployment that answers both inputs is refused or runs without them"
                     ));
                 }
             }
@@ -802,13 +806,29 @@ mod tests {
         );
 
         // Cloud Workers read secrets from one vault by variable name.
-        let vault = vec![secret("one", api), secret("two", jobs)];
+        let developer = |id: &str, targets| {
+            let mut input = secret(id, targets);
+            input.provided_by = vec![StackInputProvider::Developer];
+            input
+        };
+        let vault = vec![developer("one", api), developer("two", jobs)];
         let aws = check(vault.clone(), Platform::Aws).await;
         assert_eq!(
             aws.errors,
             ["Environment variable 'API_KEY' is set by both stack input 'one' and stack input 'two' on Workers 'api' and 'jobs', which read secrets from one shared vault. Give them targets that don't overlap, or use two variable names"]
         );
         assert!(check(vault, Platform::Kubernetes).await.success);
+
+        let deployer = check(vec![secret("one", api), secret("two", jobs)], Platform::Aws).await;
+        assert!(deployer.success && deployer.warnings.is_empty());
+        let shared = check(vec![secret("one", api), secret("two", api)], Platform::Aws).await;
+        assert_eq!(shared.errors.len(), 1);
+
+        let mut twice = developer("one", api);
+        let mut second = twice.env[0].clone();
+        second.target_resources = Some(vec!["jobs".to_string()]);
+        twice.env.push(second);
+        assert!(check(vec![twice], Platform::Aws).await.success);
     }
 
     #[tokio::test]
