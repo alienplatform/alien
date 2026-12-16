@@ -427,6 +427,7 @@ fn aws_module_creates_a_role_that_only_reads_its_own_record() {
     let common = common_variables(TerraformTarget::Aws);
     // 54 characters with its prefix: one more than a role name can hold with `-management`.
     let long_id = "a".repeat(50);
+    let fits_id = "a".repeat(49);
     let tests = format!(
         r#"
 mock_provider "aws" {{
@@ -498,6 +499,20 @@ run "the_role_reads_one_object_and_requires_the_external_id" {{
   assert {{
     condition     = !strcontains(nonsensitive(jsonencode([terraform_data.this.input, aws_s3_object.setup_record[0].content])), "dep_test-management")
     error_message = "The role is not part of the registration or of the record."
+  }}
+}}
+
+run "the_longest_id_that_fits_a_role_name_is_accepted" {{
+  command = plan
+  variables {{
+    setup_reservation_id   = "dep_{fits_id}"
+    enrollment_code        = "{ENROLLMENT_CODE}"
+    setup_record_bucket    = "acme-setup-record"
+    management_external_id = "{EXTERNAL_ID}"
+  }}
+  assert {{
+    condition     = length(aws_iam_role.setup_record[0].name) == 64
+    error_message = "A 53-character ID names a 64-character role."
   }}
 }}
 

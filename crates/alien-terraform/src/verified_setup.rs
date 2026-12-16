@@ -343,9 +343,12 @@ fn quoted(value: &str) -> String {
 ///
 /// To prove deletion the manager first reads the object, and needs S3's 404:
 /// S3 gives it only to a caller that may list the bucket, and answers 403
-/// otherwise. AWS does not document whether a grant limited to a prefix counts,
-/// so the role lists its bucket without one. The bucket holds nothing but the
-/// record. Role names are at most 64 characters, so longer IDs are refused.
+/// otherwise. AWS does not document whether a grant limited to a prefix counts.
+/// The role, new here, lists its bucket without one; the bucket policy keeps the
+/// prefix it always had. The bucket holds nothing but the record.
+///
+/// The role name `<id>-management` must fit IAM's 64 characters, so IDs over 53
+/// are refused.
 const AWS_RECORD: &str = r#"
 resource "aws_s3_bucket" "setup_record" {
   count  = local.setup_record_enabled ? 1 : 0
@@ -391,12 +394,6 @@ resource "aws_iam_role" "setup_record" {
   count       = local.setup_record_enabled && nonsensitive(var.management_external_id != "") ? 1 : 0
   name        = "${var.setup_reservation_id}-management"
   description = "Reads this deployment's setup record, and nothing else."
-  lifecycle {
-    precondition {
-      condition     = length(var.setup_reservation_id) <= 53
-      error_message = "setup_reservation_id is too long for the setup record role name: use the deployment ID from the setup page."
-    }
-  }
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
@@ -414,6 +411,12 @@ resource "aws_iam_role" "setup_record" {
       },
     ]
   })
+  lifecycle {
+    precondition {
+      condition     = length(var.setup_reservation_id) <= 53
+      error_message = "setup_reservation_id must be at most 53 characters to name its management role: use the deployment ID from the setup page."
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "setup_record" {
