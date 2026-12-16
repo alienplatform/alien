@@ -837,8 +837,8 @@ mod tests {
     use alien_azure_clients::AzureClientConfigExt as _;
     use alien_bindings::{BindingsProvider, BindingsProviderApi};
     use alien_core::{
-        ClientConfig, EnvironmentVariablesSnapshot, Platform, RuntimeMetadata, SetupScaffolding,
-        StackSettings, Storage,
+        ClientConfig, EnvironmentVariablesSnapshot, Platform, ResourceRef, RuntimeMetadata,
+        SetupScaffolding, StackSettings, Storage, Worker, WorkerCode,
     };
     use alien_infra::{
         DefaultPlatformServiceProvider, MockPlatformServiceProvider, StackResourceStateExt,
@@ -3108,6 +3108,89 @@ mod tests {
             "unchanged failed runtime resource must resume, got {:?}",
             live.status
         );
+    }
+
+    /// A setup retry stays in progress while a resource that failed its first start waits for a
+    /// dependency the same setup is still updating.
+    #[tokio::test]
+    async fn a_setup_retry_finishes_the_dependency_a_failed_create_waits_for() {
+        let image_worker = |id: &str, image: &str| {
+            Worker::new(id.to_string())
+                .code(WorkerCode::Image {
+                    image: image.to_string(),
+                })
+                .permissions("default".to_string())
+                .build()
+        };
+        let setup_stack = |image: &str, agent: Worker| {
+            let mut stack = Stack::new("test".to_string())
+                .add(
+                    image_worker("setup-machines", image),
+                    ResourceLifecycle::Frozen,
+                )
+                .add(agent, ResourceLifecycle::Frozen)
+                .build();
+            stack.resources["setup-agent"]
+                .dependencies
+                .push(ResourceRef::new("worker".into(), "setup-machines"));
+            stack
+        };
+        let settle = |mut state: DeploymentState| async move {
+            for _ in 0..40 {
+                if state.status != DeploymentStatus::InitialSetup {
+                    break;
+                }
+                state = handle_initial_setup(
+                    state,
+                    config(),
+                    ClientConfig::Test,
+                    Arc::new(DefaultPlatformServiceProvider::default()),
+                )
+                .await
+                .expect("setup step")
+                .state;
+            }
+            state
+        };
+
+        let mut broken = image_worker("setup-agent", "test:v1");
+        broken
+            .environment
+            .insert("SIMULATE_STAY_EXHAUSTION".into(), "2".into());
+        let mut state = settle(resumed_test_setup(
+            StackState::new(Platform::Test),
+            setup_stack("test:v1", broken),
+        ))
+        .await;
+        assert_eq!(state.status, DeploymentStatus::InitialSetupFailed);
+        let resources = &state.stack_state.as_ref().unwrap().resources;
+        assert_eq!(resources["setup-machines"].status, ResourceStatus::Running);
+        assert_eq!(
+            resources["setup-agent"].status,
+            ResourceStatus::ProvisionFailed
+        );
+
+        let corrected = setup_stack("test:v2", image_worker("setup-agent", "test:v2"));
+        state.runtime_metadata.as_mut().unwrap().prepared_stack = Some(corrected.clone());
+        let resumed = retry_failed_setup_resources(
+            state.stack_state.as_mut().unwrap(),
+            state.runtime_metadata.as_ref().unwrap(),
+            &config(),
+        )
+        .expect("accept the retry");
+        assert!(
+            resumed.is_empty(),
+            "the changed create is left to the executor, resumed {resumed:?}"
+        );
+        state.status = DeploymentStatus::InitialSetup;
+        let state = settle(state).await;
+
+        assert_eq!(state.status, DeploymentStatus::Provisioning);
+        for id in ["setup-machines", "setup-agent"] {
+            let resource = &state.stack_state.as_ref().unwrap().resources[id];
+            assert_eq!(resource.status, ResourceStatus::Running);
+            assert_eq!(resource.config, corrected.resources[id].config);
+        }
     }
 
     #[tokio::test]
