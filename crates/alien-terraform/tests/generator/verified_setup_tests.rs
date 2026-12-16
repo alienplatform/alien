@@ -425,6 +425,8 @@ fn aws_module_creates_a_role_that_only_reads_its_own_record() {
     let module = module(TerraformTarget::Aws);
     let mut files = stand_in_files(&module);
     let common = common_variables(TerraformTarget::Aws);
+    // 54 characters with its prefix: one more than a role name can hold with `-management`.
+    let long_id = "a".repeat(50);
     let tests = format!(
         r#"
 mock_provider "aws" {{
@@ -497,6 +499,17 @@ run "the_role_reads_one_object_and_requires_the_external_id" {{
     condition     = !strcontains(nonsensitive(jsonencode([terraform_data.this.input, aws_s3_object.setup_record[0].content])), "dep_test-management")
     error_message = "The role is not part of the registration or of the record."
   }}
+}}
+
+run "an_id_too_long_for_a_role_name_is_refused" {{
+  command = plan
+  variables {{
+    setup_reservation_id   = "dep_{long_id}"
+    enrollment_code        = "{ENROLLMENT_CODE}"
+    setup_record_bucket    = "acme-setup-record"
+    management_external_id = "{EXTERNAL_ID}"
+  }}
+  expect_failures = [aws_iam_role.setup_record]
 }}
 
 run "no_role_without_an_external_id" {{
