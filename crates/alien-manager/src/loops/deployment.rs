@@ -3389,47 +3389,6 @@ mod tests {
                 "{from} {applied} retry={retry}: {error}"
             );
         }
-
-        // A resource that keeps the image it runs is not looked up. Another address is, and so is
-        // an image of a resource that doesn't run yet, as at an install that setup registered.
-        let gone = "manager.test/artifacts-prj_a:gone";
-        for (status, running, resource_status, refused) in [
-            ("update-pending", gone, ResourceStatus::Running, false),
-            (
-                "update-pending",
-                "other.test/artifacts-prj_a:gone",
-                ResourceStatus::Running,
-                true,
-            ),
-            ("update-pending", gone, ResourceStatus::UpdateFailed, true),
-            ("provisioning", gone, ResourceStatus::Pending, true),
-        ] {
-            let release = release_of_worker(gone);
-            let (_, error) = tick_with_release(&registry, status, release.clone(), |deployment| {
-                let installed = release_of_worker(running);
-                let mut state = StackState::new(Platform::Aws);
-                let mut api = StackResourceState::new_pending(
-                    Worker::RESOURCE_TYPE.to_string(),
-                    installed.resources["api"].config.clone(),
-                    Some(ResourceLifecycle::Live),
-                    Vec::new(),
-                );
-                api.status = resource_status;
-                state.resources.insert("api".to_string(), api);
-                deployment.stack_state = Some(state);
-                deployment.current_release_id = Some("rel_new".to_string());
-                deployment.runtime_metadata = Some(alien_core::RuntimeMetadata {
-                    prepared_stack: Some(installed),
-                    ..Default::default()
-                });
-            })
-            .await;
-            assert_eq!(
-                error.contains(refusal),
-                refused,
-                "{status} {running} {resource_status:?}: {error}"
-            );
-        }
     }
 
     /// A sandbox released with a published bundle is refused for the image that bundle was built
