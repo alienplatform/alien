@@ -1032,8 +1032,8 @@ async fn setup_run_again_without_a_compute_choice_is_accepted_on_a_short_pool() 
     assert_eq!(recorded_machine(&fixture, &id).await, "m7g.xlarge");
 }
 
-/// Stands in for the cluster's setup emitters, which live outside this repository: setup creates
-/// the machines' identity and network, and the first deployment creates the machines.
+/// An empty setup emitter for the cluster, containers and daemons, which the built-in registries
+/// do not register.
 struct ClusterSetup;
 
 impl alien_terraform::TfEmitter for ClusterSetup {
@@ -1188,7 +1188,7 @@ fn terraform_compute(prepared: &Stack, settings: &StackSettings) -> Value {
 }
 
 /// A setup template is prepared without the daemon rule, so it plans a smaller machine than
-/// registration. Nothing setup creates or sends may carry that machine: the deployment runs the
+/// registration. The registration the template sends carries no machine: the deployment runs the
 /// one registration planned, and the next release neither asks for setup nor replaces machines.
 #[tokio::test]
 async fn an_automatic_pool_whose_template_planned_a_smaller_machine_runs_the_bigger_one() {

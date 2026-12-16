@@ -428,8 +428,9 @@ fn unsettled_daemon_pool(
 /// it (a workload the release moves from another pool has not run here). A running install can
 /// be short of daemon room (the scheduler leaves a daemon off a full machine), so a release that
 /// keeps the pool's machines and workloads must not stop it, even when it makes a running
-/// workload bigger. A new pool, a compute change, or a counted workload that does not run yet (new, turned on, or never came
-/// up, such as one that failed to provision) is not settled, and the failure refuses.
+/// workload bigger. A new pool, a compute change, or a counted workload that does not run yet
+/// (new, turned on, or never came up, such as one that failed to provision) is not settled, and
+/// the failure refuses.
 fn settled_daemon_pools(
     stack: &Stack,
     stack_state: &StackState,
@@ -2309,7 +2310,8 @@ mod tests {
 
     /// Setup registers again, without reading the quota, an automatic pool installed on
     /// `installed` next to a daemon of `agent_cpu` and `agent_memory`, which runs or never came
-    /// up, and a 1 vCPU container of `container_memory`. Returns the machine the pool gets, or the refusal.
+    /// up, and a 1 vCPU container of `container_memory`. Returns the machine the pool gets, or
+    /// the refusal.
     async fn azure_setup_run_again(
         installed: &str,
         agent_cpu: &str,
@@ -2435,7 +2437,8 @@ mod tests {
             "{outcomes:#?}"
         );
         assert_eq!(outcomes[1], Ok("Standard_D16s_v6".to_string()));
-        // No automatic machine of any series holds the daemon, as without the installed series.
+        // No automatic machine of any series holds the daemon, so planning fails already where a
+        // setup template plans the pool, and says which pool.
         assert!(
             refusal(
                 &outcomes[2],
