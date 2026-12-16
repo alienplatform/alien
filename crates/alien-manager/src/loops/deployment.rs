@@ -343,7 +343,6 @@ impl DeploymentLoop {
         };
         // An install that setup registered starts at `Provisioning`, and may still be applying a
         // release that is no longer the target. The target then starts with an update of its own.
-        // An install that recorded no release is taken to apply the target.
         // When a tick that began with the older release gets that far, the newer one is not
         // checked: it fails where it pulls the image, and a retry is checked.
         let applies_target = deployment
@@ -3391,27 +3390,45 @@ mod tests {
             );
         }
 
-        // An update that keeps the image the deployment runs is not refused, unless another
-        // manager ran it: then the image has a new address, and is pulled from there.
-        for (running, refused) in [
-            ("manager.test/artifacts-prj_a:gone", false),
-            ("other.test/artifacts-prj_a:gone", true),
+        // A resource that keeps the image it runs is not looked up. Another address is, and so is
+        // an image of a resource that doesn't run yet, as at an install that setup registered.
+        let gone = "manager.test/artifacts-prj_a:gone";
+        for (status, running, resource_status, refused) in [
+            ("update-pending", gone, ResourceStatus::Running, false),
+            (
+                "update-pending",
+                "other.test/artifacts-prj_a:gone",
+                ResourceStatus::Running,
+                true,
+            ),
+            ("update-pending", gone, ResourceStatus::UpdateFailed, true),
+            ("provisioning", gone, ResourceStatus::Pending, true),
         ] {
-            let release = release_of_worker("manager.test/artifacts-prj_a:gone");
-            let (_, error) =
-                tick_with_release(&registry, "update-pending", release.clone(), |deployment| {
-                    deployment.current_release_id = Some("rel_new".to_string());
-                    deployment.supplied_stacks = Some(SuppliedStacks {
-                        desired: Some(release.clone()),
-                        current: Some(release),
-                    });
-                    deployment.runtime_metadata = Some(alien_core::RuntimeMetadata {
-                        prepared_stack: Some(release_of_worker(running)),
-                        ..Default::default()
-                    });
-                })
-                .await;
-            assert_eq!(error.contains(refusal), refused, "{running}: {error}");
+            let release = release_of_worker(gone);
+            let (_, error) = tick_with_release(&registry, status, release.clone(), |deployment| {
+                let installed = release_of_worker(running);
+                let mut state = StackState::new(Platform::Aws);
+                let mut api = StackResourceState::new_pending(
+                    Worker::RESOURCE_TYPE.to_string(),
+                    installed.resources["api"].config.clone(),
+                    Some(ResourceLifecycle::Live),
+                    Vec::new(),
+                );
+                api.status = resource_status;
+                state.resources.insert("api".to_string(), api);
+                deployment.stack_state = Some(state);
+                deployment.current_release_id = Some("rel_new".to_string());
+                deployment.runtime_metadata = Some(alien_core::RuntimeMetadata {
+                    prepared_stack: Some(installed),
+                    ..Default::default()
+                });
+            })
+            .await;
+            assert_eq!(
+                error.contains(refusal),
+                refused,
+                "{status} {running} {resource_status:?}: {error}"
+            );
         }
     }
 

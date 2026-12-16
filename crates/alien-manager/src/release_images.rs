@@ -11,7 +11,7 @@ use alien_core::{
     image_rewrite::{strip_registry_host, strip_url_scheme},
     release_statement::code_image,
     sandbox_build_role::SANDBOX_BUNDLE_STORAGE_ID,
-    ResourceLifecycle, Sandbox, SandboxCode, Stack,
+    Resource, ResourceLifecycle, ResourceStatus, Sandbox, SandboxCode, Stack,
 };
 use alien_error::{AlienError, Context, IntoAlienError};
 use tracing::warn;
@@ -65,35 +65,22 @@ pub(crate) async fn ensure_in_registry(
         .stack_state
         .as_ref()
         .is_some_and(|state| state.resources.contains_key(SANDBOX_BUNDLE_STORAGE_ID));
-    // An update that keeps an image the deployment already runs from the same address may never
-    // pull it again, so it works even if the registry lost the image. Before the first release is
-    // installed, the prepared stack is the one being installed.
-    let running: Vec<&str> = deployment
-        .current_release_id
-        .as_ref()
-        .and(deployment.runtime_metadata.as_ref())
-        .and_then(|metadata| metadata.prepared_stack.as_ref())
-        .into_iter()
-        .flat_map(|installed| installed.resources())
-        .filter_map(|(_, entry)| code_image(&entry.config))
-        .collect();
     let deployed = stack
         .resources()
         .filter(|(resource_id, _)| !declined.contains(resource_id));
     let lookups = deployed.flat_map(|(resource_id, entry)| {
         let renders_bundle = has_bundle_storage && entry.lifecycle == ResourceLifecycle::Live;
-        let bundled_from = entry
-            .config
-            .downcast_ref::<Sandbox>()
-            .filter(|_| renders_bundle)
-            .and_then(|sandbox| match &sandbox.code {
-                SandboxCode::Image { bundled_from, .. } => bundled_from.as_deref(),
-                SandboxCode::Source { .. } => None,
-            });
-        code_image(&entry.config)
-            .into_iter()
-            .chain(bundled_from)
-            .filter(|image| !running.contains(image))
+        // A resource that keeps the image it runs from the same address may never pull it again,
+        // so an update that only changes its settings works even if the registry lost the image.
+        let running: Vec<&str> = deployment
+            .stack_state
+            .as_ref()
+            .and_then(|state| state.resources.get(resource_id))
+            .filter(|state| state.status == ResourceStatus::Running)
+            .map(|state| pulled_images(&state.config, renders_bundle).collect())
+            .unwrap_or_default();
+        pulled_images(&entry.config, renders_bundle)
+            .filter(move |image| !running.contains(image))
             .filter_map(|image| project_image(routes, host, &deployment.project_id, image))
             .map(move |(repository, reference)| async move {
                 let lookup = manifest_exists(routes, http, &repository, &reference);
@@ -120,6 +107,18 @@ pub(crate) async fn ensure_in_registry(
         }
     }
     Ok(all_answered)
+}
+
+/// The images deploying `resource` pulls from the registry.
+fn pulled_images(resource: &Resource, renders_bundle: bool) -> impl Iterator<Item = &str> {
+    let bundled_from = resource
+        .downcast_ref::<Sandbox>()
+        .filter(|_| renders_bundle)
+        .and_then(|sandbox| match &sandbox.code {
+            SandboxCode::Image { bundled_from, .. } => bundled_from.as_deref(),
+            SandboxCode::Source { .. } => None,
+        });
+    code_image(resource).into_iter().chain(bundled_from)
 }
 
 fn lookup_failed(repository: &str, reason: &str) -> AlienError<ErrorData> {
