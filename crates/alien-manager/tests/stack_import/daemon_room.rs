@@ -951,7 +951,7 @@ async fn an_automatic_pool_without_workloads_gets_a_machine() {
         .unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(
         machine_in(&planned.resources["compute"].config),
-        "m7g.xlarge"
+        "t4g.medium"
     );
 }
 
