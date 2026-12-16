@@ -455,7 +455,11 @@ pub fn plan_compute_with_gates(
                     }),
             )
         };
-        let mut recommended = pick(&sizing)?;
+        let mut recommended = pick(&sizing).map_err(|error| {
+            AlienError::new(ErrorData::GenericError {
+                message: format!("Pool '{pool_id}': {}", error.message),
+            })
+        })?;
         // Daemons take room on every machine. When the automatic machine cannot hold them next
         // to the containers, pick again sized for that. A machine that holds them is kept, so
         // only a pick the capacity check would refuse moves. A settled pool whose pick is the
@@ -849,6 +853,7 @@ pub fn check_pool_capacity(
     let memory = u64::from(machines) * per_machine_memory;
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     if cpu + f64::EPSILON < requirements.total_cpu_at_desired
+        || requirements.total_cpu_at_desired.is_nan()
         || memory < requirements.total_memory_bytes_at_desired
     {
         return Err(format!(
@@ -4019,6 +4024,21 @@ mod tests {
                 .iter()
                 .any(|option| option.machine == machine && option.available),
             "the list offers the pick"
+        );
+    }
+
+    #[test]
+    fn a_pool_whose_workloads_ask_for_cpu_that_is_not_a_number_is_refused() {
+        let stack = daemon_fit_stack(vec![container("api", "NaN", "2Gi", 1)]);
+        let settings: crate::ComputeSettings = serde_json::from_value(serde_json::json!({
+            "pools": {"general": {"mode": "fixed", "machines": 1, "machine": "m7g.xlarge"}}
+        }))
+        .unwrap();
+        let plan = plan_compute(&stack, Platform::Aws, Some(&settings));
+        assert_eq!(
+            plan.map(|plan| plan.pools[0].errors.clone())
+                .map_err(|e| e.to_string()),
+            Ok(vec!["Pool 'general' is too small for its workloads: 1 x m7g.xlarge has 3.50 vCPU and 15.0 GiB, and the workloads request NaN vCPU and 2.0 GiB at their desired replica counts".to_string()])
         );
     }
 
