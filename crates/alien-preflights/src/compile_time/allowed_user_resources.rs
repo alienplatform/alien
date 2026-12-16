@@ -67,6 +67,20 @@ impl CompileTimeCheck for AllowedUserResourcesCheck {
                 "The sandbox gateway permission profile is reserved for preflight".to_string(),
             );
         }
+        // Setup names the role that reads host daemons' secrets after this profile, and the
+        // machine agent accepts that role for any host daemon. IAM role names ignore case, so a
+        // name that differs only in case is reserved too.
+        if stack
+            .permissions
+            .profiles
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case(alien_core::DAEMON_SECRETS_PROFILE))
+        {
+            errors.push(format!(
+                "The permission profile name '{}' is reserved for reading host daemons' secrets. Choose a different name",
+                alien_core::DAEMON_SECRETS_PROFILE
+            ));
+        }
 
         // A grant scoped to the bundle bucket would reach it past its write guard.
         let management_profile = match &stack.permissions.management {
@@ -130,6 +144,16 @@ impl CompileTimeCheck for AllowedUserResourcesCheck {
             if resource_id.starts_with(SANDBOX_BUNDLE_STORAGE_ID) {
                 errors.push(format!(
                     "Resource ID '{resource_id}' starts with '{SANDBOX_BUNDLE_STORAGE_ID}', which is reserved for the bucket sandbox images are built from. Choose a different ID for the application resource"
+                ));
+                continue;
+            }
+
+            // Setup names the role that reads host daemons' secrets after this id.
+            if resource_id
+                .eq_ignore_ascii_case(&format!("{}-sa", alien_core::DAEMON_SECRETS_PROFILE))
+            {
+                errors.push(format!(
+                    "Resource ID '{resource_id}' is reserved for reading host daemons' secrets. Choose a different ID for the application resource"
                 ));
                 continue;
             }
@@ -542,6 +566,45 @@ mod tests {
             .errors
             .iter()
             .any(|e| e.contains("reserved for the sandbox gateway")));
+    }
+
+    /// Setup creates the role that reads host daemons' secrets under this profile's name.
+    #[tokio::test]
+    async fn the_host_daemon_reader_profile_and_role_are_reserved() {
+        for name in ["daemon-secrets", "Daemon-Secrets"] {
+            let mut stack = Stack::new("test-stack".to_string()).build();
+            stack.permissions.profiles.insert(
+                name.to_string(),
+                alien_core::permissions::PermissionProfile::new(),
+            );
+            let result = AllowedUserResourcesCheck
+                .check(&stack, Platform::Aws)
+                .await
+                .unwrap();
+            assert!(!result.success, "{name}");
+            assert!(
+                result
+                    .errors
+                    .iter()
+                    .any(|e| e.contains("reserved for reading host daemons' secrets")),
+                "{:?}",
+                result.errors
+            );
+        }
+        for id in ["daemon-secrets-sa", "Daemon-Secrets-SA"] {
+            let account = alien_core::ServiceAccount::new(id.to_string()).build();
+            let stack = Stack::new("test-stack".to_string())
+                .add(account, ResourceLifecycle::Frozen)
+                .build();
+            let result = AllowedUserResourcesCheck
+                .check(&stack, Platform::Aws)
+                .await
+                .unwrap();
+            assert!(result
+                .errors
+                .iter()
+                .any(|e| e.contains("reserved for reading host daemons' secrets")));
+        }
     }
 
     #[tokio::test]

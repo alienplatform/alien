@@ -108,6 +108,27 @@ impl CfEmitter for AwsServiceAccountEmitter {
     }
 }
 
+/// The roles of the stack's compute cluster machines, both node generations.
+pub(crate) fn compute_node_role_arns(ctx: &EmitContext<'_>) -> Vec<CfExpression> {
+    let mut role_arns = Vec::new();
+    for (id, entry) in ctx.stack.resources() {
+        if entry.config.downcast_ref::<ComputeCluster>().is_some() {
+            if let Some(logical_id) = ctx.name_for(id) {
+                role_arns.push(CfExpression::get_att(
+                    format!("{logical_id}InstanceRole"),
+                    "Arn",
+                ));
+                // An exact ARN condition can retain both node generations without
+                // resolving a not-yet-created role or adding a dependency cycle.
+                role_arns.push(CfExpression::sub(format!(
+                    "arn:${{AWS::Partition}}:iam::${{AWS::AccountId}}:role/${{AWS::StackName}}-{id}-isolation-v1"
+                )));
+            }
+        }
+    }
+    role_arns
+}
+
 fn service_account_trust_policy(
     ctx: &EmitContext<'_>,
     service_account: &ServiceAccount,
@@ -154,7 +175,7 @@ fn service_account_trust_policy(
     let mut services = BTreeSet::new();
     let mut role_arns = Vec::new();
 
-    for (id, entry) in ctx.stack.resources() {
+    for (_id, entry) in ctx.stack.resources() {
         if let Some(function) = entry.config.downcast_ref::<Worker>() {
             if Some(function.permissions.as_str()) == profile_name {
                 services.insert("lambda.amazonaws.com");
@@ -165,20 +186,8 @@ fn service_account_trust_policy(
                 services.insert("codebuild.amazonaws.com");
             }
         }
-        if entry.config.downcast_ref::<ComputeCluster>().is_some() {
-            if let Some(logical_id) = ctx.name_for(id) {
-                role_arns.push(CfExpression::get_att(
-                    format!("{logical_id}InstanceRole"),
-                    "Arn",
-                ));
-                // An exact ARN condition can retain both node generations without
-                // resolving a not-yet-created role or adding a dependency cycle.
-                role_arns.push(CfExpression::sub(format!(
-                    "arn:${{AWS::Partition}}:iam::${{AWS::AccountId}}:role/${{AWS::StackName}}-{id}-isolation-v1"
-                )));
-            }
-        }
     }
+    role_arns.extend(compute_node_role_arns(ctx));
 
     // Explicit impersonation grants require trust as well as an IAM action.
     // Use exact role ARN conditions to avoid role creation dependency cycles.

@@ -128,20 +128,8 @@ fn trust_principals(ctx: &EmitContext<'_>, service_account: &ServiceAccount) -> 
                 services.insert("codebuild.amazonaws.com");
             }
         }
-        if let Some(cluster) = entry.config.downcast_ref::<ComputeCluster>() {
-            // Build the ARN from the deterministic role name instead of
-            // traversing the compute-cluster IAM resource. The compute role's
-            // execute policy may reference this service-account role; a direct
-            // traversal here would therefore create a Terraform dependency
-            // cycle between the two roles.
-            for suffix in ["instances", "isolation-v1"] {
-                role_arns.push(expr::template(format!(
-                    "arn:aws:iam::${{data.aws_caller_identity.current.account_id}}:role/${{local.resource_prefix}}-{}-{suffix}",
-                    cluster.id
-                )));
-            }
-        }
     }
+    role_arns.extend(compute_node_role_arns(ctx));
 
     // Explicit impersonation grants require trust as well as an IAM action.
     // Use exact role ARN conditions to avoid role creation dependency cycles.
@@ -163,7 +151,31 @@ fn trust_principals(ctx: &EmitContext<'_>, service_account: &ServiceAccount) -> 
     }
 }
 
-fn trust_assume_role_policy(services: &[&str], role_arns: Vec<Expression>) -> Expression {
+/// The roles of the stack's compute cluster machines, both node generations.
+pub(crate) fn compute_node_role_arns(ctx: &EmitContext<'_>) -> Vec<Expression> {
+    let mut role_arns = Vec::new();
+    for (_id, entry) in ctx.stack.resources() {
+        if let Some(cluster) = entry.config.downcast_ref::<ComputeCluster>() {
+            // Build the ARN from the deterministic role name instead of
+            // traversing the compute-cluster IAM resource. The compute role's
+            // execute policy may reference this service-account role; a direct
+            // traversal here would therefore create a Terraform dependency
+            // cycle between the two roles.
+            for suffix in ["instances", "isolation-v1"] {
+                role_arns.push(expr::template(format!(
+                    "arn:aws:iam::${{data.aws_caller_identity.current.account_id}}:role/${{local.resource_prefix}}-{}-{suffix}",
+                    cluster.id
+                )));
+            }
+        }
+    }
+    role_arns
+}
+
+pub(crate) fn trust_assume_role_policy(
+    services: &[&str],
+    role_arns: Vec<Expression>,
+) -> Expression {
     if role_arns.is_empty() {
         return service_assume_role_policy(services);
     }

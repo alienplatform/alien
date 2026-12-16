@@ -47,25 +47,19 @@ impl StackMutation for SecretsVaultMutation {
 
         let explicitly_configured = stack.resources.contains_key(SECRETS_VAULT_ID)
             || config.external_bindings.has(SECRETS_VAULT_ID);
-        // Containers and daemons on AWS machines receive their secret values
-        // through this vault rather than through the machine control plane.
-        // Only new installs opt in: adding the vault and read grants to an
-        // installed stack would make ordinary releases require setup. Installed
-        // stacks keep their current secret path until setup is re-run.
-        let machine_workloads = machine_secrets_opted_in(stack_state, config)
-            && !machine_workload_profiles(stack).is_empty();
-        let worker_needs_vault = stack.resources.values().any(|entry| {
-            entry.config.resource_type() == Worker::RESOURCE_TYPE
-                && (!SecretDelivery::resolve(stack_state.platform, ComputeKind::Worker)
-                    .is_native_projection()
-                    || config.monitoring.is_some())
-        });
+        // The role that reads host daemons' secrets belongs to this vault. Only a setup
+        // package's emitters create it, and a package is prepared against an empty state
+        // outside a setup run; a direct setup creates no such role, so it doesn't take the
+        // vault for it. A host daemon has no profile to carry the grant
+        // `machine_secrets_installed` looks for, so an installed vault is what keeps it.
+        let host_daemon_reader = stack_state.platform == Platform::Aws
+            && alien_core::needs_daemon_secrets_reader(stack)
+            && ((stack_state.resources.is_empty() && !config.setup_run)
+                || stack_state.resources.contains_key(SECRETS_VAULT_ID));
 
         explicitly_configured
-            || machine_workloads
-            || alien_core::sandbox_egress::has_sandbox_gateway(stack)
-            || worker_needs_vault
-            || azure_setup_needs_vault(stack, stack_state, config)
+            || host_daemon_reader
+            || vault_needed_besides_daemon_reader(stack, stack_state, config)
     }
 
     async fn mutate(
@@ -801,6 +795,46 @@ fn machine_secrets_opted_in(stack_state: &StackState, config: &DeploymentConfig)
             || machine_secrets_installed(stack_state))
 }
 
+/// Whether an AWS setup package, prepared as `stack` with `stack_state` and `config`, has the
+/// secrets vault only for the role that reads host daemons' secrets. A prepared stack that needs
+/// the reader holds the vault, and the vault's id is reserved, so the vault being in `stack`
+/// does not count as a reason.
+pub fn secrets_vault_only_for_daemon_reader(
+    stack: &Stack,
+    stack_state: &StackState,
+    config: &DeploymentConfig,
+) -> bool {
+    alien_core::needs_daemon_secrets_reader(stack)
+        && !config.external_bindings.has(SECRETS_VAULT_ID)
+        && !vault_needed_besides_daemon_reader(stack, stack_state, config)
+}
+
+/// Every reason for the vault other than a vault already in the stack or bound externally, and
+/// the host daemons' reader role.
+fn vault_needed_besides_daemon_reader(
+    stack: &Stack,
+    stack_state: &StackState,
+    config: &DeploymentConfig,
+) -> bool {
+    // Containers and daemons on AWS machines receive their secret values
+    // through this vault rather than through the machine control plane.
+    // Only new installs opt in: adding the vault and read grants to an
+    // installed stack would make ordinary releases require setup. Installed
+    // stacks keep their current secret path until setup is re-run.
+    let machine_workloads = machine_secrets_opted_in(stack_state, config)
+        && !machine_workload_profiles(stack).is_empty();
+    let worker_needs_vault = stack.resources.values().any(|entry| {
+        entry.config.resource_type() == Worker::RESOURCE_TYPE
+            && (!SecretDelivery::resolve(stack_state.platform, ComputeKind::Worker)
+                .is_native_projection()
+                || config.monitoring.is_some())
+    });
+    machine_workloads
+        || alien_core::sandbox_egress::has_sandbox_gateway(stack)
+        || worker_needs_vault
+        || azure_setup_needs_vault(stack, stack_state, config)
+}
+
 /// Permission profiles of the containers and daemons that run on machines.
 /// Empty when the stack has no compute cluster.
 fn machine_workload_profiles(stack: &Stack) -> BTreeSet<String> {
@@ -842,11 +876,7 @@ pub fn is_machine_workload_profile_name(profile: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// The prefix, within the secrets vault, of the secret values the control plane
-/// hands one machine workload profile. It always ends with the separator.
-pub fn machine_workload_secret_prefix(profile: &str) -> String {
-    format!("hz.{profile}.")
-}
+pub use alien_core::machine_workload_secret_prefix;
 
 /// Let each machine workload profile read its own values from the secrets vault
 /// and nothing else in it. The grant names the profile, so a workload cannot
@@ -1462,6 +1492,85 @@ mod tests {
             .unwrap()
             .iter()
             .any(|permission| permission.id() == "vault/data-read"));
+    }
+
+    /// A stack whose daemon runs on a compute cluster, with `runtime`.
+    fn daemon_stack(runtime: Option<alien_core::DaemonRuntime>) -> Stack {
+        let mut daemon = Daemon::new("agent".to_string())
+            .cluster("compute".to_string())
+            .code(alien_core::DaemonCode::Image {
+                image: "example.com/agent:latest".to_string(),
+            })
+            .build();
+        daemon.runtime = runtime;
+        Stack::new("agents".to_string())
+            .add(
+                ComputeCluster::new("compute".to_string()).build(),
+                ResourceLifecycle::Frozen,
+            )
+            .add(daemon, ResourceLifecycle::Live)
+            .build()
+    }
+
+    fn host_network() -> Option<alien_core::DaemonRuntime> {
+        Some(alien_core::DaemonRuntime {
+            network_mode: Some("host".to_string()),
+            ..Default::default()
+        })
+    }
+
+    fn with_resource(
+        mut state: StackState,
+        id: &str,
+        resource: alien_core::Resource,
+    ) -> StackState {
+        let resource_type = resource.resource_type().to_string();
+        state.resources.insert(
+            id.to_string(),
+            StackResourceState::new_pending(
+                resource_type,
+                resource,
+                Some(ResourceLifecycle::Frozen),
+                Vec::new(),
+            ),
+        );
+        state
+    }
+
+    /// The role that reads host daemons' secrets belongs to the secrets vault, which only a setup
+    /// package creates. A new install through one adds the vault; an ordinary release of an
+    /// install without it, or a direct setup, does not, so nothing asks for setup; and once a
+    /// setup added it, releases keep it.
+    #[tokio::test]
+    async fn a_host_daemon_stack_gets_the_vault_from_setup_and_keeps_it() {
+        let stack = daemon_stack(host_network());
+        let config = |setup_run| {
+            DeploymentConfig::builder()
+                .stack_settings(StackSettings::default())
+                .environment_variables(empty_env_snapshot())
+                .allow_frozen_changes(false)
+                .external_bindings(ExternalBindings::default())
+                .setup_run(setup_run)
+                .build()
+        };
+        let new_install = StackState::new(Platform::Aws);
+        let cluster = alien_core::Resource::new(ComputeCluster::new("compute".to_string()).build());
+        let installed = with_resource(StackState::new(Platform::Aws), "compute", cluster);
+        let vault = alien_core::Resource::new(Vault::new(SECRETS_VAULT_ID.to_string()).build());
+        let installed_with_vault = with_resource(installed.clone(), SECRETS_VAULT_ID, vault);
+
+        let mutation = SecretsVaultMutation;
+        assert!(mutation.should_run(&stack, &new_install, &config(false)));
+        assert!(!mutation.should_run(&stack, &new_install, &config(true)));
+        assert!(!mutation.should_run(&stack, &installed, &config(false)));
+        assert!(!mutation.should_run(&stack, &installed, &config(true)));
+        assert!(mutation.should_run(&stack, &installed_with_vault, &config(false)));
+
+        // A daemon without host access, and any other platform, are left as they were.
+        let isolated = daemon_stack(None);
+        assert!(!mutation.should_run(&isolated, &new_install, &config(false)));
+        let gcp = StackState::new(Platform::Gcp);
+        assert!(!mutation.should_run(&stack, &gcp, &config(false)));
     }
 
     #[tokio::test]

@@ -33,6 +33,16 @@ pub struct AwsVaultController {
     pub(crate) region: Option<String>,
     /// The vault prefix (resource id)
     pub(crate) vault_prefix: Option<String>,
+    /// Role the machine agent reads host daemons' secrets with, recorded when setup created it.
+    #[serde(default)]
+    pub(crate) daemon_secrets_role_arn: Option<String>,
+}
+
+impl AwsVaultController {
+    /// See [`alien_core::DAEMON_SECRETS_PROFILE`].
+    pub fn daemon_secrets_role_arn(&self) -> Option<&str> {
+        self.daemon_secrets_role_arn.as_deref()
+    }
 }
 
 #[controller]
