@@ -62,8 +62,11 @@ The chart's checks render it with every setting below and check each workload (n
 
 ## Release with Alien
 
-Not released yet: the `alien` CLI that does this replaces today's `alien`, whose `alien init`
-starts a new project from a template instead. This section describes it ahead of that release.
+Install the Alien CLI:
+
+```sh
+curl -fsSL https://app.alien.dev/cli | sh
+```
 
 Registration runs at Helm hook weight `-80` and creates the pull Secret. Pre-install hooks
 that need it must have a weight greater than `-80`. Acme's migration uses the default weight `0`.
@@ -407,9 +410,10 @@ kubectl -n "$NAMESPACE" delete job acme-migrate-1
 ```
 
 Helm can stop the operator before all application pods have exited. Completed batch Jobs
-and their pods remain until their ten-minute cleanup. With Alien, the app namespace keeps
-`acme-pull`. The operator namespace keeps its ServiceAccount and the identity, launch, state
-and pull Secrets for reinstall.
+and their pods remain until their ten-minute cleanup. With Alien, the operator namespace keeps
+its ServiceAccount. `helm uninstall` removes the operator's identity, state and pull
+Secrets. To install again, create a new setup link: the old link's enrollment code is already
+used.
 
 With either install method, the default settings leave the app namespace
 with two PersistentVolumeClaims, `data-acme-postgres-0` (documents and their

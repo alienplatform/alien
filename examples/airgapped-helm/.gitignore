@@ -1,0 +1,6 @@
+# npm ci in src/
+node_modules/
+# The site folder acmectl sync online makes holds the courier key.
+initech-prod/
+# The install values file acmectl sync site writes.
+acme-*.json

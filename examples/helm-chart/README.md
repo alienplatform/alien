@@ -43,6 +43,13 @@ Check that the chart lints and renders as described here (needs `helm`):
 
 You need `git`. Copy the example into a repo of its own, as Acme's repo would be:
 
+The commit needs a name and email in git. If git has none yet, set them first:
+
+```sh
+git config --global user.name "Your Name"
+git config --global user.email "you@example.com"
+```
+
 <!-- verify -->
 ```sh
 git clone --quiet --depth 1 --branch v2 https://github.com/alienplatform/alien.git alien-examples
@@ -62,10 +69,10 @@ Build the API's image, push it and install the chart:
 
 <!-- verify -->
 ```sh
-docker build -t registry.example.com/acme/api:1 api
-docker push registry.example.com/acme/api:1
+docker build -t registry.example.com/acme-helm/api:1 api
+docker push registry.example.com/acme-helm/api:1
 helm install acme ./chart --namespace acme --create-namespace \
-  --set images.api=registry.example.com/acme/api:1
+  --set images.api=registry.example.com/acme-helm/api:1
 kubectl -n acme rollout status deployment/acme-api --timeout=5m
 ```
 
@@ -87,10 +94,10 @@ For the plain Helm install, build a new image and upgrade. Postgres keeps its da
 
 <!-- verify -->
 ```sh
-docker build -t registry.example.com/acme/api:2 api
-docker push registry.example.com/acme/api:2
+docker build -t registry.example.com/acme-helm/api:2 api
+docker push registry.example.com/acme-helm/api:2
 helm upgrade acme ./chart --namespace acme --reuse-values \
-  --set images.api=registry.example.com/acme/api:2
+  --set images.api=registry.example.com/acme-helm/api:2
 kubectl -n acme rollout status deployment/acme-api --timeout=5m
 ```
 
@@ -109,8 +116,11 @@ kubectl delete namespace acme
 
 ## Add Alien
 
-Not released yet: the `alien` CLI that does this replaces today's `alien`, whose `alien init`
-starts a new project from a template instead. This section describes it ahead of that release.
+Install the Alien CLI:
+
+```sh
+curl -fsSL https://app.alien.dev/cli | sh
+```
 
 Start from the clean repository in [Get it](#get-it). You need Docker with Buildx, the Alien
 CLI, Bash, Helm 3, kubectl and a cluster with a default StorageClass. From outside the
@@ -191,9 +201,10 @@ diff -u <(echo "$before") <(echo "$after")
 ```
 
 Remove the install. Helm can stop the operator before the API pod exits.
-The database claim, password and pull Secret remain in the app namespace.
-Helm also keeps the operator namespace with its ServiceAccount, identity, state, launch and
-pull Secrets so a reinstall can reuse the identity.
+The database claim and password remain in the app namespace, and the operator namespace
+keeps its ServiceAccount. `helm uninstall` removes the operator's identity, state and pull
+Secrets. To install again, create a new setup link: the old link's enrollment code is already
+used.
 
 <!-- verify -->
 ```sh

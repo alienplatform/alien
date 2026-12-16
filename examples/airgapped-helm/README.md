@@ -70,6 +70,13 @@ alien check
 
 Copy the example into a Git repository of its own:
 
+The commit needs a name and email in git. If git has none yet, set them first:
+
+```sh
+git config --global user.name "Your Name"
+git config --global user.email "you@example.com"
+```
+
 <!-- verify -->
 ```sh
 git clone --quiet --depth 1 --branch v2 https://github.com/alienplatform/alien.git alien-examples
@@ -79,6 +86,12 @@ git init --quiet && git add -A && git commit --quiet -m "Acme's product"
 ```
 
 ## 1. Publish a release (connected)
+
+Install the Alien CLI:
+
+```sh
+curl -fsSL https://app.alien.dev/cli | sh
+```
 
 Sign in outside the project directory, initialize Alien, and publish the first release.
 `alien.yaml` already declares all six built images, all four third-party images, and `install.yaml`.
@@ -136,6 +149,10 @@ kubectl -n "$OPERATOR_NAMESPACE" create secret generic acme-pull \
   --type=kubernetes.io/dockerconfigjson \
   --from-file=.dockerconfigjson="$HOME/.docker/config.json"
 ```
+
+A site registry without login needs none of this: the `helm install` that `acmectl` prints
+creates both namespaces, and the operator runs in `$OPERATOR_NAMESPACE`, the namespace passed to
+`acmectl sync site --namespace`.
 
 ### Load the site registry and install the chart
 
@@ -206,9 +223,10 @@ git commit -m "Show the new release in the health response"
 alien release --json
 ```
 
-If site policy permits, copy `update/report.json` back into `initech-prod/update/report.json` on
-the connected machine so `acmectl sync online` uploads the signed status receipt and downloads only
-the layers that changed:
+Each `acmectl sync site update` without `--registry-only` writes the operator's signed status
+report to `update/report.json` in the folder it reads. If site policy permits, copy that file back
+into `initech-prod/update/report.json` on the connected machine so `acmectl sync online` uploads
+the signed status receipt and downloads only the layers that changed:
 
 <!-- verify -->
 ```sh
@@ -251,8 +269,9 @@ helm uninstall acme --namespace "$NAMESPACE" --wait
 
 Default settings preserve the two PersistentVolumeClaims (`data-acme-postgres-0` and
 `data-acme-rabbitmq-0`), the generated Secrets (`acme-postgres`, `acme-rabbitmq`, `acme-valkey`,
-`acme-identity`), `acme-pull`, and the operator namespace so a reinstall can reuse data and the
-operator identity.
+`acme-identity`), and the operator namespace with its ServiceAccount, so a reinstall can reuse
+the data. `helm uninstall` removes the operator's identity, state and pull Secrets. To install
+again, create a new setup link: the old link's enrollment code is already used.
 
 ### Erase a disposable install
 
