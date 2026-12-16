@@ -52,8 +52,7 @@ pub struct ManagerContext {
     /// the user's identity — user OAuth tokens don't carry that themselves.
     /// `None` in single-tenant modes (dev, standalone).
     pub workspace: Option<String>,
-    /// The other managers with deployments of the project on the resolved platform. Only the
-    /// platform names them, and only to a caller who may create releases.
+    /// The project's other managers on the resolved platform. Empty when the platform reports none.
     pub other_managers: Vec<OtherManager>,
 }
 
