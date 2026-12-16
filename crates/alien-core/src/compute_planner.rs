@@ -229,8 +229,8 @@ pub struct DaemonRoom {
     /// counts toward what each machine must hold. A workload behind any other gate is skipped,
     /// since it may be off.
     pub enabled_gates: HashSet<String>,
-    /// Pools that run today and that the release changes nothing for that the daemon rule
-    /// counts, with the machine each runs. An automatic pick that lands on that machine is
+    /// Pools whose machines and counted workloads run today and stay on the pool, with the
+    /// machine each runs. An automatic pick that lands on that machine is
     /// not moved to make room for the daemons, and a daemon rule failure on it is reported in
     /// [`ComputePoolPlan::warnings`] instead of `errors`. Any other machine is checked as a
     /// change.
@@ -486,7 +486,11 @@ pub fn plan_compute_with_gates(
                             .container_memory_bytes_at_desired
                             .div_ceil(u64::from(machines)),
                 );
-            recommended = pick(&daemon_sizing)?;
+            // Without such a machine the pool keeps its pick, and the daemon room check says
+            // what does not fit on it.
+            if let Ok(with_daemon_room) = pick(&daemon_sizing) {
+                recommended = with_daemon_room;
+            }
         }
         let mut selected_choice = selected.cloned().unwrap_or_else(|| recommended.clone());
         if selected.is_none() {
@@ -4019,9 +4023,21 @@ mod tests {
     }
 
     #[test]
+    fn an_automatic_pool_whose_daemons_fit_no_automatic_machine_names_them() {
+        let stack = daemon_fit_stack(vec![
+            daemon("agent", "8", "1Gi"),
+            container("api", "8", "2Gi", 1),
+        ]);
+        let plan = plan_compute(&stack, Platform::Aws, None).expect("the pool is still planned");
+        assert_eq!(
+            plan.pools[0].errors,
+            ["Pool 'general' needs 16.00 vCPU and 3.0 GiB on each machine (daemons 'agent': 8.00 vCPU, 1.0 GiB; largest container replica 'api': 8.00 vCPU, 2.0 GiB) but machine type m7g.4xlarge has 15.50 vCPU and 63.0 GiB after the system reserve. Choose a bigger machine type."]
+        );
+    }
+
+    #[test]
     fn an_automatic_machine_that_holds_the_daemons_is_kept() {
-        // The pick before daemons were counted per machine. It holds the daemon next to the
-        // containers, so it does not move.
+        // The machine sized for the containers holds the daemon too, so it does not move.
         let stack = daemon_fit_stack(vec![
             daemon("agent", "0.25", "256Mi"),
             container("api", "2", "4Gi", 3),
