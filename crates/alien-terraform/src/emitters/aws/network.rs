@@ -22,9 +22,11 @@ use crate::{
     },
     expr,
 };
-use alien_core::{import::EmitContext, ErrorData, Network, NetworkSettings, Result, Sandbox};
+use alien_core::{
+    import::EmitContext, ComputeCluster, ErrorData, Network, NetworkSettings, Result, Sandbox,
+};
 use alien_error::AlienError;
-use hcl::expr::Expression;
+use hcl::{expr::Expression, Structure};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AwsNetworkEmitter;
@@ -215,8 +217,15 @@ impl TfEmitter for AwsNetworkEmitter {
                 ),
                 (
                     "availabilityZones",
+                    // Without zone selection this is the region's first zone names, which existing
+                    // registrations hold: the zones of the subnets would change them.
                     expr::raw(format!(
-                        "var.network_mode == \"use-default\" ? [] : slice(data.aws_availability_zones.available.names, 0, {})",
+                        "var.network_mode == \"use-default\" ? [] : {}slice(data.aws_availability_zones.available.names, 0, {})",
+                        if selects_zones_for_machines(ctx.stack, ctx.targets_kubernetes) {
+                            format!("var.network_mode == \"create-new\" && var.select_zones_for_machines ? aws_subnet.{label}_private[*].availability_zone : ")
+                        } else {
+                            String::new()
+                        },
                         cmp_az_count_expr(&network.settings)
                     )),
                 ),
@@ -337,6 +346,13 @@ fn cmp_az_count_expr(settings: &NetworkSettings) -> u8 {
     }
 }
 
+/// Where the /24s of the created subnets start in the VPC's address space. Older modules numbered
+/// public subnets from 0 and private subnets from the zone count, and the sandbox subnets below
+/// start at 6 and 9. A subnet that exists keeps its range, so a subnet created next to it, on a
+/// retried first apply or for a replaced or added zone, needs one that none of those ever hold.
+const PUBLIC_SUBNETS: u8 = 16;
+const PRIVATE_SUBNETS: u8 = 32;
+
 fn create_topology(
     ctx: &EmitContext<'_>,
     label: &str,
@@ -360,24 +376,52 @@ fn create_topology(
         "available",
         zones,
     ));
+    let selects_zones = selects_zones_for_machines(ctx.stack, ctx.targets_kubernetes);
+    let zones = if selects_zones {
+        fragment.extend(zone_selection(ctx, label));
+        format!("local.{label}_zones")
+    } else {
+        "data.aws_availability_zones.available.names".to_string()
+    };
 
-    fragment.resource_blocks.push(resource_block(
-        "aws_vpc",
-        label,
-        [
-            attr(
-                "count",
-                expr::raw("var.network_mode == \"create-new\" ? 1 : 0"),
-            ),
-            attr(
-                "cidr_block",
-                expr::raw(format!("var.vpc_cidr == \"\" ? \"{cidr}\" : var.vpc_cidr")),
-            ),
-            attr("enable_dns_support", Expression::Bool(true)),
-            attr("enable_dns_hostnames", Expression::Bool(true)),
-            attr("tags", tags(ctx, "network")),
-        ],
-    ));
+    let mut vpc = vec![
+        attr(
+            "count",
+            expr::raw("var.network_mode == \"create-new\" ? 1 : 0"),
+        ),
+        attr(
+            "cidr_block",
+            expr::raw(format!("var.vpc_cidr == \"\" ? \"{cidr}\" : var.vpc_cidr")),
+        ),
+        attr("enable_dns_support", Expression::Bool(true)),
+        attr("enable_dns_hostnames", Expression::Bool(true)),
+        attr("tags", tags(ctx, "network")),
+    ];
+    if selects_zones {
+        vpc.push(nested_block(
+            "lifecycle",
+            vec![nested_block(
+                "precondition",
+                vec![
+                    attr(
+                        "condition",
+                        expr::raw(format!(
+                            "length(local.{label}_zones) >= var.availability_zones"
+                        )),
+                    ),
+                    attr(
+                        "error_message",
+                        expr::template(format!(
+                            "availability_zones is ${{var.availability_zones}}, but only ${{length(local.{label}_zones)}} zones offer every selected machine type: [${{join(\", \", local.{label}_zones)}}]. ${{join(\" \", [for machine, offered in local.{label}_machine_zones : \"${{machine}} is offered in [${{join(\", \", offered)}}].\"])}} Lower availability_zones, or choose a machine type offered in more zones."
+                        )),
+                    ),
+                ],
+            )],
+        ));
+    }
+    fragment
+        .resource_blocks
+        .push(resource_block("aws_vpc", label, vpc));
 
     fragment.resource_blocks.push(resource_block(
         "aws_internet_gateway",
@@ -406,15 +450,16 @@ fn create_topology(
             attr(
                 "cidr_block",
                 expr::raw(format!(
-                    "cidrsubnet(aws_vpc.{label}[0].cidr_block, 8, count.index)"
+                    "cidrsubnet(aws_vpc.{label}[0].cidr_block, 8, count.index + {PUBLIC_SUBNETS})"
                 )),
             ),
             attr(
                 "availability_zone",
-                expr::raw("data.aws_availability_zones.available.names[count.index]"),
+                expr::raw(format!("{zones}[count.index]")),
             ),
             attr("map_public_ip_on_launch", Expression::Bool(true)),
             attr("tags", tags(ctx, "network")),
+            existing_subnet_stays(&["availability_zone", "cidr_block"]),
         ],
     ));
 
@@ -430,14 +475,15 @@ fn create_topology(
             attr(
                 "cidr_block",
                 expr::raw(format!(
-                    "cidrsubnet(aws_vpc.{label}[0].cidr_block, 8, count.index + var.availability_zones)"
+                    "cidrsubnet(aws_vpc.{label}[0].cidr_block, 8, count.index + {PRIVATE_SUBNETS})"
                 )),
             ),
             attr(
                 "availability_zone",
-                expr::raw("data.aws_availability_zones.available.names[count.index]"),
+                expr::raw(format!("{zones}[count.index]")),
             ),
             attr("tags", tags(ctx, "network")),
+            existing_subnet_stays(&["availability_zone", "cidr_block"]),
         ],
     ));
 
@@ -497,27 +543,54 @@ fn create_topology(
         ],
     ));
 
+    let mut private_routes = vec![
+        attr(
+            "count",
+            expr::raw("var.network_mode == \"create-new\" ? 1 : 0"),
+        ),
+        attr("vpc_id", expr::raw(format!("aws_vpc.{label}[0].id"))),
+        nested_block(
+            "route",
+            vec![
+                attr("cidr_block", Expression::String("0.0.0.0/0".to_string())),
+                attr(
+                    "nat_gateway_id",
+                    expr::raw(format!("aws_nat_gateway.{label}[0].id")),
+                ),
+            ],
+        ),
+        attr("tags", tags(ctx, "network")),
+    ];
+    if selects_zones {
+        // Existing subnets keep their zone, so a zone added later is picked without seeing
+        // them. With zones chosen by machine type, an offering AWS added since install can
+        // move a zone already in use to a later position; two subnets in one zone would
+        // leave the deployment one zone short without saying so.
+        private_routes.push(nested_block(
+            "lifecycle",
+            vec![nested_block(
+                "precondition",
+                vec![
+                    attr(
+                        "condition",
+                        expr::raw(format!(
+                            "!var.select_zones_for_machines || length(distinct(aws_subnet.{label}_private[*].availability_zone)) == length(aws_subnet.{label}_private[*].availability_zone)"
+                        )),
+                    ),
+                    attr(
+                        "error_message",
+                        expr::template(format!(
+                            "Private subnets would share an availability zone: [${{join(\", \", aws_subnet.{label}_private[*].availability_zone)}}]. Subnets that exist keep their zone, and the zones offering the selected machine types changed since they were created. Keep availability_zones at the number of subnets that exist."
+                        )),
+                    ),
+                ],
+            )],
+        ));
+    }
     fragment.resource_blocks.push(resource_block(
         "aws_route_table",
         &format!("{label}_private"),
-        [
-            attr(
-                "count",
-                expr::raw("var.network_mode == \"create-new\" ? 1 : 0"),
-            ),
-            attr("vpc_id", expr::raw(format!("aws_vpc.{label}[0].id"))),
-            nested_block(
-                "route",
-                vec![
-                    attr("cidr_block", Expression::String("0.0.0.0/0".to_string())),
-                    attr(
-                        "nat_gateway_id",
-                        expr::raw(format!("aws_nat_gateway.{label}[0].id")),
-                    ),
-                ],
-            ),
-            attr("tags", tags(ctx, "network")),
-        ],
+        private_routes,
     ));
 
     for (kind, table_label) in [
@@ -650,10 +723,11 @@ fn create_topology(
                     ),
                     attr(
                         "availability_zone",
-                        expr::raw("data.aws_availability_zones.available.names[count.index]"),
+                        expr::raw(format!("{zones}[count.index]")),
                     ),
                     attr("map_public_ip_on_launch", Expression::Bool(false)),
                     attr("tags", tags(ctx, "network")),
+                    existing_subnet_stays(&["availability_zone"]),
                 ],
             ));
             fragment.resource_blocks.push(resource_block(
@@ -680,6 +754,137 @@ fn create_topology(
     }
 
     fragment
+}
+
+/// Subnets that exist keep their zone and address range: moving either replaces the subnet and
+/// everything placed in it. Only subnets created from now on follow the zone choice below.
+fn existing_subnet_stays(attributes: &[&str]) -> Structure {
+    nested_block(
+        "lifecycle",
+        vec![attr(
+            "ignore_changes",
+            expr::raw(format!("[{}]", attributes.join(", "))),
+        )],
+    )
+}
+
+/// Whether the module offers `select_zones_for_machines`: it creates the network and the machines
+/// that run in it. Kubernetes targets ignore the stack's compute pools.
+pub(crate) fn selects_zones_for_machines(
+    stack: &alien_core::Stack,
+    targets_kubernetes: bool,
+) -> bool {
+    !targets_kubernetes
+        && stack
+            .resources()
+            .any(|(_, entry)| entry.config.downcast_ref::<ComputeCluster>().is_some())
+        && stack.resources().any(|(_, entry)| {
+            entry
+                .config
+                .downcast_ref::<Network>()
+                .is_some_and(|network| matches!(network.settings, NetworkSettings::Create { .. }))
+        })
+}
+
+/// The zones new subnets use, as `local.<label>_zones`.
+///
+/// With `var.select_zones_for_machines` (set by setup for new installs), only zones that offer
+/// every machine type the deployment selected, in the region's zone order. Otherwise the
+/// region's zones, unchanged. A pool's machine comes from the deployment settings when the pool
+/// is listed there, else from the stack's capacity group; a pool with neither has its machine
+/// chosen at deploy time and constrains nothing here.
+fn zone_selection(ctx: &EmitContext<'_>, label: &str) -> TfFragment {
+    let mut fragment = TfFragment::default();
+    let enabled = "var.select_zones_for_machines && var.network_mode == \"create-new\"";
+    let declared = declared_machines(ctx)
+        .into_iter()
+        .map(|(pool, machine)| format!("\"{pool}\" = \"{machine}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let selected = if crate::generator::is_setup_only(ctx.stack, ctx.stack_settings) {
+        "{}"
+    } else {
+        "{ for pool, selection in try(local.advanced_settings.compute.pools, {}) : pool => try(selection.machine, null) }"
+    };
+    // The settings variables are sensitive; machine type names are not, and the plan and its
+    // error must show them. A plain value cannot be passed to nonsensitive() directly.
+    fragment.locals.insert(
+        format!("{label}_machine_types"),
+        expr::raw(format!(
+            "nonsensitive(sensitive({enabled} ? sort(distinct([for pool, machine in merge({{ {declared} }}, {selected}) : machine if machine != null && machine != \"\"])) : []))"
+        )),
+    );
+    fragment.data_blocks.push(crate::block::data_block(
+        "aws_ec2_instance_type_offerings",
+        &format!("{label}_zones"),
+        [
+            attr("count", expr::raw(format!("{enabled} ? 1 : 0"))),
+            attr(
+                "location_type",
+                Expression::String("availability-zone".to_string()),
+            ),
+            // Dynamic, so machine types unknown until apply defer this read instead of failing.
+            crate::block::nested(filter_block(
+                [
+                    attr(
+                        "for_each",
+                        expr::raw(format!(
+                            "length(local.{label}_machine_types) > 0 ? [local.{label}_machine_types] : []"
+                        )),
+                    ),
+                    nested_block(
+                        "content",
+                        vec![
+                            attr("name", Expression::String("instance-type".to_string())),
+                            attr("values", expr::raw("filter.value")),
+                        ],
+                    ),
+                ],
+            )),
+        ],
+    ));
+    fragment.locals.insert(
+        format!("{label}_machine_zones"),
+        expr::raw(format!(
+            "{{ for machine in local.{label}_machine_types : machine => [for zone in data.aws_availability_zones.available.names : zone if contains([for index, location in data.aws_ec2_instance_type_offerings.{label}_zones[0].locations : location if data.aws_ec2_instance_type_offerings.{label}_zones[0].instance_types[index] == machine], zone)] }}"
+        )),
+    );
+    fragment.locals.insert(
+        format!("{label}_zones"),
+        expr::raw(format!(
+            "[for zone in data.aws_availability_zones.available.names : zone if alltrue([for machine in local.{label}_machine_types : contains(local.{label}_machine_zones[machine], zone)])]"
+        )),
+    );
+    fragment
+}
+
+fn filter_block(body: impl IntoIterator<Item = Structure>) -> hcl::Block {
+    let mut block = crate::block::block("dynamic", body);
+    block
+        .labels
+        .push(hcl::BlockLabel::String("filter".to_string()));
+    block
+}
+
+/// Machine types the stack's capacity groups name, by pool. Names that could not be a machine
+/// type are left out rather than written into the module.
+fn declared_machines(ctx: &EmitContext<'_>) -> std::collections::BTreeMap<String, String> {
+    let plain = |value: &str| {
+        !value.is_empty()
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+    };
+    ctx.stack
+        .resources()
+        .filter_map(|(_, entry)| entry.config.downcast_ref::<ComputeCluster>())
+        .flat_map(|cluster| &cluster.capacity_groups)
+        .filter_map(|group| {
+            let machine = group.instance_type.as_deref()?;
+            (plain(&group.group_id) && plain(machine))
+                .then(|| (group.group_id.clone(), machine.to_string()))
+        })
+        .collect()
 }
 
 pub(crate) fn gateway_subnet_ids(ctx: &EmitContext<'_>) -> Result<Expression> {

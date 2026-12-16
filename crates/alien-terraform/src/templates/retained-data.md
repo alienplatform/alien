@@ -16,6 +16,20 @@ terraform apply uninstall.tfplan
 
 Review the destroy plan before applying: it must remove this setup's application/management roles and bucket policies, while the retained resources stay absent from the delete list. Detachment alone does not revoke access. Retained bucket encryption, object ownership, public-access-block and versioning settings stay in place; lifecycle-expiration configuration remains managed and is removed during destroy. Existing external grants are outside this setup's ownership and require a separate access review.
 
+### Remove an install that never started
+
+When setup failed before the deployment ever ran, there is no deployment to delete: skip the step above that deletes it and waits for its status. The protected resources are still in state, so `terraform destroy` refuses, and `-target` brings them back in through their dependencies. Detach them, destroy the rest, then delete the buckets:
+
+```bash
+python3 ./retain-data.py --receipt-dir /secure/path/retained-setup --detach
+# When this setup is a child module of your configuration (here `module.deployment`):
+python3 ./retain-data.py --receipt-dir /secure/path/retained-setup --detach --module-address 'module.deployment'
+terraform plan -destroy -out=uninstall.tfplan
+terraform apply uninstall.tfplan
+```
+
+The helper deletes nothing. After detaching, it prints an `aws s3api delete-bucket` command for each detached bucket; run them after applying the destroy plan. AWS refuses to delete a bucket that still holds any object or object version, so a bucket that received data stays where it is. Keep it as retained data. The other detached resources, such as KMS keys, are listed in the receipt; see below for deleting them by ID. If the helper reports that the state has no retention inventory because the first apply stopped before recording it, it prints the targeted `terraform apply` that records the inventory alone; run that, then rerun the helper.
+
 The receipt contains exact addresses, cloud IDs, state lineage and full before/after state. Keep it private and backed up: Terraform state can contain secrets. A retry creates a new receipt without overwriting earlier IDs. The helper fails on state-read errors and keeps Terraform locking enabled. Do not run ordinary `terraform apply` after whole-setup detachment: it would try to recreate the resources. To resume management, restore their declarations and use `terraform import ADDRESS ID` for each retained instance, then review an in-place plan. Do not restore a full old state over newer state.
 
 

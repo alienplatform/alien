@@ -209,6 +209,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 from pathlib import Path
 import subprocess
 import tempfile
@@ -293,6 +294,15 @@ def installed_inventory(state, module):
                and resource.get('type') == 'terraform_data'
                and resource.get('name') == 'retention_inventory'
                and resource.get('module', '') == module]
+    if not markers or not markers[0].get('instances'):
+        address = (module + '.' if module else '') + 'terraform_data.retention_inventory'
+        raise RuntimeError(
+            f'This Terraform state has no {address}, the record of what this setup retains. '
+            'If this setup is a child module, pass its exact --module-address. '
+            "If the install's first apply stopped before recording it, record it alone with "
+            f"terraform apply -target='{address}' and rerun this command. "
+            'An install made by an older package records it once this package is applied; '
+            'nothing detached')
     if len(markers) != 1 or len(markers[0].get('instances', [])) != 1:
         raise RuntimeError('Installed retention inventory is unavailable. Upgrade the original resource configuration in place before whole-setup teardown; nothing detached')
     instance = markers[0]['instances'][0]
@@ -303,6 +313,27 @@ def installed_inventory(state, module):
             or not all(isinstance(address, str) for address in inventory['addresses'])):
         raise RuntimeError('Invalid installed retention inventory; nothing detached')
     return inventory['addresses']
+
+
+def bucket_deletions(state, selected):
+    """Commands that delete each detached S3 bucket. AWS refuses them for a bucket that holds data."""
+    addresses = {item['address'] for item in selected}
+    commands = []
+    for resource in state.get('resources', []):
+        if resource.get('mode') != 'managed' or resource.get('type') != 'aws_s3_bucket':
+            continue
+        base = '.'.join(filter(None, [resource.get('module'), resource['type'], resource['name']]))
+        for instance in resource.get('instances', []):
+            suffix = '[' + json.dumps(instance['index_key']) + ']' if 'index_key' in instance else ''
+            if base + suffix not in addresses:
+                continue
+            attributes = instance.get('attributes', {})
+            command = ['aws', 's3api', 'delete-bucket', '--bucket', attributes.get('bucket') or attributes['id']]
+            region = attributes.get('region') or attributes.get('bucket_region')
+            if region:
+                command += ['--region', region]
+            commands.append(shlex.join(command))
+    return commands
 
 
 def verify_installed_inventory(state, manifest, module):
@@ -441,6 +472,12 @@ def main():
     save(attempt / 'state-after.json', json.loads(tf('state', 'pull')))
     print('Recovery receipt: ' + str(attempt))
     print('Data is retained. Access has NOT yet been revoked. Run and review terraform plan -destroy, then apply that destroy plan. Do not run an ordinary apply after detaching.')
+    deletions = bucket_deletions(state, selected)
+    if deletions:
+        print('The detached S3 buckets stay in the account. To remove them, after applying the destroy plan, run:')
+        for command in deletions:
+            print('  ' + command)
+        print('AWS refuses to delete a bucket that still holds any object or object version, so a bucket with data stays. Keep it, or erase that data on purpose as the README describes.')
 
 
 if __name__ == '__main__':
@@ -697,6 +734,20 @@ terraform apply uninstall.tfplan
 ```
 
 Review the destroy plan before applying: it must remove this setup's application/management roles and bucket policies, while the retained resources stay absent from the delete list. Detachment alone does not revoke access. Retained bucket encryption, object ownership, public-access-block and versioning settings stay in place; lifecycle-expiration configuration remains managed and is removed during destroy. Existing external grants are outside this setup's ownership and require a separate access review.
+
+### Remove an install that never started
+
+When setup failed before the deployment ever ran, there is no deployment to delete: skip the step above that deletes it and waits for its status. The protected resources are still in state, so `terraform destroy` refuses, and `-target` brings them back in through their dependencies. Detach them, destroy the rest, then delete the buckets:
+
+```bash
+python3 ./retain-data.py --receipt-dir /secure/path/retained-setup --detach
+# When this setup is a child module of your configuration (here `module.deployment`):
+python3 ./retain-data.py --receipt-dir /secure/path/retained-setup --detach --module-address 'module.deployment'
+terraform plan -destroy -out=uninstall.tfplan
+terraform apply uninstall.tfplan
+```
+
+The helper deletes nothing. After detaching, it prints an `aws s3api delete-bucket` command for each detached bucket; run them after applying the destroy plan. AWS refuses to delete a bucket that still holds any object or object version, so a bucket that received data stays where it is. Keep it as retained data. The other detached resources, such as KMS keys, are listed in the receipt; see below for deleting them by ID. If the helper reports that the state has no retention inventory because the first apply stopped before recording it, it prints the targeted `terraform apply` that records the inventory alone; run that, then rerun the helper.
 
 The receipt contains exact addresses, cloud IDs, state lineage and full before/after state. Keep it private and backed up: Terraform state can contain secrets. A retry creates a new receipt without overwriting earlier IDs. The helper fails on state-read errors and keeps Terraform locking enabled. Do not run ordinary `terraform apply` after whole-setup detachment: it would try to recreate the resources. To resume management, restore their declarations and use `terraform import ADDRESS ID` for each retained instance, then review an in-place plan. Do not restore a full old state over newer state.
 
