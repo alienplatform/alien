@@ -370,6 +370,76 @@ run "zones_{zones}" {{
     terraform_test(&module, &runs).assert_ok("subnet ranges terraform test");
 }
 
+/// A named machine limits the zones to those that offer it. An automatic pool's machine is picked
+/// at registration and can be bigger than the one preparing the module put in its capacity group,
+/// so that one adds no constraint.
+#[test]
+fn only_named_machines_choose_the_zones() {
+    let named = module(None, Some("m8id.2xlarge"));
+    let locals = |module: &ModuleFiles| module.get("locals.tf").unwrap().to_string();
+    assert!(locals(&named).contains("m8id.2xlarge"));
+    let automatic = {
+        let network = NetworkSettings::Create {
+            cidr: None,
+            availability_zones: 2,
+        };
+        let stack = Stack::new("zones".to_string())
+            .add(
+                Network::new("default-network".to_string())
+                    .settings(network.clone())
+                    .build(),
+                ResourceLifecycle::Frozen,
+            )
+            .add(
+                ComputeCluster::new("compute".to_string())
+                    .capacity_group(CapacityGroup {
+                        group_id: "general".to_string(),
+                        instance_type: Some("m8id.2xlarge".to_string()),
+                        profile: None,
+                        min_size: 2,
+                        max_size: 2,
+                        scale_policy: None,
+                        nested_virtualization: None,
+                        data_disk_gib_range: None,
+                    })
+                    .build(),
+                ResourceLifecycle::Live,
+            )
+            .build();
+        let mut registry = TfRegistry::built_in();
+        registry.register(ComputeCluster::RESOURCE_TYPE, Platform::Aws, ComputeStandIn);
+        render(
+            &stack,
+            &registry,
+            StackSettings {
+                network: Some(network),
+                compute: Some(ComputeSettings {
+                    pools: [(
+                        "general".to_string(),
+                        ComputePoolSelection::Fixed {
+                            machines: 2,
+                            machine: None,
+                            failure_domains: None,
+                            data_disk_gib: None,
+                        },
+                    )]
+                    .into(),
+                    containers: Default::default(),
+                }),
+                ..StackSettings::default()
+            },
+        )
+    };
+    assert!(!locals(&automatic).contains("m8id.2xlarge"));
+    for (module, zones) in [
+        (&named, ["eu-north-1a", "eu-north-1c"]),
+        (&automatic, ["eu-north-1a", "eu-north-1b"]),
+    ] {
+        let runs = zones_run("zones", "select_zones_for_machines = true", &zones);
+        terraform_test(module, &runs).assert_ok("named machines terraform test");
+    }
+}
+
 /// Without machines there is nothing to choose zones for, so the module must not read the region's
 /// instance types (a permission the install would need for nothing) or offer the choice.
 #[test]
