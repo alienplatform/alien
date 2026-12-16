@@ -293,6 +293,45 @@ fn cluster_machine<'r>(
         .and_then(|group| group.instance_type.as_deref())
 }
 
+/// The series each installed Azure pool runs. Automatic selection keeps a pool in it when it
+/// plans without the quota, as setup registration does, the way the quota ledger keeps it when
+/// the deployment reads the quota. Otherwise a pool the quota put on a later series moves back
+/// to the first one each time setup runs again.
+struct InstalledSeries(BTreeMap<String, &'static str>);
+
+impl InstalledSeries {
+    fn of(installed: &StackState) -> Self {
+        Self(
+            installed
+                .resources
+                .values()
+                .filter_map(|state| Some((state, state.config.downcast_ref::<ComputeCluster>()?)))
+                .flat_map(|(state, cluster)| {
+                    cluster
+                        .capacity_groups
+                        .iter()
+                        .filter(move |group| group_was_created(state, &group.group_id))
+                })
+                .filter_map(|group| {
+                    let machine = group.instance_type.as_deref()?;
+                    let spec = instance_catalog::find_instance_type(Platform::Azure, machine)?;
+                    Some((group.group_id.clone(), spec.series))
+                })
+                .collect(),
+        )
+    }
+}
+
+impl MachineRoom for InstalledSeries {
+    fn has_room(&self, pool_id: &str, spec: &instance_catalog::InstanceTypeSpec, _: u32) -> bool {
+        self.0
+            .get(pool_id)
+            .is_none_or(|series| spec.series == *series)
+    }
+
+    fn commit(&self, _: &str, _: &instance_catalog::InstanceTypeSpec, _: u32) {}
+}
+
 /// [`ComputeClusterMutation`] for a deployment, whose pools need room for their daemons.
 struct DeploymentComputeClusterMutation<'a>(DeploymentCompute<'a>);
 
@@ -386,10 +425,10 @@ fn unsettled_daemon_pool(
 ///
 /// A pool is settled when its machines run (created in `stack_state`), the deployment asks for
 /// the same machine and count, and every workload the daemon rule counts on it already runs on
-/// it (a workload the release moves from another pool has not run here). A
-/// running install can be short of daemon room (the scheduler leaves a daemon off a full
-/// machine), so a release that changes nothing on the pool must not stop it. A new pool, a
-/// compute change, or a counted workload that does not run yet (new, turned on, or never came
+/// it (a workload the release moves from another pool has not run here). A running install can
+/// be short of daemon room (the scheduler leaves a daemon off a full machine), so a release that
+/// keeps the pool's machines and workloads must not stop it, even when it makes a running
+/// workload bigger. A new pool, a compute change, or a counted workload that does not run yet (new, turned on, or never came
 /// up, such as one that failed to provision) is not settled, and the failure refuses.
 fn settled_daemon_pools(
     stack: &Stack,
@@ -633,8 +672,18 @@ impl ComputeClusterMutation {
         deployment: Option<DeploymentCompute<'_>>,
     ) -> Result<Stack> {
         let stack = place_unplaced_cloud_containers(stack, stack_state.platform)?;
-        let resolved_config =
-            self.resolve_compute_settings(&stack, stack_state, config, None, deployment)?;
+        let installed_series = deployment
+            .filter(|_| stack_state.platform == Platform::Azure)
+            .map(|deployment| InstalledSeries::of(deployment.installed));
+        let resolved_config = self.resolve_compute_settings(
+            &stack,
+            stack_state,
+            config,
+            installed_series
+                .as_ref()
+                .map(|room| room as &dyn MachineRoom),
+            deployment,
+        )?;
         // Resolve only for this mutation. Persisted settings retain the absent
         // machine so the next resource update is planned automatically too.
         let config = &resolved_config;
@@ -2256,6 +2305,81 @@ mod tests {
         // the agent and the worker on each machine.
         assert!(picks[0] <= 4, "{picks:?}");
         assert!(picks[1] >= 8, "{picks:?}");
+    }
+
+    /// The quota put the pool on Dsv6, and it is short of room for its daemon. Setup registers
+    /// again without reading the quota, and the unchanged pool keeps the machines it runs.
+    #[tokio::test]
+    async fn setup_run_again_keeps_the_azure_series_the_quota_chose() {
+        let mut stack = generated_pool_stack();
+        let agent = Daemon::new("agent".to_string())
+            .code(DaemonCode::Image {
+                image: "test:latest".to_string(),
+            })
+            .cpu(ResourceSpec {
+                min: "3".to_string(),
+                desired: "3".to_string(),
+            })
+            .memory(ResourceSpec {
+                min: "1Gi".to_string(),
+                desired: "1Gi".to_string(),
+            })
+            .cluster("compute".to_string())
+            .permissions("agent".to_string())
+            .build();
+        stack = Stack {
+            resources: Stack::new("agent".to_string())
+                .add(agent, ResourceLifecycle::Live)
+                .build()
+                .resources
+                .into_iter()
+                .chain(stack.resources)
+                .collect(),
+            ..stack
+        };
+        let config = general_selection(ComputePoolSelection::Autoscale {
+            min: 1,
+            max: 2,
+            machine: None,
+            failure_domains: None,
+            data_disk_gib: None,
+        });
+        let placed = ComputeClusterMutation
+            .mutate(stack.clone(), &azure_state(vec![]), &config)
+            .await
+            .unwrap();
+        let mut state = installed_state("Standard_D4s_v6");
+        for id in ["agent", "gw"] {
+            let mut resource = StackResourceState::new_pending(
+                placed.resources[id].config.resource_type().to_string(),
+                placed.resources[id].config.clone(),
+                Some(ResourceLifecycle::Live),
+                Vec::new(),
+            );
+            resource.status = ResourceStatus::Running;
+            state.resources.insert(id.to_string(), resource);
+        }
+        let deployment = DeploymentCompute {
+            registered: Some(RegisteredCompute {
+                compute: config.stack_settings.compute.as_ref(),
+                input_values: &config.input_values,
+            }),
+            ..DeploymentCompute::of(&state, &config)
+        };
+        let prepared = DeploymentComputeClusterMutation(deployment)
+            .mutate(stack, &state, &config)
+            .await
+            .unwrap();
+        let group = prepared.resources["compute"]
+            .config
+            .downcast_ref::<ComputeCluster>()
+            .unwrap()
+            .capacity_groups
+            .iter()
+            .find(|group| group.group_id == "general")
+            .unwrap()
+            .clone();
+        assert_eq!(group.instance_type.as_deref(), Some("Standard_D4s_v6"));
     }
 
     #[cfg(feature = "runtime-checks")]
