@@ -5,9 +5,9 @@ use alien_error::AlienError;
 use crate::error::Result;
 use crate::{CheckResult, CompileTimeCheck};
 use alien_core::{
-    environment_conflict, is_deployer_secret_input, vault_backed_workers, Container, Daemon,
-    ErrorData, Platform, Stack, StackInputDefaultValue, StackInputDefinition, StackInputGenerate,
-    StackInputKind, StackInputProvider, StackInputValidation, Worker,
+    environment_conflict, is_deployer_secret_input, shared_target, vault_backed_workers, Container,
+    Daemon, ErrorData, Platform, Stack, StackInputDefaultValue, StackInputDefinition,
+    StackInputGenerate, StackInputKind, StackInputProvider, StackInputValidation, Worker,
     STACK_INPUT_GENERATE_MAX_LENGTH, STACK_INPUT_GENERATE_MIN_LENGTH,
 };
 
@@ -109,10 +109,9 @@ impl CompileTimeCheck for StackInputEnvironmentConflictsCheck {
                 if never_apply_together(first, second) {
                     continue;
                 }
-                // One input has one value, and a deployer secret is stored under its input's id.
+                // One input has one value, and a value the deployer stores has its own entry.
                 let one_vault_entry = first.id != second.id
-                    && !is_deployer_secret_input(first)
-                    && !is_deployer_secret_input(second);
+                    && ![first, second].iter().any(|input| only_deployer(input));
                 let Some(shared) = environment_conflict(
                     first_mapping.delivery(&first.kind),
                     second_mapping.delivery(&second.kind),
@@ -127,12 +126,24 @@ impl CompileTimeCheck for StackInputEnvironmentConflictsCheck {
                     shared,
                 })
                 .message;
-                // Two optional inputs may be alternatives, of which a deployment answers one.
-                if always_has_value(first) && always_has_value(second) {
+                // Two optional inputs may be alternatives, of which a deployment answers one, and
+                // separate targets only conflict when no deployer stores the secret.
+                let overlap = shared_target(
+                    &first_mapping.target_resources,
+                    &second_mapping.target_resources,
+                )
+                .is_some();
+                let may_be_stored = [first, second]
+                    .iter()
+                    .any(|input| is_deployer_secret_input(input));
+                if always_has_value(first)
+                    && always_has_value(second)
+                    && (overlap || !may_be_stored)
+                {
                     result.add_error(conflict);
                 } else {
                     result.add_warning(format!(
-                        "{conflict}. A deployment that answers both inputs is refused or runs without them"
+                        "{conflict}. A deployment that gets both values from Alien is refused or runs without them"
                     ));
                 }
             }
@@ -146,6 +157,11 @@ fn never_apply_together(first: &StackInputDefinition, second: &StackInputDefinit
         (&first.when, &second.when),
         (Some(a), Some(b)) if a.input == b.input && a.equals != b.equals
     )
+}
+
+/// Whether the input's secret always comes from the deployer's own vault, by the input's id.
+fn only_deployer(input: &StackInputDefinition) -> bool {
+    is_deployer_secret_input(input) && input.provided_by.len() == 1
 }
 
 /// Whether the input has a value on every deployment it applies to.
@@ -802,7 +818,7 @@ mod tests {
         .await;
         assert_eq!(
             shared.errors,
-            ["Environment variable 'API_KEY' is set by both stack input 'one' and stack input 'two' on workload 'api'. Give them targets that don't overlap, or use two variable names"]
+            ["Environment variable 'API_KEY' is set by both stack input 'one' and stack input 'two' on workload 'api'. Use two variable names, or separate their targets if they overlap"]
         );
 
         // Cloud Workers read secrets from one vault by variable name.
@@ -815,7 +831,7 @@ mod tests {
         let aws = check(vault.clone(), Platform::Aws).await;
         assert_eq!(
             aws.errors,
-            ["Environment variable 'API_KEY' is set by both stack input 'one' and stack input 'two' on Workers 'api' and 'jobs', which read secrets from one shared vault. Give them targets that don't overlap, or use two variable names"]
+            ["Environment variable 'API_KEY' is set by both stack input 'one' and stack input 'two' on Workers 'api' and 'jobs', which read secrets from one shared vault. Use two variable names, or separate their targets if they overlap"]
         );
         assert!(check(vault, Platform::Kubernetes).await.success);
 
@@ -823,6 +839,15 @@ mod tests {
         assert!(deployer.success && deployer.warnings.is_empty());
         let shared = check(vec![secret("one", api), secret("two", api)], Platform::Aws).await;
         assert_eq!(shared.errors.len(), 1);
+
+        let either = |id: &str, targets| {
+            let mut input = secret(id, targets);
+            input.provided_by = vec![StackInputProvider::Developer, StackInputProvider::Deployer];
+            input
+        };
+        let either = check(vec![either("one", api), either("two", jobs)], Platform::Aws).await;
+        assert!(either.success);
+        assert_eq!(either.warnings.len(), 1);
 
         let mut twice = developer("one", api);
         let mut second = twice.env[0].clone();

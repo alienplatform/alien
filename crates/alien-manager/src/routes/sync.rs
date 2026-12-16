@@ -27,7 +27,10 @@ use alien_error::{AlienError, Context, GenericError, IntoAlienError};
 
 use crate::error::ErrorData;
 use crate::ids;
-use crate::loops::deployment::{target_release_stack, ManagementRenderer, RunnerConfigSources};
+use crate::loops::deployment::{
+    inputs_not_applied, is_inputs_not_applied, shows_inputs_not_applied, target_release_stack,
+    ManagementRenderer, RunnerConfigSources,
+};
 use crate::traits::{
     CreateDeploymentParams, CreateTokenParams, DeploymentAcquireMode, DeploymentFilter,
     DeploymentRecord, ReconcileData, ReconcileInput, ReleaseRecord, TokenType,
@@ -659,11 +662,7 @@ async fn show_inputs_not_applied(
     state: &AppState,
     deployment: &DeploymentRecord,
     saved_state: &mut DeploymentState,
-) -> Result<(), AlienError> {
-    use crate::loops::deployment::{
-        deployment_record_error, inputs_not_applied, is_inputs_not_applied, parse_status,
-        shows_inputs_not_applied,
-    };
+) {
     // A report repeats the error it was handed; whether it still holds is worked out here.
     saved_state.error = saved_state
         .error
@@ -672,23 +671,53 @@ async fn show_inputs_not_applied(
     if saved_state.error.is_some()
         || saved_state.status.is_failed()
         || deployment_is_deleting(deployment)
+        || agent_state_is_delete_progress(saved_state)
         || is_protected(deployment)
-        || !shows_inputs_not_applied(
-            parse_status(&deployment.status),
-            deployment_record_error(&deployment.error).as_ref(),
-        )
+        || !shows_inputs_not_applied(deployment)
     {
-        return Ok(());
+        return;
     }
-    saved_state.error = crate::values::with_release_stack(
+    let loaded = crate::values::with_release_stack(
+        state.values.as_deref(),
+        state.release_store.as_ref(),
+        deployment,
+    )
+    .await;
+    saved_state.error = match loaded {
+        Ok(loaded) => loaded.and_then(|(stack, held)| inputs_not_applied(&stack, &held)),
+        // The step is done and must be saved, so the deployment keeps what it shows.
+        Err(error) => {
+            tracing::warn!(
+                deployment_id = %deployment.id,
+                %error,
+                "Could not work out which stack inputs the deployment runs without"
+            );
+            deployment_record_error(&deployment.error).filter(is_inputs_not_applied)
+        }
+    };
+}
+
+/// Why a pull target can't carry the deployment's stack inputs, when its owner is to see it.
+async fn pull_inputs_refusal(
+    state: &AppState,
+    deployment: &DeploymentRecord,
+) -> Option<AlienError> {
+    if deployment_is_deleting(deployment)
+        || is_protected(deployment)
+        || !shows_inputs_not_applied(deployment)
+    {
+        return None;
+    }
+    let (stack, held) = crate::values::with_release_stack(
         state.values.as_deref(),
         state.release_store.as_ref(),
         deployment,
     )
     .await
-    .map_err(|error| error.into_generic())?
-    .and_then(|(stack, held)| inputs_not_applied(&stack, &held));
-    Ok(())
+    .ok()??;
+    crate::loops::deployment::resolve_input_environment(&stack, &held)
+        .err()
+        .map(|error| error.into_generic())
 }
 
 /// An acquired deployment as the runner that acquired it receives it.
@@ -740,9 +769,9 @@ async fn acquired_deployment_response(
     let mut served = record.clone();
     // Worked out again from each report of the runner, see `show_inputs_not_applied`.
     served.error = served.error.take().filter(|_| {
-        !crate::loops::deployment::deployment_record_error(&record.error)
+        !deployment_record_error(&record.error)
             .as_ref()
-            .is_some_and(crate::loops::deployment::is_inputs_not_applied)
+            .is_some_and(is_inputs_not_applied)
     });
     crate::values::HeldValues::of_step(
         values,
@@ -955,9 +984,7 @@ async fn reconcile(
     {
         return error.into_response();
     }
-    if let Err(error) = show_inputs_not_applied(&state, &deployment, &mut saved_state).await {
-        return error.into_response();
-    }
+    show_inputs_not_applied(&state, &deployment, &mut saved_state).await;
     let generated_slots = match generated_slot_report(&state, &deployment).await {
         Ok(slots) => slots,
         Err(response) => return response,
@@ -6003,6 +6030,11 @@ pub(crate) mod tests {
         .await;
         assert_eq!(fixed, None);
 
+        let mut retried = record("refresh-failed", None);
+        retried.retry_requested = true;
+        let retried = synced(retried, partly_taken.clone()).await;
+        assert_eq!(retried, Some(shown.clone()), "a retry shows it");
+
         // Through the report of an `alien deploy` run, which repeats the error it was handed.
         for (targets, expected) in [(partly_taken, Some(shown)), (stack(&["collector"]), None)] {
             let mut record = record("updating", Some(stored.clone()));
@@ -6069,6 +6101,63 @@ pub(crate) mod tests {
                 .expect("reconcile response");
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(reported.lock().expect("report").take(), Some(expected));
+        }
+    }
+
+    /// An Operator can't be sent a target whose inputs conflict, so the update fails and shows
+    /// why. A Running deployment isn't failed for it.
+    #[tokio::test]
+    async fn a_pull_update_with_conflicting_inputs_fails_with_the_conflict() {
+        let input = |id: &str, targets: Option<Vec<&str>>| {
+            serde_json::from_value(json!({
+                "id": id, "kind": "string", "providedBy": ["deployer"],
+                "required": true, "label": "Key", "description": "Key",
+                "env": [{"name": "API_KEY", "targetResources": targets}]
+            }))
+            .unwrap()
+        };
+        for (status, expected) in [
+            ("update-pending", Some(DeploymentStatus::UpdateFailed)),
+            ("running", None),
+        ] {
+            let mut record =
+                pull_record_in_cluster(status, alien_core::KubernetesClusterOwnership::Existing);
+            for id in ["first", "second"] {
+                record
+                    .input_values
+                    .insert(id.to_string(), json!(format!("value-of-{id}")));
+            }
+            let sync = sync_with_options(
+                record,
+                Arc::new(UnresolvableManagementIdentity),
+                None,
+                SyncOptions {
+                    stack: Stack::new("app".to_string())
+                        .inputs(vec![
+                            input("first", None),
+                            input("second", Some(vec!["web"])),
+                        ])
+                        .build(),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(sync.status, StatusCode::BAD_REQUEST, "{}", sync.response);
+            let failed = sync
+                .reconciled
+                .iter()
+                .find(|data| data.state.status.is_failed());
+            assert_eq!(failed.map(|data| data.state.status), expected, "{status}");
+            if let Some(failed) = failed {
+                let error = serde_json::to_string(&failed.state.error).unwrap();
+                assert!(
+                    ["'first'", "'second'", "'API_KEY'", "'web'"]
+                        .iter()
+                        .all(|name| error.contains(name)),
+                    "{error}"
+                );
+                assert!(!error.contains("value-of"), "{error}");
+            }
         }
     }
 
@@ -7006,11 +7095,7 @@ async fn agent_sync(
                     {
                         return error.into_response();
                     }
-                    if let Err(error) =
-                        show_inputs_not_applied(&state, &deployment, &mut saved_state).await
-                    {
-                        return error.into_response();
-                    }
+                    show_inputs_not_applied(&state, &deployment, &mut saved_state).await;
                     let generated_slots = match generated_slot_report(&state, &deployment).await {
                         Ok(slots) => slots,
                         Err(response) => return response,
@@ -7367,7 +7452,7 @@ async fn agent_sync(
                     match build_pull_target(
                         &state,
                         &deployment,
-                        r,
+                        r.clone(),
                         management_config,
                         agent_token,
                         req.supports_pod_security,
@@ -7376,7 +7461,24 @@ async fn agent_sync(
                     .await
                     {
                         Ok(target) => Some(target),
-                        Err(response) => return response,
+                        Err(response) => {
+                            return match pull_inputs_refusal(&state, &deployment).await {
+                                Some(error) => {
+                                    save_pull_render_failure(
+                                        &state,
+                                        &subject,
+                                        &deployment,
+                                        &r,
+                                        &req.session,
+                                        execution_claim,
+                                        false,
+                                        error,
+                                    )
+                                    .await
+                                }
+                                None => response,
+                            }
+                        }
                     }
                 }
             }

@@ -20,7 +20,7 @@ pub enum ErrorData {
     /// Two sources give one workload different values of the same environment variable.
     #[error(
         code = "ENVIRONMENT_VARIABLE_CONFLICT",
-        message = "Environment variable '{variable}' is set by both {first} and {second} on {shared}. Give them targets that don't overlap, or use two variable names",
+        message = "Environment variable '{variable}' is set by both {first} and {second} on {shared}. Use two variable names, or separate their targets if they overlap",
         retryable = "false",
         internal = "false",
         http_status_code = 400

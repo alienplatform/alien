@@ -285,7 +285,7 @@ async fn a_conflict_shows_on_the_deployment_from_its_next_update() {
         "STACK_INPUTS_NOT_APPLIED".to_string(),
         "Some stack inputs are not applied to this deployment. Environment variable 'API_KEY' is \
          set by both stack input 'collectorKey' and stack input 'webKey' on workload 'collector'. \
-         Give them targets that don't overlap, or use two variable names"
+         Use two variable names, or separate their targets if they overlap"
             .to_string(),
     ));
     assert_eq!(harness.error().await, shown);

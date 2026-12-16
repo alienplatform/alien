@@ -1251,10 +1251,8 @@ impl DeploymentLoop {
         }
         let mut state = recorded_state.clone();
         // Worked out again below from the release this step runs.
-        let (shown, error): (Vec<_>, Vec<_>) = deployment_record_error(&deployment.error)
-            .into_iter()
-            .partition(is_inputs_not_applied);
-        state.error = error.into_iter().next();
+        state.error = deployment_record_error(&deployment.error)
+            .filter(|error| !is_inputs_not_applied(error));
 
         // 4. Build the deployment config. External runners that acquire this
         //    deployment get the same config from the acquire route. Without
@@ -1369,7 +1367,7 @@ impl DeploymentLoop {
         .await?;
         let inputs_not_applied = deployment_stack
             .as_ref()
-            .filter(|_| !deleting && shows_inputs_not_applied(status, shown.first()))
+            .filter(|_| !deleting && shows_inputs_not_applied(&deployment))
             .and_then(|stack| inputs_not_applied(stack, &held));
         drop(held);
         self.add_signed_statements(&deployment, &mut state, &mut config)
@@ -2331,15 +2329,16 @@ pub(crate) fn is_inputs_not_applied(error: &AlienError) -> bool {
 
 /// Whether this step may start showing inputs it doesn't apply. A Running deployment that
 /// is only checked keeps the status it has: its owner learns of the inputs with the next
-/// update, and the error then stays while it is true and no failure replaces it.
-pub(crate) fn shows_inputs_not_applied(
-    status: DeploymentStatus,
-    shown: Option<&AlienError>,
-) -> bool {
-    !matches!(
-        status,
-        DeploymentStatus::Running | DeploymentStatus::RefreshFailed
-    ) || shown.is_some_and(is_inputs_not_applied)
+/// update or retry, and the error then stays while it is true and no failure replaces it.
+pub(crate) fn shows_inputs_not_applied(deployment: &DeploymentRecord) -> bool {
+    deployment.retry_requested
+        || !matches!(
+            parse_status(&deployment.status),
+            DeploymentStatus::Running | DeploymentStatus::RefreshFailed
+        )
+        || deployment_record_error(&deployment.error)
+            .as_ref()
+            .is_some_and(is_inputs_not_applied)
 }
 
 struct InputEnvironmentParts {
@@ -8450,7 +8449,7 @@ fn needs_provision_capability(status: DeploymentStatus) -> bool {
     )
 }
 
-pub(crate) fn deployment_record_error(error: &Option<serde_json::Value>) -> Option<AlienError> {
+fn deployment_record_error(error: &Option<serde_json::Value>) -> Option<AlienError> {
     let error = error
         .clone()
         .and_then(|value| serde_json::from_value::<AlienError>(value).ok());
@@ -8458,7 +8457,7 @@ pub(crate) fn deployment_record_error(error: &Option<serde_json::Value>) -> Opti
 }
 
 /// Parse a status string (kebab-case, as stored in the DB) to `DeploymentStatus`.
-pub(crate) fn parse_status(status: &str) -> DeploymentStatus {
+fn parse_status(status: &str) -> DeploymentStatus {
     match status {
         "pending" => DeploymentStatus::Pending,
         "preflights-failed" => DeploymentStatus::PreflightsFailed,
