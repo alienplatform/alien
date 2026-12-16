@@ -83,7 +83,7 @@ fn project_image(
         Some((_, digest)) => digest,
         None => named.strip_prefix(':')?,
     };
-    Some((repository.clone(), reference.to_string()))
+    Some((repository, reference.to_string()))
 }
 
 async fn manifest_exists(
