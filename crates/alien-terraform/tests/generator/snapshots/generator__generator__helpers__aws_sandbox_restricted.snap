@@ -183,12 +183,6 @@ variable "availability_zones" {
   default     = 2
 }
 
-variable "select_zones_for_machines" {
-  type        = bool
-  description = "New installs only. When true, a new network uses only availability zones that offer every machine type the deployment selected, and the plan fails if fewer than availability_zones do. Needs ec2:DescribeInstanceTypeOfferings. Subnets that already exist never move, whatever this is set to. Leave false on an install created without it: its plan would fail when its machine is not offered in every zone it already uses."
-  default     = false
-}
-
 variable "vpc_id" {
   type        = string
   description = "Existing VPC ID. Required when network is use-existing."
@@ -270,7 +264,7 @@ locals {
         publicRouteTableId  = var.network_mode == "create-new" ? aws_route_table.default_network_public[0].id : null
         privateRouteTableId = var.network_mode == "create-new" ? aws_route_table.default_network_private[0].id : null
         securityGroupId     = var.network_mode == "create-new" ? aws_security_group.default_network_workload[0].id : var.network_mode == "use-existing" ? try(compact([for id in var.security_group_ids : trimspace(id)])[0], null) : null
-        availabilityZones   = var.network_mode == "use-default" ? [] : var.network_mode == "create-new" && var.select_zones_for_machines ? aws_subnet.default_network_private[*].availability_zone : slice(data.aws_availability_zones.available.names, 0, 2)
+        availabilityZones   = var.network_mode == "use-default" ? [] : slice(data.aws_availability_zones.available.names, 0, 2)
         isByoVpc            = var.network_mode != "create-new"
       }
     },
@@ -289,9 +283,6 @@ locals {
       }
     }
   ]
-  default_network_machine_types = nonsensitive(sensitive(var.select_zones_for_machines && var.network_mode == "create-new" ? sort(distinct([for pool, machine in merge({}, { for pool, selection in try(local.advanced_settings.compute.pools, {}) : pool => try(selection.machine, null) }) : machine if machine != null && machine != ""])) : []))
-  default_network_machine_zones = { for machine in local.default_network_machine_types : machine => [for zone in data.aws_availability_zones.available.names : zone if contains([for index, location in data.aws_ec2_instance_type_offerings.default_network_zones[0].locations : location if data.aws_ec2_instance_type_offerings.default_network_zones[0].instance_types[index] == machine], zone)] }
-  default_network_zones         = [for zone in data.aws_availability_zones.available.names : zone if alltrue([for machine in local.default_network_machine_types : contains(local.default_network_machine_zones[machine], zone)])]
 }
 
 === retained-data.json ===
@@ -590,20 +581,6 @@ data "aws_availability_zones" "available" {
   state = "available"
 }
 
-data "aws_ec2_instance_type_offerings" "default_network_zones" {
-  count         = var.select_zones_for_machines && var.network_mode == "create-new" ? 1 : 0
-  location_type = "availability-zone"
-
-  dynamic "filter" {
-    for_each = length(local.default_network_machine_types) > 0 ? [local.default_network_machine_types] : []
-
-    content {
-      name   = "instance-type"
-      values = filter.value
-    }
-  }
-}
-
 resource "aws_vpc" "default_network" {
   count                = var.network_mode == "create-new" ? 1 : 0
   cidr_block           = var.vpc_cidr == "" ? "10.42.0.0/16" : var.vpc_cidr
@@ -614,13 +591,6 @@ resource "aws_vpc" "default_network" {
     deployment      = local.resource_prefix
     resource        = "default-network"
     "resource-type" = "network"
-  }
-
-  lifecycle {
-    precondition {
-      condition     = length(local.default_network_zones) >= var.availability_zones
-      error_message = "availability_zones is ${var.availability_zones}, but only ${length(local.default_network_zones)} zones offer every selected machine type: [${join(", ", local.default_network_zones)}]. ${join(" ", [for machine, offered in local.default_network_machine_zones : "${machine} is offered in [${join(", ", offered)}]."])} Lower availability_zones, or choose a machine type offered in more zones."
-    }
   }
 }
 
@@ -638,8 +608,8 @@ resource "aws_internet_gateway" "default_network" {
 resource "aws_subnet" "default_network_public" {
   count                   = var.network_mode == "create-new" ? var.availability_zones : 0
   vpc_id                  = aws_vpc.default_network[0].id
-  cidr_block              = cidrsubnet(aws_vpc.default_network[0].cidr_block, 8, count.index * 2)
-  availability_zone       = local.default_network_zones[count.index]
+  cidr_block              = cidrsubnet(aws_vpc.default_network[0].cidr_block, 8, count.index + 16)
+  availability_zone       = data.aws_availability_zones.available.names[count.index]
   map_public_ip_on_launch = true
   tags = {
     "managed-by"    = "setup"
@@ -659,8 +629,8 @@ resource "aws_subnet" "default_network_public" {
 resource "aws_subnet" "default_network_private" {
   count             = var.network_mode == "create-new" ? var.availability_zones : 0
   vpc_id            = aws_vpc.default_network[0].id
-  cidr_block        = cidrsubnet(aws_vpc.default_network[0].cidr_block, 8, count.index * 2 + 1)
-  availability_zone = local.default_network_zones[count.index]
+  cidr_block        = cidrsubnet(aws_vpc.default_network[0].cidr_block, 8, count.index + 32)
+  availability_zone = data.aws_availability_zones.available.names[count.index]
   tags = {
     "managed-by"    = "setup"
     deployment      = local.resource_prefix
@@ -745,13 +715,6 @@ resource "aws_route_table" "default_network_private" {
     deployment      = local.resource_prefix
     resource        = "default-network"
     "resource-type" = "network"
-  }
-
-  lifecycle {
-    precondition {
-      condition     = !var.select_zones_for_machines || length(distinct(aws_subnet.default_network_private[*].availability_zone)) == length(aws_subnet.default_network_private[*].availability_zone)
-      error_message = "Private subnets would share an availability zone: [${join(", ", aws_subnet.default_network_private[*].availability_zone)}]. Subnets that exist keep their zone, and the zones offering the selected machine types changed since they were created. Keep availability_zones at the number of subnets that exist."
-    }
   }
 }
 

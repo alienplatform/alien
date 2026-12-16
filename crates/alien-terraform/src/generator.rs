@@ -846,6 +846,10 @@ pub(crate) fn render_terraform_module(
             &stack_inputs,
             network_mode_names_subnets(stack, target),
             !target.is_kubernetes() && alien_core::sandbox_egress::has_sandbox_gateway(stack),
+            crate::emitters::aws::network::selects_zones_for_machines(
+                stack,
+                target.is_kubernetes(),
+            ),
             profile,
         )?)?,
     );
@@ -3161,6 +3165,7 @@ fn variables_body(
     stack_inputs: &[StackInputDefinition],
     needs_named_subnets: bool,
     needs_gateway_subnets: bool,
+    selects_zones_for_machines: bool,
     profile: alien_core::SetupConfigurationProfile,
 ) -> Result<Body> {
     let mut blocks: Vec<Structure> = Vec::new();
@@ -3300,16 +3305,16 @@ fn variables_body(
             "Number of availability zones to use when creating a new network.",
             Some(2),
         )));
-        blocks.push(nested(bool_variable_block(
-            "select_zones_for_machines",
-            "New installs only. When true, a new network uses only availability zones that offer \
-             every machine type the deployment selected, and the plan fails if fewer than \
-             availability_zones do. Needs ec2:DescribeInstanceTypeOfferings. Subnets that already \
-             exist never move, whatever this is set to. Leave false on an install created \
-             without it: its plan would fail when its machine is not offered in every zone it \
-             already uses.",
-            Some(false),
-        )));
+        if selects_zones_for_machines {
+            blocks.push(nested(bool_variable_block(
+                "select_zones_for_machines",
+                "For new installs. When true, new subnets use only availability zones that offer \
+                 every machine type the deployment selected, and the plan fails when fewer than \
+                 availability_zones zones do, also on an install created without it. Subnets that \
+                 already exist never move. Needs ec2:DescribeInstanceTypeOfferings.",
+                Some(false),
+            )));
+        }
         blocks.push(nested(variable_block(
             "vpc_id",
             "Existing VPC ID. Required when network is use-existing.",
@@ -6444,6 +6449,10 @@ fn readme_md(
             // module does not contain.
             network_mode_names_subnets(stack, target),
             !target.is_kubernetes() && alien_core::sandbox_egress::has_sandbox_gateway(stack),
+            crate::emitters::aws::network::selects_zones_for_machines(
+                stack,
+                target.is_kubernetes(),
+            ),
         ));
     }
     if target.is_kubernetes() {
@@ -6669,11 +6678,17 @@ fn readme_network_inputs(
     target: TerraformTarget,
     needs_named_subnets: bool,
     needs_gateway_subnets: bool,
+    selects_zones_for_machines: bool,
 ) -> String {
+    let machine_zones = if selects_zones_for_machines {
+        "\n- `select_zones_for_machines`: used with `create-new`. Set it to `true` for a new install, so its subnets use only zones that offer the selected machine types. The identity running Terraform then needs `ec2:DescribeInstanceTypeOfferings`."
+    } else {
+        ""
+    };
     match target.cloud_platform() {
-        alien_core::Platform::Aws if needs_gateway_subnets => "Network settings:\n\n- `network_mode`: `create-new` or `use-existing`. Sandboxes require explicit subnet IDs, so the default network is not offered.\n- `vpc_cidr`, `availability_zones`: used with `create-new`; use at least two availability zones.\n- `vpc_id`, `public_subnet_ids`, `private_subnet_ids`, `security_group_ids`: used with `use-existing`.\n- `sandbox_subnet_ids`: dedicated connector subnets in at least two zones, with only local VPC routes and no IPv6 CIDRs. Required with `use-existing`. Setup reads each effective route table, including the main table, and rejects any non-local route.\n- `sandbox_gateway_subnet_ids`: dedicated gateway subnets in at least two zones. Required with `use-existing` when the sandbox gateway is enabled; gateway and workload subnets must use the same NAT gateway. Gateway subnets may have only local routes and that NAT default route.\n\nThe gateway Container owns its internal load balancer and enforces internet-only egress. Sandbox setup creates the isolated connector network.".to_string(),
-        alien_core::Platform::Aws if needs_named_subnets => "Network settings:\n\n- `network_mode`: `create-new` or `use-existing`. Private resources require explicit subnet IDs, so the default network is not offered.\n- `vpc_cidr`, `availability_zones`: used with `create-new`.\n- `vpc_id`, `public_subnet_ids`, `private_subnet_ids`, `security_group_ids`: required with `use-existing`.".to_string(),
-        alien_core::Platform::Aws => "Network settings:\n\n- `network_mode`: `create-new`, `use-existing`, or `use-default`.\n- `vpc_cidr`, `availability_zones`: used with `create-new`.\n- `vpc_id`, `public_subnet_ids`, `private_subnet_ids`, `security_group_ids`: required with `use-existing`.".to_string(),
+        alien_core::Platform::Aws if needs_gateway_subnets => format!("Network settings:\n\n- `network_mode`: `create-new` or `use-existing`. Sandboxes require explicit subnet IDs, so the default network is not offered.\n- `vpc_cidr`, `availability_zones`: used with `create-new`; use at least two availability zones.{machine_zones}\n- `vpc_id`, `public_subnet_ids`, `private_subnet_ids`, `security_group_ids`: used with `use-existing`.\n- `sandbox_subnet_ids`: dedicated connector subnets in at least two zones, with only local VPC routes and no IPv6 CIDRs. Required with `use-existing`. Setup reads each effective route table, including the main table, and rejects any non-local route.\n- `sandbox_gateway_subnet_ids`: dedicated gateway subnets in at least two zones. Required with `use-existing` when the sandbox gateway is enabled; gateway and workload subnets must use the same NAT gateway. Gateway subnets may have only local routes and that NAT default route.\n\nThe gateway Container owns its internal load balancer and enforces internet-only egress. Sandbox setup creates the isolated connector network."),
+        alien_core::Platform::Aws if needs_named_subnets => format!("Network settings:\n\n- `network_mode`: `create-new` or `use-existing`. Private resources require explicit subnet IDs, so the default network is not offered.\n- `vpc_cidr`, `availability_zones`: used with `create-new`.{machine_zones}\n- `vpc_id`, `public_subnet_ids`, `private_subnet_ids`, `security_group_ids`: required with `use-existing`."),
+        alien_core::Platform::Aws => format!("Network settings:\n\n- `network_mode`: `create-new`, `use-existing`, or `use-default`.\n- `vpc_cidr`, `availability_zones`: used with `create-new`.{machine_zones}\n- `vpc_id`, `public_subnet_ids`, `private_subnet_ids`, `security_group_ids`: required with `use-existing`."),
         alien_core::Platform::Gcp => "Network settings:\n\n- `network_mode`: `create-new`, `use-existing`, or `use-default`.\n- `network_cidr`, `availability_zones`: used with `create-new`.\n- `network_name`, `subnet_name`, `network_region`: required with `use-existing`.".to_string(),
         _ => String::new(),
     }

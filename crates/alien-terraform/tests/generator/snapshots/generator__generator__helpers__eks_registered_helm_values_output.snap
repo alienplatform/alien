@@ -190,12 +190,6 @@ variable "availability_zones" {
   default     = 2
 }
 
-variable "select_zones_for_machines" {
-  type        = bool
-  description = "New installs only. When true, a new network uses only availability zones that offer every machine type the deployment selected, and the plan fails if fewer than availability_zones do. Needs ec2:DescribeInstanceTypeOfferings. Subnets that already exist never move, whatever this is set to. Leave false on an install created without it: its plan would fail when its machine is not offered in every zone it already uses."
-  default     = false
-}
-
 variable "vpc_id" {
   type        = string
   description = "Existing VPC ID. Required when network is use-existing."

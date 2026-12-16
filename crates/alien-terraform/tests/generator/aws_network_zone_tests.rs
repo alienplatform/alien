@@ -17,8 +17,8 @@ use alien_terraform::{
 };
 use hcl::expr::Expression;
 
-/// Stand-in for the compute-cluster emitter that lives outside this crate: it places machines in
-/// the network's private subnets.
+/// A minimal compute-cluster emitter: a load balancer in the network's private subnets, so a plan
+/// shows what moving those subnets would replace.
 struct ComputeStandIn;
 
 impl TfEmitter for ComputeStandIn {
@@ -94,19 +94,27 @@ fn module(declared: Option<&str>, selected: Option<&str>) -> ModuleFiles {
         .into(),
         containers: Default::default(),
     });
-    generate_terraform_module(
+    render(
         &stack,
+        &registry,
+        StackSettings {
+            network: Some(network),
+            compute,
+            ..StackSettings::default()
+        },
+    )
+}
+
+fn render(stack: &Stack, registry: &TfRegistry, stack_settings: StackSettings) -> ModuleFiles {
+    generate_terraform_module(
+        stack,
         TerraformTarget::Aws,
         TerraformOptions {
             setup_identity: None,
             pins: alien_core::SetupPins::compiled_in(),
             display_name: None,
-            registry: &registry,
-            stack_settings: StackSettings {
-                network: Some(network),
-                compute,
-                ..StackSettings::default()
-            },
+            registry,
+            stack_settings,
             registration: None,
             helm_install: None,
             supported_aws_regions: Vec::new(),
@@ -179,7 +187,7 @@ run "{name}" {{
 
 #[test]
 fn a_new_install_uses_only_zones_that_offer_the_selected_machine() {
-    // The package builder writes the machine into the settings, which the module reads.
+    // The machine is in the settings the module was generated with.
     let module = module(None, Some("m8id.2xlarge"));
     assert_terraform_valid(&module, "zones from settings");
     let runs = [
@@ -205,19 +213,6 @@ fn a_new_install_uses_only_zones_that_offer_the_selected_machine() {
     advanced_settings_overlay_json = "{\"compute\":{\"pools\":{\"general\":{\"mode\":\"fixed\",\"machines\":2}}}}""#,
             &["eu-north-1a", "eu-north-1b"],
         ),
-        r#"
-run "new_subnets_get_interleaved_ranges" {
-  command = plan
-  variables {
-    select_zones_for_machines = true
-  }
-  assert {
-    condition     = aws_subnet.default_network_public[*].cidr_block == ["10.42.0.0/24", "10.42.2.0/24"] && aws_subnet.default_network_private[*].cidr_block == ["10.42.1.0/24", "10.42.3.0/24"]
-    error_message = "unexpected subnet ranges"
-  }
-}
-"#
-        .to_string(),
     ]
     .concat();
     terraform_test(&module, &runs).assert_ok("zones from settings terraform test");
@@ -298,6 +293,24 @@ run "flag_set_later_moves_nothing" {
     terraform_test(&module, runs).assert_ok("existing subnets terraform test");
 
     let runs = r#"
+run "installed_in_three_zones" {
+  variables {
+    availability_zones = 3
+  }
+}
+
+run "flag_set_later_still_needs_enough_zones" {
+  command = plan
+  variables {
+    select_zones_for_machines = true
+    availability_zones        = 3
+  }
+  expect_failures = [aws_vpc.default_network]
+}
+"#;
+    terraform_test(&module, runs).assert_ok("too few zones on an existing install");
+
+    let runs = r#"
 run "installed_in_a_and_c" {
   variables {
     select_zones_for_machines = true
@@ -321,6 +334,95 @@ run "offering_added_in_b_then_a_third_zone" {
 }
 "#;
     terraform_test(&module, runs).assert_ok("repeated zone terraform test");
+}
+
+/// Older modules gave public subnets ranges `0..zones` and private ones `zones..2 * zones`, and the
+/// sandbox subnets take 6 to 11. An install can hold any of those when a subnet is created: on a
+/// retry of a first apply that stopped halfway, for a replaced subnet, or for an added zone.
+#[test]
+fn new_subnets_never_ask_for_a_range_an_existing_install_can_hold() {
+    let module = module(None, None);
+    let runs = [1, 2, 3]
+        .map(|zones| {
+            format!(
+                r#"
+run "zones_{zones}" {{
+  command = plan
+  variables {{
+    availability_zones = {zones}
+  }}
+  assert {{
+    condition = length(setintersection(
+      concat(aws_subnet.default_network_public[*].cidr_block, aws_subnet.default_network_private[*].cidr_block),
+      [for index in range(12) : cidrsubnet("10.42.0.0/16", 8, index)]
+    )) == 0
+    error_message = "held: ${{jsonencode(concat(aws_subnet.default_network_public[*].cidr_block, aws_subnet.default_network_private[*].cidr_block))}}"
+  }}
+  assert {{
+    condition     = length(distinct(concat(aws_subnet.default_network_public[*].cidr_block, aws_subnet.default_network_private[*].cidr_block))) == 2 * {zones}
+    error_message = "two subnets share a range"
+  }}
+}}
+"#
+            )
+        })
+        .concat();
+    terraform_test(&module, &runs).assert_ok("subnet ranges terraform test");
+}
+
+/// Without machines there is nothing to choose zones for, so the module must not read the region's
+/// instance types (a permission the install would need for nothing) or offer the choice.
+#[test]
+fn a_network_without_compute_neither_reads_offerings_nor_offers_the_zone_choice() {
+    let network = NetworkSettings::Create {
+        cidr: None,
+        availability_zones: 2,
+    };
+    let stack = Stack::new("zones".to_string())
+        .add(
+            Network::new("default-network".to_string())
+                .settings(network.clone())
+                .build(),
+            ResourceLifecycle::Frozen,
+        )
+        .build();
+    let module = render(
+        &stack,
+        &TfRegistry::built_in(),
+        StackSettings {
+            network: Some(network),
+            ..StackSettings::default()
+        },
+    );
+    for (path, contents) in module.iter() {
+        for absent in [
+            "aws_ec2_instance_type_offerings",
+            "DescribeInstanceTypeOfferings",
+            "select_zones_for_machines",
+        ] {
+            assert!(!contents.contains(absent), "{path} contains {absent}");
+        }
+    }
+    let runs = zones_run(
+        "the_first_zones",
+        "availability_zones = 2",
+        &["eu-north-1a", "eu-north-1b"],
+    );
+    terraform_test(&module, &runs).assert_ok("network without compute terraform test");
+}
+
+#[test]
+fn the_readme_lists_the_zone_choice_and_the_permission_it_needs() {
+    let module = module(None, Some("m8id.2xlarge"));
+    let readme = module.get("README.md").expect("README should render");
+    let line = readme
+        .lines()
+        .find(|line| line.starts_with("- `select_zones_for_machines`:"))
+        .expect("README should list the variable");
+    assert!(
+        line.contains("`ec2:DescribeInstanceTypeOfferings`"),
+        "{line}"
+    );
 }
 
 /// The rendered subnets ignore zone and range changes: without that, any change to the zone
