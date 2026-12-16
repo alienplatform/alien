@@ -341,17 +341,22 @@ impl DeploymentLoop {
         else {
             return Ok(());
         };
-        // Every update starts at `UpdatePending`, a retried one too. An install that setup
-        // registered starts at `Provisioning`, and may still be applying a release that is no
-        // longer the target; the target then gets its own `UpdatePending`.
-        let provisioning = status == DeploymentStatus::Provisioning;
+        // An install that setup registered starts at `Provisioning`, and may still be applying a
+        // release that is no longer the target. The target then starts with an update of its own.
+        // When a tick that began with the older release gets that far, the newer one is not
+        // checked: it fails where it pulls the image, and a retry is checked.
         let applies_target = deployment
             .runtime_metadata
             .as_ref()
             .and_then(|metadata| metadata.pending_prepared_release_id.as_deref())
             .is_none_or(|applied| applied == release_id);
+        let provisioning = status == DeploymentStatus::Provisioning;
         let starts = match status {
             DeploymentStatus::Pending | DeploymentStatus::UpdatePending => true,
+            DeploymentStatus::PreflightsFailed | DeploymentStatus::UpdateFailed => {
+                deployment.retry_requested
+            }
+            DeploymentStatus::ProvisioningFailed => deployment.retry_requested && applies_target,
             _ => provisioning && applies_target,
         };
         let found = || {
@@ -3358,14 +3363,20 @@ mod tests {
         }
 
         // A release that becomes the target while an older one is being applied doesn't stop that
-        // one. It is refused when its own update starts.
-        for (from, applied, refused) in [
-            ("updating", "rel_old", false),
-            ("provisioning", "rel_old", false),
-            ("provisioning", "rel_new", true),
+        // one, and a retry doesn't get around the refusal.
+        for (from, applied, retry, refused) in [
+            ("updating", "rel_old", false, false),
+            ("provisioning", "rel_old", false, false),
+            ("provisioning", "rel_new", false, true),
+            ("provisioning-failed", "rel_old", true, false),
+            ("provisioning-failed", "rel_new", true, true),
+            ("preflights-failed", "rel_new", true, true),
+            ("update-failed", "rel_new", true, true),
+            ("update-failed", "rel_new", false, false),
         ] {
             let release = release_of_worker("manager.test/artifacts-prj_a:gone");
             let (_, error) = tick_with_release(&registry, from, release, |deployment| {
+                deployment.retry_requested = retry;
                 deployment.runtime_metadata = Some(alien_core::RuntimeMetadata {
                     pending_prepared_release_id: Some(applied.to_string()),
                     ..Default::default()
@@ -3375,7 +3386,7 @@ mod tests {
             assert_eq!(
                 error.contains(refusal),
                 refused,
-                "{from} {applied}: {error}"
+                "{from} {applied} retry={retry}: {error}"
             );
         }
     }
