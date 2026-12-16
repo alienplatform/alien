@@ -44,20 +44,21 @@ pub(crate) async fn ensure_in_registry(
     stack: &Stack,
 ) -> Result<bool> {
     // A resource the deployment turned off is never pulled. Answers that don't resolve fail the
-    // deployment with an error of their own.
+    // deployment with an error of their own, which says what to fix.
     let gate_answers = deployment
         .runtime_metadata
         .as_ref()
         .map(|metadata| metadata.persisted_gate_answers.clone())
         .unwrap_or_default();
-    let declined = alien_core::declined_live_resources(
+    let Ok(declined) = alien_core::declined_live_resources(
         stack,
         &deployment.input_values,
         &gate_answers,
         &alien_deployment::frozen_gating_inputs(stack, deployment.platform),
         deployment.platform,
-    )
-    .unwrap_or_default();
+    ) else {
+        return Ok(false);
+    };
     // A sandbox released with a published bundle pulls the image it was built from only to render
     // its own bundle, which takes the Storage that setup adds for that.
     let has_bundle_storage = deployment

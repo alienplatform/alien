@@ -233,8 +233,8 @@ pub struct DeploymentLoop {
     /// so hold the last one instead of refetching and re-deserializing it.
     /// One entry per deployment, replaced when it moves to another release.
     settled_stack_cache: Mutex<HashMap<String, (String, Option<Stack>)>>,
-    /// The last release whose images were all in the registry, per deployment, so a rollout does
-    /// not look them up again on every tick.
+    /// The release whose images were all in the registry, per provisioning deployment, so an
+    /// install does not look them up again on every tick.
     releases_in_registry: Mutex<HashMap<String, String>>,
     http_client: reqwest::Client,
     /// Acquisition backoff shared by deployment and heartbeat ticks. The retry
@@ -327,8 +327,8 @@ impl DeploymentLoop {
         Ok(stack)
     }
 
-    /// Refuses to roll out a release whose images this manager's registry does not hold. Only AWS
-    /// releases are pushed to every manager of a project.
+    /// Refuses to start rolling out a release whose images this manager's registry does not hold.
+    /// Only AWS releases are pushed to every manager of a project.
     async fn check_release_images(
         &self,
         deployment: &DeploymentRecord,
@@ -341,25 +341,29 @@ impl DeploymentLoop {
         else {
             return Ok(());
         };
-        // Initial setup is left out: the next release does not retry an install that fails there,
-        // and the provisioning that follows it is checked. A failed rollout runs again only on a
-        // retry.
-        let rolling_out = match status {
-            DeploymentStatus::Pending
-            | DeploymentStatus::Provisioning
-            | DeploymentStatus::UpdatePending
-            | DeploymentStatus::Updating => true,
-            DeploymentStatus::PreflightsFailed
-            | DeploymentStatus::ProvisioningFailed
-            | DeploymentStatus::UpdateFailed => deployment.retry_requested,
-            _ => false,
+        // Every update starts at `UpdatePending`, a retried one too. An install that setup
+        // registered starts at `Provisioning`, and may still be applying a release that is no
+        // longer the target; the target then gets its own `UpdatePending`.
+        let provisioning = status == DeploymentStatus::Provisioning;
+        let applies_target = deployment
+            .runtime_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.pending_prepared_release_id.as_deref())
+            .is_none_or(|applied| applied == release_id);
+        let starts = match status {
+            DeploymentStatus::Pending | DeploymentStatus::UpdatePending => true,
+            _ => provisioning && applies_target,
         };
         let found = || {
             self.releases_in_registry
                 .lock()
                 .expect("releases_in_registry poisoned")
         };
-        if !rolling_out || found().get(&deployment.id).is_some_and(|id| id == release_id) {
+        let already_found = provisioning
+            && found()
+                .get(&deployment.id)
+                .is_some_and(|id| id == release_id);
+        if !starts || already_found {
             return Ok(());
         }
         let base_url = self.config.base_url();
@@ -376,7 +380,7 @@ impl DeploymentLoop {
             stack,
         )
         .await?;
-        if all_answered {
+        if provisioning && all_answered {
             found().insert(deployment.id.clone(), release_id.to_string());
         }
         Ok(())
@@ -3140,8 +3144,8 @@ mod tests {
     async fn tick_with_release(
         registry: &str,
         status: &str,
-        stack_state: Option<StackState>,
         release: Stack,
+        prepare: impl FnOnce(&mut DeploymentRecord),
     ) -> (String, String) {
         use crate::routes::registry_proxy::{RegistryRoute, RegistryRoutingTable};
 
@@ -3194,7 +3198,7 @@ mod tests {
             desired: Some(release),
             current: None,
         });
-        item.deployment.stack_state = stack_state;
+        prepare(&mut item.deployment);
         let provider: Arc<dyn alien_bindings::BindingsProviderApi> = Arc::new(
             alien_bindings::BindingsProvider::new(
                 alien_core::ClientConfig::Test,
@@ -3278,7 +3282,7 @@ mod tests {
 
     #[cfg(feature = "sqlite")]
     async fn tick_with_image(registry: &str, status: &str, image: &str) -> (String, String) {
-        tick_with_release(registry, status, None, release_of_worker(image)).await
+        tick_with_release(registry, status, release_of_worker(image), |_| {}).await
     }
 
     /// A release whose image is not in this manager's registry is refused before anything is
@@ -3299,7 +3303,8 @@ mod tests {
         }
         let another_project = server
             .mock_async(|when, then| {
-                when.method("HEAD").path("/v2/artifacts-prj_b/manifests/gone");
+                when.method("HEAD")
+                    .path("/v2/artifacts-prj_b/manifests/gone");
                 then.status(404);
             })
             .await;
@@ -3310,7 +3315,6 @@ mod tests {
             ("pending", "preflights-failed"),
             ("provisioning", "provisioning-failed"),
             ("update-pending", "update-failed"),
-            ("updating", "update-failed"),
         ] {
             let image = "manager.test/artifacts-prj_a:gone";
             let (status, error) = tick_with_image(&registry, from, image).await;
@@ -3328,7 +3332,10 @@ mod tests {
             "other.test/artifacts-prj_a:gone",
         ] {
             let (_, error) = tick_with_image(&registry, "update-pending", image).await;
-            assert!(!error.contains("is not in its registry"), "{image}: {error}");
+            assert!(
+                !error.contains("is not in its registry"),
+                "{image}: {error}"
+            );
         }
         assert_eq!(another_project.hits_async().await, 0);
 
@@ -3346,8 +3353,30 @@ mod tests {
             }))
             .unwrap()];
             release.resources["api"].enabled_when = Some("extra".to_string());
-            let (_, error) = tick_with_release(&registry, "update-pending", None, release).await;
+            let (_, error) = tick_with_release(&registry, "update-pending", release, |_| {}).await;
             assert_eq!(error.contains(refusal), turned_on, "{error}");
+        }
+
+        // A release that becomes the target while an older one is being applied doesn't stop that
+        // one. It is refused when its own update starts.
+        for (from, applied, refused) in [
+            ("updating", "rel_old", false),
+            ("provisioning", "rel_old", false),
+            ("provisioning", "rel_new", true),
+        ] {
+            let release = release_of_worker("manager.test/artifacts-prj_a:gone");
+            let (_, error) = tick_with_release(&registry, from, release, |deployment| {
+                deployment.runtime_metadata = Some(alien_core::RuntimeMetadata {
+                    pending_prepared_release_id: Some(applied.to_string()),
+                    ..Default::default()
+                });
+            })
+            .await;
+            assert_eq!(
+                error.contains(refusal),
+                refused,
+                "{from} {applied}: {error}"
+            );
         }
     }
 
@@ -3362,7 +3391,8 @@ mod tests {
         let server = httpmock::MockServer::start_async().await;
         server
             .mock_async(|when, then| {
-                when.method("HEAD").path("/v2/artifacts-prj_a/manifests/gone");
+                when.method("HEAD")
+                    .path("/v2/artifacts-prj_a/manifests/gone");
                 then.status(404);
             })
             .await;
@@ -3380,7 +3410,11 @@ mod tests {
             ),
         );
         for (stack_state, lifecycle, refused) in [
-            (Some(with_bundle_storage.clone()), ResourceLifecycle::Live, true),
+            (
+                Some(with_bundle_storage.clone()),
+                ResourceLifecycle::Live,
+                true,
+            ),
             (Some(with_bundle_storage), ResourceLifecycle::Frozen, false),
             (None, ResourceLifecycle::Live, false),
         ] {
@@ -3396,7 +3430,10 @@ mod tests {
                 .add(sandbox, lifecycle)
                 .build();
             let (_, error) =
-                tick_with_release(&registry, "update-pending", stack_state, release).await;
+                tick_with_release(&registry, "update-pending", release, |deployment| {
+                    deployment.stack_state = stack_state;
+                })
+                .await;
             assert_eq!(
                 error.contains("the image of 'box' is not in its registry"),
                 refused,

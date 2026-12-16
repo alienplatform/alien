@@ -1,6 +1,6 @@
-use crate::execution_context::{ExecutionMode, ManagerContext};
 #[cfg(feature = "platform")]
 use crate::execution_context::OtherManager;
+use crate::execution_context::{ExecutionMode, ManagerContext};
 use crate::get_current_dir;
 use crate::git_utils::collect_git_metadata;
 use crate::output::print_json;
@@ -2176,8 +2176,8 @@ const OTHER_MANAGER_PUSH_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// the registry of its own manager.
 ///
 /// A manager that can't be reached is reported and doesn't fail the release, so one that is down
-/// doesn't keep the release from the others. Its deployments refuse the release until one
-/// reaches its registry.
+/// doesn't keep the release from the others. Its deployments refuse the release until the
+/// images are in that registry.
 #[cfg(feature = "platform")]
 async fn push_to_other_managers<'a>(
     default: &'a ManagerContext,
