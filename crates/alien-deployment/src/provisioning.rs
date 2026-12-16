@@ -301,12 +301,12 @@ pub async fn handle_provisioning(
     } else if stack_status == StackStatus::Failure {
         info!("Live resource deployment failed");
 
-        let mut next_state = step_result.next_state;
-
         // Collect the IDs/types of resources that actually failed (not interrupted).
-        let failed_resources: Vec<(String, String)> = next_state
+        let failed_resources: Vec<(String, String)> = step_result
+            .next_state
             .resources
             .values()
+            .filter(|r| !pending_recovery_updates.contains(r.config.id()))
             .filter(|r| {
                 matches!(
                     r.status,
@@ -318,6 +318,7 @@ pub async fn handle_provisioning(
             })
             .map(|r| (r.config.id().to_string(), r.resource_type.clone()))
             .collect();
+        let mut next_state = step_result.next_state;
 
         let failed_refs: Vec<(&str, &str)> = failed_resources
             .iter()

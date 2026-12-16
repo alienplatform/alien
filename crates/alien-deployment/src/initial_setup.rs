@@ -12,6 +12,7 @@ use alien_infra::setup_scaffolding::{
 use alien_infra::{
     DeploymentRegistries, HostRegistrations, RunningResourcePolicy, StackExecutor, StackStateExt,
 };
+use std::collections::HashSet;
 use tracing::{debug, info, warn};
 
 /// Handle InitialSetup status (deploy setup-owned Frozen resources)
@@ -213,12 +214,33 @@ pub async fn handle_initial_setup(
         }
     }
 
+    let pending_recovery_updates = match runtime_metadata.initial_setup_authority {
+        InitialSetupAuthority::DirectSetup => match executor
+            .pending_recovery_updates(&step_result.next_state)
+            .context(ErrorData::StackExecutionFailed {
+                message: "Failed to determine outstanding setup recovery updates".to_string(),
+            }) {
+            Ok(pending) => pending,
+            Err(error) => {
+                return Ok(failed_keeping_record(
+                    current_cloned,
+                    step_result.next_state.clone(),
+                    runtime_metadata,
+                    error,
+                ));
+            }
+        },
+        // An imported setup never plans an update, so its failures stand.
+        InitialSetupAuthority::ImportedHandoff => HashSet::new(),
+    };
+
     // Compute status only for Frozen resources. A stack with no Frozen
     // resources can hand off immediately to Provisioning.
     let mut stack_status = compute_lifecycle_status(
         &target_stack,
         &step_result.next_state,
         ResourceLifecycle::Frozen,
+        &pending_recovery_updates,
     )
     .context(ErrorData::StackExecutionFailed {
         message: "Failed to compute initial setup status".to_string(),
@@ -312,11 +334,11 @@ pub async fn handle_initial_setup(
     } else if stack_status == StackStatus::Failure {
         info!("Initial setup failed");
 
-        let mut next_state = step_result.next_state;
-
-        let failed_resources: Vec<(String, String)> = next_state
+        let failed_resources: Vec<(String, String)> = step_result
+            .next_state
             .resources
             .values()
+            .filter(|r| !pending_recovery_updates.contains(r.config.id()))
             .filter(|r| {
                 r.lifecycle == Some(ResourceLifecycle::Frozen)
                     && matches!(
@@ -329,6 +351,7 @@ pub async fn handle_initial_setup(
             })
             .map(|r| (r.config.id().to_string(), r.resource_type.clone()))
             .collect();
+        let mut next_state = step_result.next_state;
 
         let failed_refs: Vec<(&str, &str)> = failed_resources
             .iter()
@@ -561,11 +584,15 @@ fn compute_lifecycle_status(
     stack: &Stack,
     stack_state: &StackState,
     lifecycle: ResourceLifecycle,
+    pending_recovery_updates: &HashSet<&str>,
 ) -> alien_core::Result<StackStatus> {
     let statuses: Vec<ResourceStatus> = stack
         .resources()
         .filter(|(_, entry)| entry.lifecycle == lifecycle)
         .map(|(resource_id, _)| {
+            if pending_recovery_updates.contains(resource_id.as_str()) {
+                return ResourceStatus::Updating;
+            }
             stack_state
                 .resources
                 .get(resource_id)
