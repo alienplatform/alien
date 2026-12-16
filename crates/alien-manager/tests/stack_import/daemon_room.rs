@@ -889,6 +889,59 @@ async fn a_short_pool_does_not_move_another_pool_when_setup_runs_again() {
     assert_eq!(machine_of(cluster, "batch"), "m7g.2xlarge");
 }
 
+/// The agent runs on one installed pool and the worker on another, both on 2 x m7g.xlarge. A
+/// release that moves the agent next to the worker is a change to that pool: the agent has not
+/// run there, so the pool has no room for it and the release is refused, though the agent runs.
+#[tokio::test]
+async fn a_release_that_moves_a_running_daemon_to_a_pool_without_room_is_refused() {
+    let agent_on = |pool: &str| {
+        let mut stack = release("2");
+        stack.resources.get_mut("compute").unwrap().config =
+            cluster_with(&[("general", None), ("batch", None)]);
+        let agent = &mut stack.resources.get_mut("agent").unwrap().config;
+        agent.downcast_mut::<Daemon>().unwrap().pool = Some(pool.to_string());
+        let worker = &mut stack.resources.get_mut("worker").unwrap().config;
+        worker.downcast_mut::<Container>().unwrap().pool = Some("batch".to_string());
+        stack
+    };
+    let mut settings = settings(SetupManagement::Manual, Some("m7g.xlarge"));
+    let general = settings.compute.as_ref().unwrap().pools["general"].clone();
+    settings
+        .compute
+        .as_mut()
+        .unwrap()
+        .pools
+        .insert("batch".to_string(), general);
+    let fixture = fixture(agent_on("general")).await;
+    let request =
+        registration_with(fixture.release_id.clone(), settings, agent_on("general")).await;
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::CREATED, "{json:#}");
+    let id = serde_json::from_value::<StackImportResponse>(json)
+        .unwrap()
+        .deployment_id;
+    run(
+        &fixture,
+        &id,
+        agent_on("general"),
+        fixture.release_id.as_deref().unwrap(),
+        DeploymentStatus::Running,
+        ResourceStatus::Running,
+    )
+    .await;
+
+    plan_update(&fixture, &id, agent_on("general"), &request)
+        .await
+        .expect("the release that keeps the agent where it runs goes ahead");
+    let error = plan_update(&fixture, &id, agent_on("batch"), &request)
+        .await
+        .expect_err("the moved agent does not fit next to the worker");
+    assert!(
+        error.contains(&REFUSAL.replace("Pool 'general'", "Pool 'batch'")),
+        "{error}"
+    );
+}
+
 /// Preparing a stack can add containers of its own to a pool, such as the gateway of a sandbox
 /// with internet egress. An automatic pool gets a machine that holds them too.
 #[tokio::test]
