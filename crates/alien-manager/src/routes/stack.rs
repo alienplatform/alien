@@ -2770,8 +2770,7 @@ fn changed_stack_settings(
 }
 
 /// [`prepare_import_stack`] for the deployment being registered, on machines with room for its
-/// daemons. It is judged by what the deployment has installed and by the deployer's answers,
-/// as its own preflights judge it, so both plan the same machines.
+/// daemons, judged by what the deployment has installed and by the deployer's answers.
 ///
 /// A new install, or a changed choice, without that room is refused here: the first deployment
 /// of an imported setup does not run those preflights.
