@@ -233,6 +233,10 @@ pub struct DeploymentLoop {
     /// so hold the last one instead of refetching and re-deserializing it.
     /// One entry per deployment, replaced when it moves to another release.
     settled_stack_cache: Mutex<HashMap<String, (String, Option<Stack>)>>,
+    /// The release whose images were last found in the registry, per deployment, so a rollout
+    /// does not look them up again on every tick.
+    images_found: Mutex<HashMap<String, String>>,
+    http_client: reqwest::Client,
     /// Acquisition backoff shared by deployment and heartbeat ticks. The retry
     /// deadline itself comes from persisted retry state, never from this cache.
     deferred: Mutex<HashMap<String, DeferredDeployment>>,
@@ -323,6 +327,52 @@ impl DeploymentLoop {
         Ok(stack)
     }
 
+    /// Refuses to roll out a release whose images this manager's registry does not hold. Only AWS
+    /// releases are pushed to every manager of a project.
+    async fn check_release_images(
+        &self,
+        deployment: &DeploymentRecord,
+        status: DeploymentStatus,
+        release_id: Option<&str>,
+        stack: Option<&Stack>,
+    ) -> crate::error::Result<()> {
+        let (Platform::Aws, Some(release_id), Some(stack)) =
+            (deployment.platform, release_id, stack)
+        else {
+            return Ok(());
+        };
+        let rolling_out = match status {
+            DeploymentStatus::Pending
+            | DeploymentStatus::Provisioning
+            | DeploymentStatus::UpdatePending
+            | DeploymentStatus::Updating => true,
+            DeploymentStatus::PreflightsFailed
+            | DeploymentStatus::ProvisioningFailed
+            | DeploymentStatus::UpdateFailed => deployment.retry_requested,
+            _ => false,
+        };
+        let found = || {
+            self.images_found
+                .lock()
+                .expect("images_found poisoned")
+        };
+        if !rolling_out || found().get(&deployment.id).is_some_and(|id| id == release_id) {
+            return Ok(());
+        }
+        let all_answered = crate::release_images::ensure_in_registry(
+            &self.server_bindings.registry_routing_table,
+            &self.http_client,
+            &deployment.project_id,
+            release_id,
+            stack,
+        )
+        .await?;
+        if all_answered {
+            found().insert(deployment.id.clone(), release_id.to_string());
+        }
+        Ok(())
+    }
+
     pub fn new(
         config: Arc<ManagerConfig>,
         deployment_store: Arc<dyn DeploymentStore>,
@@ -342,6 +392,8 @@ impl DeploymentLoop {
             dev_status_tx,
             local_bindings_cache: Mutex::new(HashMap::new()),
             settled_stack_cache: Mutex::new(HashMap::new()),
+            images_found: Mutex::new(HashMap::new()),
+            http_client: reqwest::Client::new(),
             deferred: Mutex::new(HashMap::new()),
             membership_failing: Mutex::new(std::collections::HashSet::new()),
             extension_bundles: None,
@@ -1247,6 +1299,29 @@ impl DeploymentLoop {
                     ),
                 }));
             }
+        }
+        if let Err(error) = self
+            .check_release_images(
+                &deployment,
+                status,
+                target_release_id,
+                deployment_stack.as_ref(),
+            )
+            .await
+        {
+            return self
+                .checkpoint_phase_failure(PhaseFailure {
+                    deployment: &deployment,
+                    status,
+                    deployment_stack: deployment_stack.as_ref(),
+                    target_release_id,
+                    current_release,
+                    had_credential_retry,
+                    error: error.into_generic(),
+                    session,
+                    execution_claim,
+                })
+                .await;
         }
         let mut state = recorded_state.clone();
         state.error = deployment_record_error(&deployment.error);
@@ -3048,6 +3123,180 @@ mod tests {
         );
         assert_eq!(loaded_status, "provisioning", "{loaded}");
         assert!(loaded.is_empty(), "{loaded}");
+    }
+
+    /// The status and error an AWS deployment of project `prj_a` saves after one tick of a manager
+    /// whose registry is at `registry`, when its release runs `image`.
+    #[cfg(feature = "sqlite")]
+    async fn tick_with_image(registry: &str, status: &str, image: &str) -> (String, String) {
+        use crate::routes::registry_proxy::{RegistryRoute, RegistryRoutingTable};
+
+        // A manager's builder sets the key; this loop runs without one.
+        alien_deployment::set_ephemeral_secrets_digest_key();
+        let temp = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            SqliteDatabase::new(temp.path().join("manager.db").to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        let store = Arc::new(SqliteDeploymentStore::new(db.clone()));
+        let caller = Subject::system();
+        let deployment = store
+            .create_deployment(
+                &caller,
+                CreateDeploymentParams {
+                    name: "pulls".to_string(),
+                    deployment_group_id: "dg_test".to_string(),
+                    platform: Platform::Aws,
+                    deployment_protocol_version: alien_core::DEPLOYMENT_PROTOCOL_VERSION,
+                    base_platform: None,
+                    stack_settings: StackSettings {
+                        deployment_model: alien_core::DeploymentModel::Push,
+                        ..Default::default()
+                    },
+                    stack_state: None,
+                    environment_variables: None,
+                    public_subdomain: None,
+                    input_values: Default::default(),
+                    setup_item: None,
+                    deployment_token: None,
+                },
+            )
+            .await
+            .unwrap();
+        let filter = DeploymentFilter {
+            deployment_ids: Some(vec![deployment.id.clone()]),
+            ..Default::default()
+        };
+        let mut item = store
+            .acquire(&caller, "manager-session", &filter, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        item.deployment.project_id = "prj_a".to_string();
+        item.deployment.status = status.to_string();
+        item.deployment.desired_release_id = Some("rel_new".to_string());
+        item.deployment.supplied_stacks = Some(SuppliedStacks {
+            desired: Some(
+                Stack::new("pulls".to_string())
+                    .add(
+                        Worker::new("api".to_string())
+                            .code(WorkerCode::Image {
+                                image: image.to_string(),
+                            })
+                            .permissions("execution".to_string())
+                            .build(),
+                        ResourceLifecycle::Live,
+                    )
+                    .build(),
+            ),
+            current: None,
+        });
+        let provider: Arc<dyn alien_bindings::BindingsProviderApi> = Arc::new(
+            alien_bindings::BindingsProvider::new(
+                alien_core::ClientConfig::Test,
+                HashMap::from([(
+                    "registry".to_string(),
+                    serde_json::to_value(alien_core::bindings::ArtifactRegistryBinding::local(
+                        registry.to_string(),
+                        None,
+                    ))
+                    .unwrap(),
+                )]),
+            )
+            .unwrap(),
+        );
+        let bindings = Arc::new(ServerBindings {
+            local_queues: Arc::new(alien_local::LocalQueueService::default()),
+            kv: Arc::new(LocalKv::new(temp.path().join("kv")).await.unwrap()),
+            command_storage: Arc::new(
+                LocalStorage::new(temp.path().join("storage").to_string_lossy().to_string())
+                    .unwrap(),
+            ),
+            command_dispatcher: Arc::new(NullCommandDispatcher),
+            command_registry: Arc::new(InMemoryCommandRegistry::default()),
+            artifact_registry: None,
+            bindings_provider: None,
+            target_bindings_providers: Default::default(),
+            registry_routing_table: Arc::new(
+                RegistryRoutingTable::new(vec![RegistryRoute {
+                    prefix: "artifacts".to_string(),
+                    platform: Platform::Aws,
+                    provider,
+                    binding_name: "registry".to_string(),
+                }])
+                .unwrap(),
+            ),
+        });
+        DeploymentLoop::new(
+            Arc::new(crate::config::ManagerConfig::default()),
+            store.clone(),
+            Arc::new(SqliteReleaseStore::new(db.clone())),
+            Arc::new(TestCredentials),
+            bindings,
+            None,
+        )
+        .process_deployment(
+            item.deployment,
+            item.execution_claim,
+            "manager-session",
+            ProcessOptions::deployment_tick(),
+        )
+        .await;
+        let stored = store
+            .get_deployment(&caller, &deployment.id)
+            .await
+            .unwrap()
+            .unwrap();
+        (
+            stored.status,
+            stored
+                .error
+                .map(|error| error.to_string())
+                .unwrap_or_default(),
+        )
+    }
+
+    /// A release whose image is not in this manager's registry is refused before anything is
+    /// rolled out, and the error says a new release is needed. An image the registry holds, one
+    /// from elsewhere and one the registry can't answer for are not refused.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_release_is_refused_when_its_image_is_not_in_the_registry() {
+        let server = httpmock::MockServer::start_async().await;
+        for (tag, status) in [("held", 200), ("gone", 404), ("broken", 500)] {
+            server
+                .mock_async(|when, then| {
+                    when.method("HEAD")
+                        .path(format!("/v2/artifacts-prj_a/manifests/{tag}"));
+                    then.status(status);
+                })
+                .await;
+        }
+        let registry = server.address().to_string();
+        let refusal = "Release 'rel_new' can't run on this instance: the image of 'api' is not in its registry. Create a new release";
+
+        for (from, to) in [
+            ("pending", "preflights-failed"),
+            ("provisioning", "provisioning-failed"),
+            ("update-pending", "update-failed"),
+            ("updating", "update-failed"),
+        ] {
+            let image = "manager.test/artifacts-prj_a:gone";
+            let (status, error) = tick_with_image(&registry, from, image).await;
+            assert_eq!(status, to, "{from}: {error}");
+            assert!(error.contains(refusal), "{from}: {error}");
+        }
+
+        for image in [
+            "manager.test/artifacts-prj_a:held",
+            "manager.test/artifacts-prj_a:broken",
+            "manager.test/artifacts-prj_b:gone",
+            "ghcr.io/acme/api:gone",
+        ] {
+            let (_, error) = tick_with_image(&registry, "update-pending", image).await;
+            assert!(!error.contains("is not in its registry"), "{image}: {error}");
+        }
     }
 
     /// A protected deployment's step gets what its enforcers verify: the target release's

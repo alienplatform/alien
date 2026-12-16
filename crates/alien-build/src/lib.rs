@@ -21,9 +21,9 @@ pub mod settings;
 pub mod toolchain;
 
 use alien_core::{
-    alien_event, bindings::LEGACY_REPOSITORY_PUSH_REFUSAL, AlienEvent, BinaryTarget, Container,
-    ContainerCode, Daemon, DaemonCode, Platform, Sandbox, SandboxCode, Stack, ToolchainConfig,
-    Worker, WorkerCode,
+    alien_event, bindings::LEGACY_REPOSITORY_PUSH_REFUSAL, release_statement::code_image,
+    AlienEvent, BinaryTarget, Container, ContainerCode, Daemon, DaemonCode, Platform, Sandbox,
+    SandboxCode, Stack, ToolchainConfig, Worker, WorkerCode,
 };
 use alien_error::{AlienError, Context, IntoAlienError};
 use alien_preflights::runner::PreflightRunner;
@@ -1503,6 +1503,11 @@ impl ResourcePushTarget {
         }
     }
 
+    /// A tag no other push uses. The resource name is part of the tag, not a path segment.
+    fn unique_tag(&self) -> String {
+        unique_image_tag(self.resource_name())
+    }
+
     fn push_result_updates(&self, image_uri: String) -> Vec<(String, String)> {
         self.resource_ids
             .iter()
@@ -1824,6 +1829,7 @@ pub async fn push_stack_to_destinations(
                             &target,
                             &platform,
                             &repository,
+                            &target.unique_tag(),
                             &push_opts,
                             &agent_image,
                         ) => result,
@@ -1935,6 +1941,69 @@ pub async fn push_stack_to_destinations(
     Ok(stack)
 }
 
+/// Puts the images `released` names in another registry, under the tags or digests it names them
+/// by, so the release also runs from there. `built` is the stack they were pushed from, with its
+/// local images.
+#[alien_event(AlienEvent::PushingStack {
+    stack: built.id().to_string(),
+    platform: platform.as_str().to_string(),
+    destination: push_settings.destination_label.clone(),
+})]
+pub async fn push_released_images(
+    built: &Stack,
+    released: &Stack,
+    platform: Platform,
+    push_settings: &PushSettings,
+    destinations: ImageDestinations<'_>,
+) -> Result<()> {
+    let options = &push_settings.options;
+    let agent_image = gcp_sandbox_image::sandbox_agent_image();
+    let targets = collect_push_targets(built)?;
+    let pushes = targets.iter().map(|target| async {
+        let released_image = released
+            .resources()
+            .find(|(id, _)| target.resource_ids.contains(id))
+            .and_then(|(_, entry)| code_image(&entry.config))
+            .unwrap_or_default();
+        let repository = destinations.repository_for(target.resource_type, &push_settings.repository);
+        let reference = image_tag_or_digest(released_image).ok_or_else(|| {
+            AlienError::new(ErrorData::InvalidResourceConfig {
+                resource_id: target.resource_name().to_string(),
+                reason: format!("The released image '{released_image}' has no tag or digest"),
+            })
+        })?;
+        let image = format!("{repository}{reference}");
+        // A lookup the registry refuses means pushing again, which is correct, just slower.
+        if matches!(registry::manifest_digest(&image, options).await, Ok(Some(_))) {
+            return Ok(());
+        }
+        if let Some(tag) = reference.strip_prefix(':') {
+            push_target(target, &platform, repository, tag, options, &agent_image).await?;
+            return Ok(());
+        }
+        let tag = target.unique_tag();
+        push_target(target, &platform, repository, &tag, options, &agent_image).await?;
+        match registry::manifest_digest(&image, options).await? {
+            Some(_) => Ok(()),
+            None => Err(AlienError::new(ErrorData::ImagePushFailed {
+                image,
+                reason: "The pushed image has another digest than the released one".to_string(),
+            })),
+        }
+    });
+    futures::future::try_join_all(pushes).await?;
+    Ok(())
+}
+
+/// The `:tag` or `@digest` an image reference ends with. A `:` before the last `/` is a registry
+/// port, not a tag.
+fn image_tag_or_digest(image: &str) -> Option<&str> {
+    let name = image.rfind('/').map_or(0, |slash| slash + 1);
+    image[name..]
+        .find([':', '@'])
+        .map(|separator| &image[name + separator..])
+}
+
 /// Push all OCI tarballs for a resource to the registry
 #[alien_event(AlienEvent::PushingResource {
     resource_name: display_resource_name.to_string(),
@@ -1947,6 +2016,7 @@ async fn push_resource_images(
     images_dir: &Path,
     platform: &Platform,
     repository: &str,
+    tag: &str,
     push_options: &dockdash::PushOptions,
 ) -> Result<String> {
     let push_resource_started = Instant::now();
@@ -1956,11 +2026,7 @@ async fn push_resource_images(
         images_dir.display()
     );
 
-    // Generate unique tag for this push
-    let image_tag = generate_unique_tag();
-    // Resource name is part of the tag, not a path segment
-    let full_tag = format!("{}-{}", resource_name, image_tag);
-    let image_uri = format!("{}:{}", repository, full_tag);
+    let image_uri = format!("{repository}:{tag}");
 
     // Find all OCI tarball files in the directory
     let mut oci_files = Vec::new();
@@ -2191,12 +2257,13 @@ async fn push_resource_images(
     Ok(image_uri)
 }
 
-/// Pushes one target's images and returns the reference its resources run. A sandbox runs with
-/// `agent_image` layered onto the pushed base, on every cloud.
+/// Pushes one target's images under `tag` and returns the reference its resources run. A sandbox
+/// runs with `agent_image` layered onto the pushed base, on every cloud.
 async fn push_target(
     target: &ResourcePushTarget,
     platform: &Platform,
     repository: &str,
+    tag: &str,
     push_options: &dockdash::PushOptions,
     agent_image: &str,
 ) -> Result<String> {
@@ -2207,6 +2274,7 @@ async fn push_target(
         &target.local_image_dir,
         platform,
         repository,
+        tag,
         push_options,
     )
     .await?;
@@ -2455,6 +2523,10 @@ fn manifest_media_type(bytes: &[u8]) -> Option<String> {
         .get("mediaType")?
         .as_str()
         .map(|s| s.to_string())
+}
+
+fn unique_image_tag(resource_name: &str) -> String {
+    format!("{resource_name}-{}", generate_unique_tag())
 }
 
 fn generate_unique_tag() -> String {
@@ -8480,8 +8552,15 @@ mod sandbox_push_tests {
         let repository = format!("{host}/proj/sandbox");
 
         for platform in [Platform::Gcp, Platform::Azure] {
-            let image = push_target(&targets[0], &platform, &repository, &options, &agent_image)
-                .await
+            let image = push_target(
+                &targets[0],
+                &platform,
+                &repository,
+                &targets[0].unique_tag(),
+                &options,
+                &agent_image,
+            )
+            .await
                 .expect("the sandbox pushes");
             if platform == Platform::Gcp {
                 // GCP pins the released image to its digest.
@@ -8526,6 +8605,7 @@ mod sandbox_push_tests {
             &targets[0],
             &Platform::Gcp,
             &repository,
+            &targets[0].unique_tag(),
             &options,
             &elsewhere,
         )
@@ -8541,6 +8621,82 @@ mod sandbox_push_tests {
             Some(elsewhere.as_str()),
             "the failed pull is the agent's: {error}"
         );
+    }
+
+    /// A release names an AWS sandbox by digest, so another registry can serve it only if pushing
+    /// it there again gives the same digest.
+    #[tokio::test]
+    async fn an_aws_sandbox_pushed_to_another_repository_keeps_its_digest() {
+        let (_registry, host) = dockdash::test_utils::setup_local_registry()
+            .await
+            .expect("local registry");
+        let options = dockdash::PushOptions {
+            auth: dockdash::RegistryAuth::Anonymous,
+            protocol: dockdash::ClientProtocol::Http,
+            ..Default::default()
+        };
+        let image_with = |path: &'static str| async move {
+            let layer = DockDashLayer::builder()
+                .and_then(|layer| {
+                    layer
+                        .compression(dockdash::LayerCompression::Gzip)
+                        .data(path, b"#!/bin/sh\n", Some(0o755))
+                })
+                .expect("layer");
+            DockDashImage::builder()
+                .platform("linux", &dockdash::Arch::ARM64)
+                .layer(layer.build().await.expect("layer builds"))
+                .build()
+                .await
+                .expect("image builds")
+                .0
+        };
+        let agent_image = format!("{host}/alien/agent:test");
+        image_with(alien_core::sandbox_image::AGENT_PATH)
+            .await
+            .push(&agent_image, &options)
+            .await
+            .expect("the stand-in agent pushes");
+        let base = image_with("/marker").await;
+        let built = tempfile::tempdir().expect("temp dir");
+        std::fs::copy(base.path(), built.path().join("linux-aarch64.oci.tar")).expect("tarball");
+        let stack = Stack::new("sandboxes".to_string())
+            .add(
+                sandbox("box", &built.path().to_string_lossy()),
+                ResourceLifecycle::Frozen,
+            )
+            .build();
+        let targets = collect_push_targets(&stack).expect("collects");
+        let mut digests = Vec::new();
+        for repository in ["first/sandbox", "second/sandbox"] {
+            // File times have whole seconds: let one pass, so a stored time would show.
+            sleep(Duration::from_millis(1100)).await;
+            let image = push_target(
+                &targets[0],
+                &Platform::Aws,
+                &format!("{host}/{repository}"),
+                &targets[0].unique_tag(),
+                &options,
+                &agent_image,
+            )
+            .await
+            .expect("the sandbox pushes");
+            let (pushed_to, digest) = image.split_once('@').expect("a digest");
+            assert_eq!(pushed_to, format!("{host}/{repository}"));
+            digests.push(digest.to_string());
+        }
+        assert_eq!(digests[0], digests[1]);
+    }
+
+    #[test]
+    fn image_references_end_in_a_tag_or_digest() {
+        for (image, expected) in [
+            ("localhost:5000/artifacts-prj_a:web-1", Some(":web-1")),
+            ("manager.test/artifacts-prj_a@sha256:ab", Some("@sha256:ab")),
+            ("localhost:5000/artifacts-prj_a", None),
+        ] {
+            assert_eq!(image_tag_or_digest(image), expected, "{image}");
+        }
     }
 
     /// A built Kubernetes sandbox is released with the agent layered on, and the image ends as the
@@ -8588,6 +8744,7 @@ mod sandbox_push_tests {
             &targets[0],
             &Platform::Kubernetes,
             &format!("{host}/proj/sandbox"),
+            &targets[0].unique_tag(),
             &options,
             &agent_image,
         )

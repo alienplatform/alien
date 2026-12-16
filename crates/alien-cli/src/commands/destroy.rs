@@ -1845,6 +1845,7 @@ mod tests {
             repository_name: None,
             repository_uri: None,
             workspace: Some("ws-name".to_string()),
+            other_managers: Vec::new(),
         };
         let tracked = TrackedDeployment {
             name: "test".to_string(),
@@ -1910,6 +1911,7 @@ mod tests {
             repository_name: None,
             repository_uri: None,
             workspace: Some("ws-name".to_string()),
+            other_managers: Vec::new(),
         };
         let tracked = TrackedDeployment {
             name: "test".to_string(),
@@ -1997,6 +1999,7 @@ mod tests {
             repository_name: None,
             repository_uri: None,
             workspace: Some("ws-name".to_string()),
+            other_managers: Vec::new(),
         };
         let tracked = TrackedDeployment {
             name: "test".to_string(),
@@ -2099,6 +2102,7 @@ mod tests {
             repository_name: None,
             repository_uri: None,
             workspace: Some("ws-name".to_string()),
+            other_managers: Vec::new(),
         };
         let tracked = TrackedDeployment {
             name: "test".to_string(),

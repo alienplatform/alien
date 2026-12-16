@@ -45,6 +45,7 @@ async fn repeated_sandbox_pushes_preserve_the_arm64_image_identity() {
             images.path(),
             &Platform::Aws,
             &repository,
+            &unique_image_tag("sandbox"),
             &options,
         )
         .await?;
