@@ -7,7 +7,8 @@
 
 use alien_core::{EnvironmentVariable, EnvironmentVariableType, Stack, StackState};
 
-use super::hydrate::replace_overlapping;
+use super::generated::with_generated_inputs;
+use super::hydrate::{hydrate_held_values, replace_overlapping};
 use super::{StoredValue, ValueKind, ValueScope, ValueStore};
 use crate::auth::Subject;
 use crate::config::ManagerConfig;
@@ -176,8 +177,9 @@ impl HeldValues {
     }
 }
 
-/// The stack of the deployment's release, and the deployment with the values this manager
-/// stores for it now; `None` when the release is gone.
+/// The stack of the deployment's release, and the deployment with the values a step of it is
+/// given; `None` when the release is gone. Unlike the redaction above, it leaves out a stored
+/// value that the sender no longer plans with.
 pub async fn with_release_stack(
     values: Option<&ValueStore>,
     release_store: &dyn ReleaseStore,
@@ -186,15 +188,10 @@ pub async fn with_release_stack(
     let Some(stack) = release_stack(release_store, deployment).await? else {
         return Ok(None);
     };
-    let stored = match values {
-        Some(values) => {
-            values
-                .list(&ValueScope::deployment(&deployment.id)?)
-                .await?
-        }
-        None => Vec::new(),
-    };
-    Ok(Some((stack, with_stored_values(deployment, &stored))))
+    let held = hydrate_held_values(values, deployment).await?;
+    let (held, _) = with_generated_inputs(values, Some(&stack), held).await?;
+    let held = held.into_owned();
+    Ok(Some((stack, held)))
 }
 
 /// The stack of the release a deployment runs or is moving to; `None` when
@@ -545,6 +542,26 @@ mod tests {
             .await
             .unwrap()
             .into_owned()
+    }
+
+    /// A value that is still stored but no longer planned is not part of a step, so it can't
+    /// make its inputs conflict.
+    #[tokio::test]
+    async fn the_release_stack_comes_with_the_planned_values_only() {
+        let (_dir, store) = store().await;
+        put(&store, "dep_1", "input:endpoint", "\"stale\"").await;
+        let token = put(&store, "dep_1", "env:API_TOKEN", CANARY).await;
+        let deployment = record(vec![slot_ref("env:API_TOKEN", &token)]);
+
+        let (stack, held) = with_release_stack(Some(&store), &NoReleases, &deployment)
+            .await
+            .unwrap()
+            .expect("the record carries its stacks");
+        assert_eq!(stack.inputs.len(), 1);
+        assert!(held.input_values.is_empty());
+        let variables = held.user_environment_variables.unwrap();
+        assert_eq!(variables.len(), 1);
+        assert_eq!(variables[0].name, "API_TOKEN");
     }
 
     /// A held variable and a held input that set one name on separate workloads both stay

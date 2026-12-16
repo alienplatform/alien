@@ -683,16 +683,19 @@ async fn show_inputs_not_applied(
         deployment,
     )
     .await;
+    // The step is done and must be saved, so without an answer the deployment keeps what it
+    // shows.
+    let shown = || deployment_record_error(&deployment.error).filter(is_inputs_not_applied);
     saved_state.error = match loaded {
-        Ok(loaded) => loaded.and_then(|(stack, held)| inputs_not_applied(&stack, &held)),
-        // The step is done and must be saved, so the deployment keeps what it shows.
+        Ok(Some((stack, held))) => inputs_not_applied(&stack, &held),
+        Ok(None) => shown(),
         Err(error) => {
             tracing::warn!(
                 deployment_id = %deployment.id,
                 %error,
                 "Could not work out which stack inputs the deployment runs without"
             );
-            deployment_record_error(&deployment.error).filter(is_inputs_not_applied)
+            shown()
         }
     };
 }
@@ -7705,8 +7708,8 @@ async fn agent_sync(
     .into_response()
 }
 
-/// Answers a sync whose target can't render because the management identity
-/// doesn't resolve. Under the execution claim this sync acquired, the failure
+/// Answers a sync whose target can't render: the management identity doesn't
+/// resolve, or stack inputs conflict. Under the execution claim this sync acquired, the failure
 /// is saved in the phase's failed status, so it shows on the deployment and the
 /// target isn't offered again until a retry; without one (an Operator that
 /// predates claims) the Operator gets the error on each sync.
