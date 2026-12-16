@@ -8,14 +8,20 @@ use std::time::Duration;
 
 use alien_bindings::traits::{ArtifactRegistryPermissions, RegistryAuthMethod};
 use alien_core::{
-    image_rewrite::strip_registry_host, release_statement::code_image, Sandbox, SandboxCode, Stack,
+    image_rewrite::{strip_registry_host, strip_url_scheme},
+    release_statement::code_image,
+    sandbox_build_role::SANDBOX_BUNDLE_STORAGE_ID,
+    ResourceLifecycle, Sandbox, SandboxCode, Stack,
 };
 use alien_error::{AlienError, Context, IntoAlienError};
 use tracing::warn;
 
 use crate::error::{ErrorData, Result};
 use crate::registry_access::image_repository_path;
-use crate::routes::registry_proxy::RegistryRoutingTable;
+use crate::routes::registry_proxy::{
+    is_valid_digest, is_valid_repository_name, is_valid_tag, RegistryRoutingTable,
+};
+use crate::traits::DeploymentRecord;
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -25,64 +31,96 @@ const MANIFEST_MEDIA_TYPES: &str = "application/vnd.oci.image.index.v1+json, \
     application/vnd.docker.distribution.manifest.v2+json";
 
 /// Fails naming the first resource of `stack` whose image belongs in the project's repositories
-/// on this manager and is not there. Images from anywhere else are not looked up.
+/// on this manager, at `host`, and is not there. Images from anywhere else are not looked up.
 ///
 /// Answers whether every lookup was answered. One that could not be is logged and does not stop
 /// the deployment, whose own pull reports a registry that stays down.
 pub(crate) async fn ensure_in_registry(
     routes: &RegistryRoutingTable,
     http: &reqwest::Client,
-    project_id: &str,
+    host: &str,
+    deployment: &DeploymentRecord,
     release_id: &str,
     stack: &Stack,
 ) -> Result<bool> {
-    let mut all_answered = true;
-    for (resource_id, entry) in stack.resources() {
+    // A sandbox released with a published bundle pulls the image it was built from only to render
+    // its own bundle, which takes the Storage that setup adds for that.
+    let has_bundle_storage = deployment
+        .stack_state
+        .as_ref()
+        .is_some_and(|state| state.resources.contains_key(SANDBOX_BUNDLE_STORAGE_ID));
+    let lookups = stack.resources().flat_map(|(resource_id, entry)| {
+        let renders_bundle = has_bundle_storage && entry.lifecycle == ResourceLifecycle::Live;
         let bundled_from = entry
             .config
             .downcast_ref::<Sandbox>()
+            .filter(|_| renders_bundle)
             .and_then(|sandbox| match &sandbox.code {
                 SandboxCode::Image { bundled_from, .. } => bundled_from.as_deref(),
                 SandboxCode::Source { .. } => None,
             });
-        for image in code_image(&entry.config).into_iter().chain(bundled_from) {
-            let Some((repository, reference)) = project_image(routes, project_id, image) else {
-                continue;
-            };
-            match manifest_exists(routes, http, &repository, &reference).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(AlienError::new(ErrorData::ReleaseImageNotInRegistry {
-                        release_id: release_id.to_string(),
-                        resource_id: resource_id.clone(),
-                    }))
-                }
-                Err(error) => {
-                    all_answered = false;
-                    warn!(%release_id, %resource_id, %error, "Could not look up a release image");
-                }
+        code_image(&entry.config)
+            .into_iter()
+            .chain(bundled_from)
+            .filter_map(|image| project_image(routes, host, &deployment.project_id, image))
+            .map(move |(repository, reference)| async move {
+                let lookup = manifest_exists(routes, http, &repository, &reference);
+                let found = tokio::time::timeout(LOOKUP_TIMEOUT, lookup)
+                    .await
+                    .unwrap_or_else(|_| Err(lookup_failed(&repository, "it took too long")));
+                (resource_id, found)
+            })
+    });
+    let mut all_answered = true;
+    for (resource_id, found) in futures::future::join_all(lookups).await {
+        match found {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(AlienError::new(ErrorData::ReleaseImageNotInRegistry {
+                    release_id: release_id.to_string(),
+                    resource_id: resource_id.clone(),
+                }))
+            }
+            Err(error) => {
+                all_answered = false;
+                warn!(%release_id, %resource_id, %error, "Could not look up a release image");
             }
         }
     }
     Ok(all_answered)
 }
 
-/// The repository and the tag or digest of `image`, if it names a repository of the project.
+fn lookup_failed(repository: &str, reason: &str) -> AlienError<ErrorData> {
+    ErrorData::internal(format!(
+        "Looking up '{repository}' in the registry failed: {reason}"
+    ))
+}
+
+/// The repository and the tag or digest of `image`, if it names a repository of the project at
+/// `host`.
 fn project_image(
     routes: &RegistryRoutingTable,
+    host: &str,
     project_id: &str,
     image: &str,
 ) -> Option<(String, String)> {
+    if strip_url_scheme(image).split_once('/')?.0 != host {
+        return None;
+    }
     let repository = image_repository_path(image)?;
-    if routes.project_id_for_repo(&repository) != Some(project_id) {
+    // The name becomes part of a URL: an invalid one, such as one with `..`, could name another
+    // repository there than the one checked here.
+    if !is_valid_repository_name(&repository)
+        || routes.project_id_for_repo(&repository) != Some(project_id)
+    {
         return None;
     }
     let path = strip_registry_host(image)?;
     let named = path.strip_prefix(&repository)?;
     let reference = match named.split_once('@') {
-        Some((_, digest)) => digest,
-        None => named.strip_prefix(':')?,
-    };
+        Some((_, digest)) => Some(digest).filter(|digest| is_valid_digest(digest)),
+        None => named.strip_prefix(':').filter(|tag| is_valid_tag(tag)),
+    }?;
     Some((repository, reference.to_string()))
 }
 
@@ -92,14 +130,9 @@ async fn manifest_exists(
     repository: &str,
     reference: &str,
 ) -> Result<bool> {
-    let failed = |reason: &str| {
-        ErrorData::internal(format!(
-            "Looking up '{repository}' in the registry failed: {reason}"
-        ))
-    };
     let route = routes
         .resolve(repository)
-        .ok_or_else(|| failed("no registry serves it"))?;
+        .ok_or_else(|| lookup_failed(repository, "no registry serves it"))?;
     let registry = route
         .provider
         .load_artifact_registry(&route.binding_name)
@@ -119,7 +152,6 @@ async fn manifest_exists(
     );
     let mut request = http
         .head(url)
-        .timeout(LOOKUP_TIMEOUT)
         .header(reqwest::header::ACCEPT, MANIFEST_MEDIA_TYPES);
     request = match credentials.auth_method {
         RegistryAuthMethod::Bearer => request.bearer_auth(&credentials.password),
@@ -138,6 +170,9 @@ async fn manifest_exists(
     match response.status() {
         status if status.is_success() => Ok(true),
         reqwest::StatusCode::NOT_FOUND => Ok(false),
-        status => Err(failed(&format!("it answered HTTP {}", status.as_u16()))),
+        status => Err(lookup_failed(
+            repository,
+            &format!("it answered HTTP {}", status.as_u16()),
+        )),
     }
 }

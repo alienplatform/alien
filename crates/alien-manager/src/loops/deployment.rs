@@ -7,7 +7,7 @@
 //! 4. Reconciles the result (via `DeploymentStore::reconcile`)
 //! 5. Releases the lock (via `DeploymentStore::release`)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -233,9 +233,9 @@ pub struct DeploymentLoop {
     /// so hold the last one instead of refetching and re-deserializing it.
     /// One entry per deployment, replaced when it moves to another release.
     settled_stack_cache: Mutex<HashMap<String, (String, Option<Stack>)>>,
-    /// Releases whose images are all in the registry, so a rollout does not look them up again
-    /// for every deployment and tick.
-    releases_in_registry: Mutex<HashSet<String>>,
+    /// The last release whose images were all in the registry, per deployment, so a rollout does
+    /// not look them up again on every tick.
+    releases_in_registry: Mutex<HashMap<String, String>>,
     http_client: reqwest::Client,
     /// Acquisition backoff shared by deployment and heartbeat ticks. The retry
     /// deadline itself comes from persisted retry state, never from this cache.
@@ -356,19 +356,25 @@ impl DeploymentLoop {
                 .lock()
                 .expect("releases_in_registry poisoned")
         };
-        if !rolling_out || found().contains(release_id) {
+        if !rolling_out || found().get(&deployment.id).is_some_and(|id| id == release_id) {
             return Ok(());
         }
+        let base_url = self.config.base_url();
+        let host = alien_core::image_rewrite::strip_url_scheme(&base_url)
+            .split('/')
+            .next()
+            .unwrap_or_default();
         let all_answered = crate::release_images::ensure_in_registry(
             &self.server_bindings.registry_routing_table,
             &self.http_client,
-            &deployment.project_id,
+            host,
+            deployment,
             release_id,
             stack,
         )
         .await?;
         if all_answered {
-            found().insert(release_id.to_string());
+            found().insert(deployment.id.clone(), release_id.to_string());
         }
         Ok(())
     }
@@ -392,7 +398,7 @@ impl DeploymentLoop {
             dev_status_tx,
             local_bindings_cache: Mutex::new(HashMap::new()),
             settled_stack_cache: Mutex::new(HashMap::new()),
-            releases_in_registry: Mutex::new(HashSet::new()),
+            releases_in_registry: Mutex::new(HashMap::new()),
             http_client: reqwest::Client::new(),
             deferred: Mutex::new(HashMap::new()),
             membership_failing: Mutex::new(std::collections::HashSet::new()),
@@ -3126,9 +3132,14 @@ mod tests {
     }
 
     /// The status and error an AWS deployment of project `prj_a` saves after one tick of a manager
-    /// whose registry is at `registry`, when its release runs `image`.
+    /// at `manager.test` whose registry is at `registry`, when it moves to `release`.
     #[cfg(feature = "sqlite")]
-    async fn tick_with_image(registry: &str, status: &str, image: &str) -> (String, String) {
+    async fn tick_with_release(
+        registry: &str,
+        status: &str,
+        stack_state: Option<StackState>,
+        release: Stack,
+    ) -> (String, String) {
         use crate::routes::registry_proxy::{RegistryRoute, RegistryRoutingTable};
 
         // A manager's builder sets the key; this loop runs without one.
@@ -3177,21 +3188,10 @@ mod tests {
         item.deployment.status = status.to_string();
         item.deployment.desired_release_id = Some("rel_new".to_string());
         item.deployment.supplied_stacks = Some(SuppliedStacks {
-            desired: Some(
-                Stack::new("pulls".to_string())
-                    .add(
-                        Worker::new("api".to_string())
-                            .code(WorkerCode::Image {
-                                image: image.to_string(),
-                            })
-                            .permissions("execution".to_string())
-                            .build(),
-                        ResourceLifecycle::Live,
-                    )
-                    .build(),
-            ),
+            desired: Some(release),
             current: None,
         });
+        item.deployment.stack_state = stack_state;
         let provider: Arc<dyn alien_bindings::BindingsProviderApi> = Arc::new(
             alien_bindings::BindingsProvider::new(
                 alien_core::ClientConfig::Test,
@@ -3229,7 +3229,10 @@ mod tests {
             ),
         });
         DeploymentLoop::new(
-            Arc::new(crate::config::ManagerConfig::default()),
+            Arc::new(crate::config::ManagerConfig {
+                base_url: Some("https://manager.test".to_string()),
+                ..Default::default()
+            }),
             store.clone(),
             Arc::new(SqliteReleaseStore::new(db.clone())),
             Arc::new(TestCredentials),
@@ -3257,6 +3260,20 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "sqlite")]
+    async fn tick_with_image(registry: &str, status: &str, image: &str) -> (String, String) {
+        let worker = Worker::new("api".to_string())
+            .code(WorkerCode::Image {
+                image: image.to_string(),
+            })
+            .permissions("execution".to_string())
+            .build();
+        let release = Stack::new("pulls".to_string())
+            .add(worker, ResourceLifecycle::Live)
+            .build();
+        tick_with_release(registry, status, None, release).await
+    }
+
     /// A release whose image is not in this manager's registry is refused before anything is
     /// rolled out, and the error says a new release is needed. An image the registry holds, one
     /// from elsewhere and one the registry can't answer for are not refused.
@@ -3273,6 +3290,12 @@ mod tests {
                 })
                 .await;
         }
+        let another_project = server
+            .mock_async(|when, then| {
+                when.method("HEAD").path("/v2/artifacts-prj_b/manifests/gone");
+                then.status(404);
+            })
+            .await;
         let registry = server.address().to_string();
         let refusal = "Release 'rel_new' can't run on this instance: the image of 'api' is not in its registry. Create a new release";
 
@@ -3292,10 +3315,68 @@ mod tests {
             "manager.test/artifacts-prj_a:held",
             "manager.test/artifacts-prj_a:broken",
             "manager.test/artifacts-prj_b:gone",
+            "manager.test/artifacts-prj_a/../artifacts-prj_b:gone",
+            "manager.test/artifacts-prj_a@../../artifacts-prj_b/manifests/gone",
             "ghcr.io/acme/api:gone",
+            "other.test/artifacts-prj_a:gone",
         ] {
             let (_, error) = tick_with_image(&registry, "update-pending", image).await;
             assert!(!error.contains("is not in its registry"), "{image}: {error}");
+        }
+        assert_eq!(another_project.hits_async().await, 0);
+    }
+
+    /// A sandbox released with a published bundle is refused for the image that bundle was built
+    /// from only when its deployment renders the bundle from that image itself.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_published_sandbox_is_refused_only_for_an_image_it_pulls() {
+        use alien_core::sandbox_build_role::SANDBOX_BUNDLE_STORAGE_ID;
+        use alien_core::{Sandbox, SandboxCode, SandboxEgress, SandboxLifecyclePolicy};
+
+        let server = httpmock::MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.method("HEAD").path("/v2/artifacts-prj_a/manifests/gone");
+                then.status(404);
+            })
+            .await;
+        let registry = server.address().to_string();
+        let mut with_bundle_storage = StackState::new(Platform::Aws);
+        with_bundle_storage.resources.insert(
+            SANDBOX_BUNDLE_STORAGE_ID.to_string(),
+            StackResourceState::new_pending(
+                alien_core::Storage::RESOURCE_TYPE.to_string(),
+                alien_core::Resource::new(
+                    alien_core::Storage::new(SANDBOX_BUNDLE_STORAGE_ID.to_string()).build(),
+                ),
+                Some(ResourceLifecycle::Frozen),
+                Vec::new(),
+            ),
+        );
+        for (stack_state, lifecycle, refused) in [
+            (Some(with_bundle_storage.clone()), ResourceLifecycle::Live, true),
+            (Some(with_bundle_storage), ResourceLifecycle::Frozen, false),
+            (None, ResourceLifecycle::Live, false),
+        ] {
+            let sandbox = Sandbox::new("box".to_string())
+                .code(SandboxCode::Image {
+                    image: "s3://bundles/box/bundle.zip".to_string(),
+                    bundled_from: Some("manager.test/artifacts-prj_a:gone".to_string()),
+                })
+                .egress(SandboxEgress::None)
+                .lifecycle(SandboxLifecyclePolicy::default())
+                .build();
+            let release = Stack::new("pulls".to_string())
+                .add(sandbox, lifecycle)
+                .build();
+            let (_, error) =
+                tick_with_release(&registry, "update-pending", stack_state, release).await;
+            assert_eq!(
+                error.contains("the image of 'box' is not in its registry"),
+                refused,
+                "{lifecycle:?}: {error}"
+            );
         }
     }
 

@@ -35,6 +35,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+#[cfg(feature = "platform")]
+use std::time::Duration;
 use std::time::Instant;
 use tracing::{info, warn};
 
@@ -2160,11 +2162,21 @@ fn repository_renamed(error: &AlienError<alien_build::error::ErrorData>) -> bool
     )
 }
 
+/// How long another manager may take to name its repositories. Each test that meets one that never
+/// answers waits this long.
+#[cfg(feature = "platform")]
+const OTHER_MANAGER_ANSWER_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
+
+/// How long a push to another manager may take, so one that stalls can't hold a release back
+/// forever. Long enough for large images on a slow connection.
+#[cfg(feature = "platform")]
+const OTHER_MANAGER_PUSH_LIMIT: Duration = Duration::from_secs(30 * 60);
+
 /// Pushes the released images to the project's other managers too: a deployment pulls only from
 /// the registry of its own manager.
 ///
 /// A manager that can't be reached is reported and doesn't fail the release, so one that is down
-/// never holds the release back from the others. Its deployments refuse the release until one
+/// doesn't keep the release from the others. Its deployments refuse the release until one
 /// reaches its registry.
 #[cfg(feature = "platform")]
 async fn push_to_other_managers<'a>(
@@ -2183,20 +2195,29 @@ async fn push_to_other_managers<'a>(
         return;
     }
     let push_to = |other: &'a OtherManager| async move {
-        let manager = default
-            .connect_other(other, project_id, platform.as_str())
-            .await?;
-        let destinations =
-            manager_push_destinations(manager, ctx, project_id, platform, built_stack).await?;
-        let pushed = alien_build::push_released_images(
+        let timed_out = |step: &str, limit: Duration| {
+            AlienError::new(ErrorData::ReleaseFailed {
+                message: format!("{step} took more than {} seconds", limit.as_secs()),
+            })
+        };
+        let destinations = tokio::time::timeout(OTHER_MANAGER_ANSWER_LIMIT, async {
+            let manager = default
+                .connect_other(other, project_id, platform.as_str())
+                .await?;
+            manager_push_destinations(manager, ctx, project_id, platform, built_stack).await
+        })
+        .await
+        .map_err(|_| timed_out("Its answer", OTHER_MANAGER_ANSWER_LIMIT))??;
+        let push = alien_build::push_released_images(
             built_stack,
             released,
             platform,
             &destinations.settings,
             destinations.image_destinations(),
-        )
-        .await;
-        Ok::<_, AlienError<ErrorData>>(pushed)
+        );
+        tokio::time::timeout(OTHER_MANAGER_PUSH_LIMIT, push)
+            .await
+            .map_err(|_| timed_out("The push", OTHER_MANAGER_PUSH_LIMIT))
     };
     let pushes = default.other_managers.iter().map(|other| async move {
         let pushed: Result<()> = async {
@@ -2213,7 +2234,7 @@ async fn push_to_other_managers<'a>(
         if let Err(error) = pushed {
             let _progress = crate::ui::pause_progress();
             eprintln!(
-                "Warning: the images did not reach instance '{}': {}\n  Its deployments can't run this release. Run `alien release` again once the instance is reachable.",
+                "Warning: the images did not reach instance '{}': {}\n  Its deployments can't run this release. Fix this, then run `alien release` again.",
                 other.manager_name,
                 error_reason(&error)
             );
@@ -5211,8 +5232,12 @@ mod tests {
                 assert_eq!(digest(on_second(id, &first[id])).await, None);
             }
 
+            // Accepts connections and never answers.
+            let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let silent_url = format!("http://{}", silent.local_addr().unwrap());
             *others.lock().unwrap() = Some(serde_json::json!([
                 { "managerName": "down", "managerUrl": "http://127.0.0.1:1" },
+                { "managerName": "silent", "managerUrl": silent_url },
                 { "managerName": "second", "managerUrl": second_url },
             ]));
             let released = release().await;
