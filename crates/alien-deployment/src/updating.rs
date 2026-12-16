@@ -1786,7 +1786,7 @@ mod tests {
 
     /// A new AWS install whose pool chooses its machine automatically, with an ungated
     /// 2 vCPU daemon next to a 2 vCPU container behind an input the deployer turned on.
-    /// Setup plans without input values, as registration does; the first deployment then
+    /// Setup plans without input values, as a setup template does; the first deployment then
     /// prepares the release against what setup installed, with the values.
     mod automatic_machine_with_a_turned_on_gated_container {
         use super::super::*;
@@ -1898,7 +1898,7 @@ mod tests {
                 .unwrap()
         }
 
-        /// Setup's plan (no input values, as registration), recorded as installed, then the
+        /// Setup's plan (no input values, as a setup template), recorded as installed, then the
         /// first deployment's preparation of the same release with `worker_enabled`.
         async fn first_deployment(worker_enabled: bool) -> (String, Result<DeploymentStepResult>) {
             first_deployment_on(None, worker_enabled).await
@@ -1944,7 +1944,7 @@ mod tests {
             retry: bool,
         }
 
-        /// Setup's plan (no input values, as registration), recorded as installed, then the
+        /// Setup's plan (no input values, as a setup template), recorded as installed, then the
         /// preparation of the case's release.
         async fn prepare(case: Case<'_>) -> (String, Result<DeploymentStepResult>) {
             let Case {
@@ -2259,7 +2259,7 @@ mod tests {
         }
 
         impl Sequence {
-            /// Setup's plan of `release` (no input values, as registration), with its frozen
+            /// Setup's plan of `release` (no input values, as a setup template), with its frozen
             /// resources installed.
             async fn install(release: &Stack, config: &DeploymentConfig) -> Self {
                 let server = httpmock::MockServer::start_async().await;

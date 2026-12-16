@@ -18,8 +18,9 @@ use alien_cloudformation::{
 };
 use alien_core::{
     import::EmitContext, CapacityGroup, CapacityGroupScalePolicy, ComputeChoiceRange,
-    ComputeCluster, ComputePoolSelection, ComputeSettings, Network, NetworkSettings, Platform,
-    ResourceLifecycle, Result, Stack, StackSettings, Storage, Worker, WorkerCode,
+    ComputeCluster, ComputePoolSelection, ComputeSettings, Container, ContainerCode, Daemon,
+    DaemonCode, Network, NetworkSettings, Platform, ResourceLifecycle, ResourceSpec, Result, Stack,
+    StackSettings, Storage, Worker, WorkerCode,
 };
 use serde_json::{json, Value};
 
@@ -430,8 +431,6 @@ fn machine_override_without_a_machine_list_still_converts_to_a_verified_intent()
 /// a new install.
 #[test]
 fn the_machine_list_keeps_a_machine_without_daemon_room() {
-    use alien_core::{Container, ContainerCode, Daemon, DaemonCode, ResourceSpec};
-
     let spec = |value: &str| ResourceSpec {
         min: value.to_string(),
         desired: value.to_string(),
