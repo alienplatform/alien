@@ -240,13 +240,14 @@ async fn recorded_machine(fixture: &Fixture, id: &str) -> String {
     machine_in(&state.resources["compute"].config)
 }
 
-/// Runs the deployment on `stack` with everything its setup prepared, the agent in
-/// `agent_status`.
+/// Records the deployment in `status` on `stack` with everything its setup prepared running,
+/// except the agent, which is in `agent_status`.
 async fn run(
     fixture: &Fixture,
     id: &str,
     stack: Stack,
     release_id: &str,
+    status: DeploymentStatus,
     agent_status: ResourceStatus,
 ) {
     let record = stored(fixture, id).await;
@@ -285,7 +286,7 @@ async fn run(
                 session: "test-reconcile".to_string(),
                 execution_claim: None,
                 state: DeploymentState {
-                    status: DeploymentStatus::Running,
+                    status,
                     platform: Platform::Aws,
                     current_release: Some(ReleaseInfo {
                         release_id: Some(release_id.to_string()),
@@ -374,7 +375,15 @@ async fn short_install(
         .set_deployment_desired_release(&alien_manager::auth::Subject::system(), &id, &running)
         .await
         .unwrap();
-    run(&fixture, &id, release("2"), &running, agent_status).await;
+    run(
+        &fixture,
+        &id,
+        release("2"),
+        &running,
+        DeploymentStatus::Running,
+        agent_status,
+    )
+    .await;
     assert_eq!(recorded_machine(&fixture, &id).await, "m7g.xlarge");
     request.release_id = Some(running);
     (fixture, id, request)
@@ -560,6 +569,7 @@ async fn setup_run_again_that_moves_to_a_machine_without_daemon_room_is_refused(
         &id,
         release("2"),
         &release_id,
+        DeploymentStatus::Running,
         ResourceStatus::Running,
     )
     .await;
@@ -592,6 +602,7 @@ async fn a_new_automatic_pool_gets_daemon_room_and_keeps_it() {
         &id,
         release("2"),
         &release_id,
+        DeploymentStatus::Running,
         ResourceStatus::Running,
     )
     .await;
@@ -632,5 +643,53 @@ async fn a_short_pool_takes_a_release_that_fits() {
     assert_eq!(
         machine_in(&planned.resources["compute"].config),
         "m7g.xlarge"
+    );
+}
+
+/// A setup update was authorized on the machines an automatic pool has, and the agent does not
+/// run there. The update needs a bigger machine than was authorized and asks for setup; setup
+/// run again authorizes that machine, and the update goes ahead.
+#[tokio::test]
+async fn setup_run_again_authorizes_the_bigger_machine_a_waiting_update_needs() {
+    let (fixture, id, install) =
+        short_install(SetupManagement::Automatic, None, ResourceStatus::Running).await;
+    let next = release("2").add_extra_storage("extras");
+    let next_id = publish(&fixture, next.clone()).await;
+    let mut update = registration_with(
+        Some(next_id),
+        settings(SetupManagement::Automatic, None),
+        release("0.1").add_extra_storage("extras"),
+    )
+    .await;
+    update.setup_fingerprint = "updated".to_string();
+    let (status, json) = register(&fixture, &update).await;
+    assert_eq!(status, StatusCode::OK, "{json:#}");
+    run(
+        &fixture,
+        &id,
+        release("2"),
+        install.release_id.as_deref().unwrap(),
+        DeploymentStatus::UpdateFailed,
+        ResourceStatus::ProvisionFailed,
+    )
+    .await;
+    let error = plan_update(&fixture, &id, next.clone(), &update)
+        .await
+        .expect_err("the authorized machine has no room for the agent");
+    assert!(
+        error.contains("the recorded setup update authorization does not cover this update"),
+        "{error}"
+    );
+
+    let (status, json) = register(&fixture, &update).await;
+    assert_eq!(status, StatusCode::OK, "{json:#}");
+    assert_eq!(stored(&fixture, &id).await.status, "update-pending");
+    let (planned, authorized) = plan_update(&fixture, &id, next, &update)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(authorized);
+    assert_eq!(
+        machine_in(&planned.resources["compute"].config),
+        "m7g.2xlarge"
     );
 }
