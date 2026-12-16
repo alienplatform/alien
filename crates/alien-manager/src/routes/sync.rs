@@ -6119,10 +6119,12 @@ pub(crate) mod tests {
             "code": "STACK_INPUTS_NOT_APPLIED", "message": "Some stack inputs are not applied",
             "retryable": false, "internal": false
         });
-        for (status, error, expected) in [
-            ("update-pending", None, Some(DeploymentStatus::UpdateFailed)),
-            ("running", None, None),
-            ("running", Some(shown), None),
+        let failed = Some(DeploymentStatus::UpdateFailed);
+        for (status, error, claims, expected) in [
+            ("update-pending", None, true, failed),
+            ("update-pending", None, false, failed),
+            ("running", None, true, None),
+            ("running", Some(shown), true, None),
         ] {
             let mut record =
                 pull_record_in_cluster(status, alien_core::KubernetesClusterOwnership::Existing);
@@ -6143,6 +6145,7 @@ pub(crate) mod tests {
                             input("second", Some(vec!["web"])),
                         ])
                         .build(),
+                    claims,
                     ..Default::default()
                 },
             )
@@ -6152,7 +6155,11 @@ pub(crate) mod tests {
                 .reconciled
                 .iter()
                 .find(|data| data.state.status.is_failed());
-            assert_eq!(failed.map(|data| data.state.status), expected, "{status}");
+            assert_eq!(
+                failed.map(|data| data.state.status),
+                expected,
+                "{status}, claims {claims}"
+            );
             if let Some(failed) = failed {
                 let error = serde_json::to_string(&failed.state.error).unwrap();
                 assert!(
@@ -7476,7 +7483,7 @@ async fn agent_sync(
                                         &r,
                                         &req.session,
                                         execution_claim,
-                                        false,
+                                        true,
                                         error,
                                     )
                                     .await

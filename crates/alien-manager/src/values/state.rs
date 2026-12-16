@@ -178,8 +178,9 @@ impl HeldValues {
 }
 
 /// The stack of the deployment's release, and the deployment with the values a step of it is
-/// given; `None` when the release is gone. Unlike the redaction above, it leaves out a stored
-/// value that the sender no longer plans with.
+/// given; `None` when the release is gone. Built from the planned slots, not from every stored
+/// value as `HeldValues::current` is, so a value the sender stopped planning can't make inputs
+/// conflict.
 pub async fn with_release_stack(
     values: Option<&ValueStore>,
     release_store: &dyn ReleaseStore,

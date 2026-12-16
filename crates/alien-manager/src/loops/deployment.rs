@@ -2346,8 +2346,8 @@ struct InputEnvironmentParts {
     variables: Vec<EnvironmentVariable>,
     /// The stack's inputs, without the mappings those variables already carry.
     inputs: Vec<alien_core::StackInputDefinition>,
-    /// A sentence for each mapping left out although the deployment's own
-    /// variable reaches only some of its workloads.
+    /// A sentence for each mapping left out because the deployment's own
+    /// variable of that name conflicts with it.
     not_applied: Vec<String>,
 }
 
