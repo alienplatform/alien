@@ -1,0 +1,20 @@
+[
+  {"case": "no targets mean every workload", "first": null, "second": null, "shared": "*"},
+  {"case": "no targets and one workload", "first": null, "second": ["api"], "shared": "api"},
+  {"case": "no targets and a pattern", "first": ["api*"], "second": null, "shared": "api*"},
+  {"case": "one workload on both", "first": ["api"], "second": ["api"], "shared": "api"},
+  {"case": "two workloads", "first": ["api"], "second": ["web"], "shared": null},
+  {"case": "one workload is a prefix of the other", "first": ["api"], "second": ["api-v2"], "shared": null},
+  {"case": "a later entry matches", "first": ["web", "jobs"], "second": ["api", "jobs"], "shared": "jobs"},
+  {"case": "a pattern and a workload it matches", "first": ["api*"], "second": ["api-v2"], "shared": "api-v2"},
+  {"case": "a pattern matches its own prefix", "first": ["api*"], "second": ["api"], "shared": "api"},
+  {"case": "a pattern and a workload it does not match", "first": ["api*"], "second": ["web"], "shared": null},
+  {"case": "a workload shorter than the pattern", "first": ["api-*"], "second": ["api"], "shared": null},
+  {"case": "a pattern inside a pattern", "first": ["api*"], "second": ["api-v2*"], "shared": "api-v2*"},
+  {"case": "two patterns with nothing in common", "first": ["api*"], "second": ["web*"], "shared": null},
+  {"case": "a lone star means every workload", "first": ["*"], "second": ["api"], "shared": "api"},
+  {"case": "a lone star and no targets", "first": ["*"], "second": null, "shared": "*"},
+  {"case": "a star that is not last is an ordinary character", "first": ["a*i"], "second": ["api"], "shared": null},
+  {"case": "ids are case sensitive", "first": ["API"], "second": ["api"], "shared": null},
+  {"case": "an empty list reaches nothing", "first": [], "second": null, "shared": null}
+]

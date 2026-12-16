@@ -17,6 +17,25 @@ pub enum ErrorData {
     )]
     StackInputInvalid { input_id: String, reason: String },
 
+    /// Two sources give one workload different values of the same environment variable.
+    #[error(
+        code = "ENVIRONMENT_VARIABLE_CONFLICT",
+        message = "Environment variable '{variable}' is set by both {first} and {second} on {shared}. Give them targets that don't overlap, or use two variable names",
+        retryable = "false",
+        internal = "false",
+        http_status_code = 400
+    )]
+    EnvironmentVariableConflict {
+        /// Name of the variable.
+        variable: String,
+        /// The first source, for example "stack input 'apiKey'".
+        first: String,
+        /// The second source.
+        second: String,
+        /// The workloads both reach.
+        shared: String,
+    },
+
     /// A stack definition field written in authoring shorthand cannot be resolved.
     #[error(
         code = "STACK_DEFINITION_INVALID",

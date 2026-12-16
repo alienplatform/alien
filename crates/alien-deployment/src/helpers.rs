@@ -903,6 +903,7 @@ pub async fn sync_secrets_to_vault(
     }
     runtime_metadata.vault_credentials_revoked = false;
 
+    refuse_shared_vault_conflict(stack, client_config.platform(), config)?;
     let desired_secrets = desired_vault_secrets(stack, client_config.platform(), config);
     let sync_hash = secrets_sync_hash(&stack_state.resource_prefix, &desired_secrets)?;
     let desired_secret_names = desired_secrets.keys().cloned().collect::<Vec<_>>();
@@ -1439,6 +1440,39 @@ fn secrets_vault_is_addressable(stack_state: &StackState) -> bool {
             .resources
             .get("secrets")
             .is_some_and(|resource| resource.remote_binding_params.is_some())
+}
+
+/// Refuses two secrets of one name meant for different Workers that read the same vault: it
+/// holds one value per name, so one Worker would start with the other's.
+fn refuse_shared_vault_conflict(
+    stack: &Stack,
+    platform: Platform,
+    config: &DeploymentConfig,
+) -> Result<()> {
+    let vault_workers = alien_core::vault_backed_workers(stack, platform);
+    let variables = &config.environment_variables.variables;
+    for (index, first) in variables.iter().enumerate() {
+        for second in &variables[index + 1..] {
+            if first.name == ENV_ALIEN_COMMANDS_TOKEN
+                || first.value == second.value
+                || alien_core::shared_target(&first.target_resources, &second.target_resources)
+                    .is_some()
+            {
+                continue;
+            }
+            if let Some(shared) =
+                alien_core::environment_conflict(first.into(), second.into(), &vault_workers)
+            {
+                return Err(AlienError::new(ErrorData::InvalidEnvironmentVariables {
+                    message: format!(
+                        "Secret '{}' has different values for {shared}. Use two variable names",
+                        first.name
+                    ),
+                }));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn desired_vault_secrets(
@@ -2398,14 +2432,21 @@ mod tests {
         state.resources.insert("api".to_string(), recorded.clone());
         let outcome = resume_unchanged_failed_resources(&mut state, &stack_with(same), |_| true)
             .expect("retry");
-        assert_eq!(outcome.retried, ["api"], "an unchanged refresh failure resumes");
+        assert_eq!(
+            outcome.retried,
+            ["api"],
+            "an unchanged refresh failure resumes"
+        );
 
         let (fixed, _) = failed_worker_with_deployer_secret("api:v2", "1");
         let mut state = StackState::new(Platform::Aws);
         state.resources.insert("api".to_string(), recorded);
         let outcome = resume_unchanged_failed_resources(&mut state, &stack_with(fixed), |_| true)
             .expect("retry");
-        assert!(outcome.retried.is_empty(), "a changed config is not re-applied as it was");
+        assert!(
+            outcome.retried.is_empty(),
+            "a changed config is not re-applied as it was"
+        );
         assert_eq!(state.resources["api"].status, ResourceStatus::RefreshFailed);
         assert_eq!(outcome.unresumed.len(), 1);
     }
@@ -3480,6 +3521,55 @@ mod tests {
 
         assert!(!synced);
         assert!(metadata.last_synced_secret_names.is_empty());
+    }
+
+    /// Workers on one vault can't have different secrets under one name. A Container's copy
+    /// of the name never enters the vault.
+    #[tokio::test]
+    async fn one_vault_never_gives_a_worker_another_workers_secret() {
+        let mut stack = make_compute_stack();
+        let worker = stack.resources["worker"].clone();
+        stack.resources.insert("jobs".to_string(), worker);
+        let secret = |value: &str, target: &str| EnvironmentVariable {
+            name: "API_KEY".to_string(),
+            value: value.to_string(),
+            var_type: EnvironmentVariableType::Secret,
+            target_resources: Some(vec![target.to_string()]),
+        };
+        let config = |variables| {
+            make_config(EnvironmentVariablesSnapshot {
+                variables,
+                hash: "pair".to_string(),
+                created_at: "now".to_string(),
+            })
+        };
+        let separate = config(vec![
+            secret("for-web", "web"),
+            secret("for-worker", "worker"),
+        ]);
+        assert!(refuse_shared_vault_conflict(&stack, Platform::Aws, &separate).is_ok());
+        assert_eq!(
+            desired_vault_secrets(&stack, Platform::Aws, &separate)["API_KEY"],
+            "for-worker"
+        );
+
+        let shared = config(vec![
+            secret("for-worker", "worker"),
+            secret("for-jobs", "jobs"),
+        ]);
+        let error = sync_secrets_to_vault(
+            &stack,
+            &StackState::new(Platform::Aws),
+            &ClientConfig::Test,
+            &shared,
+            &mut RuntimeMetadata::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "INVALID_ENVIRONMENT_VARIABLES");
+        assert!(error.message.contains("API_KEY") && error.message.contains("'jobs'"));
+        assert!(!error.message.contains("for-"), "{}", error.message);
+        assert!(refuse_shared_vault_conflict(&stack, Platform::Kubernetes, &shared).is_ok());
     }
 
     #[test]

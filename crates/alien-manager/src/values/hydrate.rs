@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use alien_core::{EnvironmentVariable, EnvironmentVariableType, ValueSlotRef};
+use alien_core::{shared_target, EnvironmentVariable, EnvironmentVariableType, ValueSlotRef};
 use alien_error::AlienError;
 
 use super::{constant_time_eq, StoredValue, ValueKind, ValueScope, ValueSlot, ValueStore};
@@ -13,7 +13,7 @@ use crate::traits::deployment_store::DeploymentRecord;
 /// Otherwise each slot's stored value must still match the digest the sender
 /// planned with, and its kind must match. A missing or changed value fails the
 /// whole deployment: nothing runs with a value the sender did not plan.
-/// Loaded variables replace same-named ones the record carries; loaded inputs
+/// Loaded variables replace same-named ones the record carries for the same workloads; loaded inputs
 /// are added to the record's and the config's `input_values`.
 pub async fn hydrate_held_values<'a>(
     store: Option<&ValueStore>,
@@ -59,7 +59,12 @@ pub async fn hydrate_held_values<'a>(
     let existing = hydrated
         .user_environment_variables
         .get_or_insert_with(Vec::new);
-    existing.retain(|have| variables.iter().all(|held| held.name != have.name));
+    existing.retain(|have| {
+        !variables.iter().any(|held| {
+            held.name == have.name
+                && shared_target(&held.target_resources, &have.target_resources).is_some()
+        })
+    });
     existing.extend(variables);
     for (id, value) in inputs {
         if let Some(config) = hydrated.deployment_config.as_mut() {
@@ -225,6 +230,36 @@ mod tests {
         let deployment = record(Vec::new());
         let held = hydrate_held_values(None, &deployment).await.unwrap();
         assert!(matches!(held, Cow::Borrowed(_)));
+    }
+
+    /// A held variable replaces the record's copy on its own workloads only.
+    #[tokio::test]
+    async fn a_held_variable_keeps_a_same_named_one_on_other_workloads() {
+        let (_dir, store) = store().await;
+        let token = put(&store, "env:API_TOKEN", ValueKind::Secret, "for-collector").await;
+        let mut token_ref = slot_ref("env:API_TOKEN", EnvironmentVariableType::Secret, &token);
+        token_ref.targets = Some(vec!["collector".to_string()]);
+        let mut deployment = record(vec![token_ref]);
+        let carried = |targets: &str, value: &str| EnvironmentVariable {
+            name: "API_TOKEN".to_string(),
+            value: value.to_string(),
+            var_type: EnvironmentVariableType::Secret,
+            target_resources: Some(vec![targets.to_string()]),
+        };
+        deployment.user_environment_variables =
+            Some(vec![carried("web", "for-web"), carried("coll*", "stale")]);
+
+        let held = hydrate_held_values(Some(&store), &deployment)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            held.user_environment_variables.as_ref().unwrap(),
+            &[
+                carried("web", "for-web"),
+                carried("collector", "for-collector")
+            ]
+        );
     }
 
     #[tokio::test]

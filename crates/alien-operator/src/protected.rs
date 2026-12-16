@@ -748,17 +748,16 @@ fn protect_config(
         platform,
     )
     .map_err(|error| Refusal::Inputs(error.message))?;
-    if let Some(name) = deployer_variables
-        .iter()
-        .find(|deployer| {
-            variables
-                .iter()
-                .any(|developer| developer.name == deployer.name)
+    let vault_workers = alien_core::vault_backed_workers(stack, platform);
+    let conflict = deployer_variables.iter().find_map(|deployer| {
+        variables.iter().find_map(|developer| {
+            alien_core::environment_conflict(developer.into(), deployer.into(), &vault_workers)
+                .map(|shared| (deployer.name.as_str(), shared))
         })
-        .map(|variable| variable.name.clone())
-    {
+    });
+    if let Some((name, shared)) = conflict {
         return Err(Refusal::Inputs(format!(
-            "Stack inputs map more than one value to environment variable '{name}'"
+            "Stack inputs map more than one value to environment variable '{name}' on {shared}"
         )));
     }
     variables.extend(deployer_variables);
@@ -1559,6 +1558,47 @@ pub(crate) mod tests {
             matches!(&refusal, Refusal::Inputs(message) if message.contains("LOG_LEVEL")),
             "{refusal}"
         );
+    }
+
+    #[test]
+    fn a_developer_and_a_deployer_input_set_one_name_on_separate_workloads() {
+        let mut stack = stack(&pinned());
+        let developer = stack
+            .inputs
+            .iter_mut()
+            .find(|input| input.id == "logLevel")
+            .unwrap();
+        developer.env[0].target_resources = Some(vec!["api".to_string()]);
+        let mut other = input("otherLevel", "deployer", "LOG_LEVEL");
+        other.env[0].target_resources = Some(vec!["jobs".to_string()]);
+        stack.inputs.push(other);
+        let mut target = target(signed_release(5, &stack), vec![]);
+        target.signed_config = Some(signed_config(
+            3,
+            &this_install(),
+            serde_json::json!({"inputs": {"logLevel": "warn"}}),
+        ));
+        let mut inputs = local_inputs();
+        inputs.insert("otherLevel".to_string(), serde_json::json!("trace"));
+
+        let (protected, _, _) = signing()
+            .protect_target(Platform::Kubernetes, &inputs, &fresh(), &target)
+            .unwrap();
+        let level = |workload: &str| {
+            protected
+                .config
+                .environment_variables
+                .variables
+                .iter()
+                .filter(|variable| variable.name == "LOG_LEVEL")
+                .filter(|variable| {
+                    alien_core::environment_variable_applies(&variable.target_resources, workload)
+                })
+                .map(|variable| variable.value.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(level("api"), ["warn"]);
+        assert_eq!(level("jobs"), ["trace"]);
     }
 
     #[test]

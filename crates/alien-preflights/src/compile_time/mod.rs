@@ -83,7 +83,9 @@ pub use resource_references_exist::ResourceReferencesExistCheck;
 pub use service_account_impersonate_validation::ServiceAccountImpersonateValidationCheck;
 pub use single_exposed_port_check::SingleExposedPortCheck;
 pub use single_queue_trigger::SingleQueueTriggerCheck;
-pub use stack_inputs::{StackInputPlatformsCheck, StackInputsDefinitionCheck};
+pub use stack_inputs::{
+    StackInputEnvironmentConflictsCheck, StackInputPlatformsCheck, StackInputsDefinitionCheck,
+};
 pub use storage_cors::StorageCorsCheck;
 pub use storage_lifecycle_rules::StorageLifecycleRulesCheck;
 pub use storage_notifications::StorageNotificationsCheck;

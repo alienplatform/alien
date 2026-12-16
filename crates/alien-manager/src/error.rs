@@ -435,6 +435,17 @@ pub enum ErrorData {
     )]
     ValueAlreadyExists { scope: String, slot: String },
 
+    /// The deployment runs without some of its stack inputs. Shown on the deployment; it
+    /// names inputs, variables and workloads, never a value.
+    #[error(
+        code = "STACK_INPUTS_NOT_APPLIED",
+        message = "Some stack inputs are not applied to this deployment. {reason}",
+        retryable = "false",
+        internal = "false",
+        http_status_code = 409
+    )]
+    StackInputsNotApplied { reason: String },
+
     /// There is no place to keep values.
     #[error(
         code = "VALUES_UNAVAILABLE",

@@ -235,6 +235,16 @@ fn planned_env_digests(deployment: &DeploymentRecord) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The workloads the sender planned the held variable `name` for.
+fn planned_targets(deployment: &DeploymentRecord, name: &str) -> Option<Vec<String>> {
+    deployment
+        .deployment_config
+        .iter()
+        .flat_map(|config| &config.value_slots)
+        .find(|slot| slot.slot.strip_prefix("env:") == Some(name))
+        .and_then(|slot| slot.targets.clone())
+}
+
 /// `deployment` with every value in `stored` filled in, without checking it
 /// against what the sender planned.
 fn with_stored_values(deployment: &DeploymentRecord, stored: &[StoredValue]) -> DeploymentRecord {
@@ -250,7 +260,7 @@ fn with_stored_values(deployment: &DeploymentRecord, stored: &[StoredValue]) -> 
                     ValueKind::Plain => EnvironmentVariableType::Plain,
                     ValueKind::Secret => EnvironmentVariableType::Secret,
                 },
-                target_resources: None,
+                target_resources: planned_targets(deployment, name),
             });
         } else if let Some(id) = value.slot.input_id() {
             if let Ok(parsed) = serde_json::from_str(&value.value) {
@@ -297,12 +307,7 @@ fn held_variables(
     let without = environment(deployment)?;
     Ok(environment(held)?
         .into_iter()
-        .filter(|variable| {
-            env_slots.contains(&variable.name)
-                || !without
-                    .iter()
-                    .any(|other| other.name == variable.name && other.value == variable.value)
-        })
+        .filter(|variable| env_slots.contains(&variable.name) || !without.contains(variable))
         .map(|variable| (variable.name, variable.value))
         .collect())
 }
@@ -515,6 +520,61 @@ mod tests {
             .await
             .unwrap()
             .into_owned()
+    }
+
+    /// A held variable and a held input that set one name on separate workloads both stay
+    /// out of the saved state, and a step gets each back where it was.
+    #[tokio::test]
+    async fn two_held_values_of_one_name_are_redacted_and_restored() {
+        let (_dir, store) = store().await;
+        let own = put(&store, "dep_1", "env:ENDPOINT", CANARY).await;
+        let endpoint = put(
+            &store,
+            "dep_1",
+            "input:endpoint",
+            &format!("\"{INPUT_CANARY}\""),
+        )
+        .await;
+        let mut own_ref = slot_ref("env:ENDPOINT", &own);
+        own_ref.targets = Some(vec!["jobs".to_string()]);
+        let mut deployment = record(vec![own_ref, slot_ref("input:endpoint", &endpoint)]);
+        let stacks = deployment.supplied_stacks.as_mut().unwrap();
+        for stack in [stacks.current.as_mut(), stacks.desired.as_mut()] {
+            stack.unwrap().inputs[0].env[0].target_resources = Some(vec!["api".to_string()]);
+        }
+        let held = held_record(&store, &deployment).await;
+        let config = ManagerConfig::default();
+        let stack = deployment.supplied_stacks.as_ref().unwrap().current.clone();
+        let running = state_running_with(CANARY, INPUT_CANARY);
+        let step = HeldValues::of_step(Some(&store), &config, &deployment, &held, stack.as_ref())
+            .await
+            .unwrap();
+        let reported = HeldValues::current(
+            Some(&store),
+            &config,
+            &NoReleases,
+            &deployment,
+            Some(&running),
+        )
+        .await
+        .unwrap();
+
+        for held_values in [&step, &reported] {
+            let mut saved = running.clone();
+            let worker = saved.resources.get_mut("api").unwrap();
+            let mut config = worker.config.downcast_ref::<Worker>().unwrap().clone();
+            config
+                .environment
+                .insert("ENDPOINT".to_string(), INPUT_CANARY.to_string());
+            worker.config = Resource::new(config);
+            let whole = saved.clone();
+
+            held_values.redact(Some(&mut saved)).unwrap();
+            let json = serde_json::to_string(&saved.resources["api"].config).unwrap();
+            assert!(!json.contains(INPUT_CANARY), "{json}");
+            held_values.restore(Some(&mut saved)).unwrap();
+            assert_eq!(saved.resources["api"].config, whole.resources["api"].config);
+        }
     }
 
     #[tokio::test]
