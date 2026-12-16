@@ -4314,7 +4314,8 @@ mod setup_update_authorization_tests {
     /// update back before B2's release was applied. Bp's setup registering again must restore,
     /// with no allowance for a row lane that differs from the recorded one.
     #[test]
-    fn a_rollback_to_a_failed_updates_setup_restores_when_the_row_carries_that_setup() {
+    fn a_rollback_to_a_failed_updates_setup_restores_when_the_row_carries_that_setup()
+    {
         let (mut existing, _) = previous_setup_record();
         let bp_stack = stack("worker", "bp-data");
         let metadata = existing.runtime_metadata.as_mut().unwrap();

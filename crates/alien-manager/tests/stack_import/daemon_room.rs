@@ -611,3 +611,26 @@ async fn a_new_automatic_pool_gets_daemon_room_and_keeps_it() {
         "m7g.2xlarge"
     );
 }
+
+/// The agent never came up on the chosen machine. A release that still does not fit is refused;
+/// one with a smaller agent fits and goes ahead on the same machine.
+#[tokio::test]
+async fn a_short_pool_takes_a_release_that_fits() {
+    let (fixture, id, request) = short_install(
+        SetupManagement::Manual,
+        Some("m7g.xlarge"),
+        ResourceStatus::ProvisionFailed,
+    )
+    .await;
+    let error = plan_update(&fixture, &id, release("2"), &request)
+        .await
+        .expect_err("the same agent still does not fit");
+    assert!(error.contains(REFUSAL), "{error}");
+    let (planned, _) = plan_update(&fixture, &id, release("1"), &request)
+        .await
+        .expect("1 vCPU of agent fits next to the worker");
+    assert_eq!(
+        machine_in(&planned.resources["compute"].config),
+        "m7g.xlarge"
+    );
+}
