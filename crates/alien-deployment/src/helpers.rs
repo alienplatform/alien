@@ -1486,12 +1486,7 @@ fn desired_vault_secrets(
         .filter(|(_, entry)| entry.config.resource_type() == Worker::RESOURCE_TYPE)
         .map(|(resource_id, _)| resource_id.as_str())
         .collect::<Vec<_>>();
-    let vault_backed_workers =
-        if SecretDelivery::resolve(platform, ComputeKind::Worker).is_native_projection() {
-            Vec::new()
-        } else {
-            workers.clone()
-        };
+    let vault_backed_workers = alien_core::vault_backed_workers(stack, platform);
 
     let mut desired = config
         .environment_variables

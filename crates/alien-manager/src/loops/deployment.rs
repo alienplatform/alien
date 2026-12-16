@@ -2375,8 +2375,13 @@ fn input_environment_parts(
             let mut unresolved = input.clone();
             unresolved.env.retain(|mapping| {
                 let same_name = || variables.iter().filter(|own| own.name == mapping.name);
-                if same_name()
-                    .any(|own| targets_cover(&own.target_resources, &mapping.target_resources))
+                // Together the same-named variables may reach every workload of the mapping.
+                let own_targets: Option<Vec<String>> = same_name()
+                    .map(|own| own.target_resources.clone())
+                    .collect::<Option<Vec<_>>>()
+                    .map(|targets| targets.concat());
+                if same_name().next().is_some()
+                    && targets_cover(&own_targets, &mapping.target_resources)
                 {
                     return false;
                 }
@@ -7834,6 +7839,23 @@ mod tests {
                 ["for-collector"]
             );
         }
+
+        // Two own variables that together reach every workload of a mapping replace it.
+        let own = |target: &str| EnvironmentVariable {
+            target_resources: Some(vec![target.to_string()]),
+            ..user_variable("API_KEY", "own")
+        };
+        let both = Stack::new("inputs-stack".to_string())
+            .inputs(vec![mapped_input(
+                "webKey",
+                "string",
+                &[("API_KEY", Some(&["web", "collector"]))],
+            )])
+            .build();
+        deployment.user_environment_variables = Some(vec![own("web"), own("collector")]);
+        assert_eq!(super::inputs_not_applied(&both, &deployment), None);
+        deployment.user_environment_variables = Some(vec![own("web")]);
+        assert!(super::inputs_not_applied(&both, &deployment).is_some());
     }
 
     /// Inputs that give one workload two values of a variable fail a pull

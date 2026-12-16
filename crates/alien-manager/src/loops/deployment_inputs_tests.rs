@@ -313,3 +313,23 @@ async fn a_conflict_shows_on_the_deployment_from_its_next_update() {
         Some(WEB_KEY)
     );
 }
+
+/// A retry is the owner's step, also when it only repeats a failed check.
+#[tokio::test]
+async fn a_conflict_shows_after_a_retry_of_a_failed_check() {
+    let conflicting = stack(true, &["web", "collect*"]);
+    let harness = Harness::running(&stack(false, &["web"])).await;
+    harness
+        .db
+        .execute("UPDATE deployments SET status = 'refresh-failed'")
+        .await
+        .unwrap();
+    harness
+        .store
+        .set_retry_requested(&Subject::system(), &harness.id)
+        .await
+        .unwrap();
+    harness.step_until(&conflicting, "rel_one", "running").await;
+    let (code, _) = harness.error().await.expect("the retry shows it");
+    assert_eq!(code, "STACK_INPUTS_NOT_APPLIED");
+}

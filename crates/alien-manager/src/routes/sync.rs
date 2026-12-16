@@ -697,14 +697,15 @@ async fn show_inputs_not_applied(
     };
 }
 
-/// Why a pull target can't carry the deployment's stack inputs, when its owner is to see it.
+/// Why a pull target can't carry the deployment's stack inputs, when that fails the deployment.
+/// One that has nothing to deploy keeps its status.
 async fn pull_inputs_refusal(
     state: &AppState,
     deployment: &DeploymentRecord,
 ) -> Option<AlienError> {
     if deployment_is_deleting(deployment)
         || is_protected(deployment)
-        || !shows_inputs_not_applied(deployment)
+        || matches!(deployment.status.as_str(), "running" | "refresh-failed")
     {
         return None;
     }
@@ -6030,11 +6031,6 @@ pub(crate) mod tests {
         .await;
         assert_eq!(fixed, None);
 
-        let mut retried = record("refresh-failed", None);
-        retried.retry_requested = true;
-        let retried = synced(retried, partly_taken.clone()).await;
-        assert_eq!(retried, Some(shown.clone()), "a retry shows it");
-
         // Through the report of an `alien deploy` run, which repeats the error it was handed.
         for (targets, expected) in [(partly_taken, Some(shown)), (stack(&["collector"]), None)] {
             let mut record = record("updating", Some(stored.clone()));
@@ -6116,12 +6112,18 @@ pub(crate) mod tests {
             }))
             .unwrap()
         };
-        for (status, expected) in [
-            ("update-pending", Some(DeploymentStatus::UpdateFailed)),
-            ("running", None),
+        let shown = json!({
+            "code": "STACK_INPUTS_NOT_APPLIED", "message": "Some stack inputs are not applied",
+            "retryable": false, "internal": false
+        });
+        for (status, error, expected) in [
+            ("update-pending", None, Some(DeploymentStatus::UpdateFailed)),
+            ("running", None, None),
+            ("running", Some(shown), None),
         ] {
             let mut record =
                 pull_record_in_cluster(status, alien_core::KubernetesClusterOwnership::Existing);
+            record.error = error;
             for id in ["first", "second"] {
                 record
                     .input_values
