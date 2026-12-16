@@ -3230,13 +3230,20 @@ mod tests {
             artifact_registry: None,
             bindings_provider: None,
             target_bindings_providers: Default::default(),
+            // `old` is a prefix the registry used before, still read from.
             registry_routing_table: Arc::new(
-                RegistryRoutingTable::new(vec![RegistryRoute {
-                    prefix: "artifacts".to_string(),
-                    platform: Platform::Aws,
-                    provider,
-                    binding_name: "registry".to_string(),
-                }])
+                RegistryRoutingTable::with_legacy_routes(
+                    ["artifacts", "old"]
+                        .map(|prefix| RegistryRoute {
+                            prefix: prefix.to_string(),
+                            platform: Platform::Aws,
+                            provider: provider.clone(),
+                            binding_name: "registry".to_string(),
+                        })
+                        .to_vec(),
+                    Vec::new(),
+                    vec!["old".to_string()],
+                )
                 .unwrap(),
             ),
         });
@@ -3297,11 +3304,17 @@ mod tests {
     #[tokio::test]
     async fn a_release_is_refused_when_its_image_is_not_in_the_registry() {
         let server = httpmock::MockServer::start_async().await;
-        for (tag, status) in [("held", 200), ("gone", 404), ("broken", 500)] {
+        for (repository, tag, status) in [
+            ("artifacts-prj_a", "held", 200),
+            ("artifacts-prj_a", "gone", 404),
+            ("artifacts-prj_a", "broken", 500),
+            ("old-prj_a", "held", 200),
+            ("old-prj_a", "gone", 404),
+        ] {
             server
                 .mock_async(|when, then| {
                     when.method("HEAD")
-                        .path(format!("/v2/artifacts-prj_a/manifests/{tag}"));
+                        .path(format!("/v2/{repository}/manifests/{tag}"));
                     then.status(status);
                 })
                 .await;
@@ -3316,6 +3329,11 @@ mod tests {
         let registry = server.address().to_string();
         let refusal = "Release 'rel_new' can't run on this instance: the image of 'api' is not in its registry. Create a new release";
 
+        // An image released under a prefix the registry used before is looked up there.
+        let (_, error) =
+            tick_with_image(&registry, "update-pending", "manager.test/old-prj_a:gone").await;
+        assert!(error.contains(refusal), "{error}");
+
         for (from, to) in [
             ("pending", "preflights-failed"),
             ("provisioning", "provisioning-failed"),
@@ -3329,6 +3347,7 @@ mod tests {
 
         for image in [
             "manager.test/artifacts-prj_a:held",
+            "manager.test/old-prj_a:held",
             "manager.test/artifacts-prj_a:broken",
             "manager.test/artifacts-prj_b:gone",
             "manager.test/artifacts-prj_a/../artifacts-prj_b:gone",
