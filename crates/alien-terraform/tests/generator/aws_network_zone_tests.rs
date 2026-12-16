@@ -375,7 +375,8 @@ run "zones_{zones}" {{
 /// so that one adds no constraint.
 #[test]
 fn only_named_machines_choose_the_zones() {
-    let named = module(None, Some("m8id.2xlarge"));
+    // The template's settings name the machine, as they do for one the release declares.
+    let named = module(Some("m8id.2xlarge"), Some("m8id.2xlarge"));
     let locals = |module: &ModuleFiles| module.get("locals.tf").unwrap().to_string();
     assert!(locals(&named).contains("m8id.2xlarge"));
     let automatic = {
