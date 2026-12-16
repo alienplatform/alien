@@ -43,13 +43,31 @@ pub(crate) async fn ensure_in_registry(
     release_id: &str,
     stack: &Stack,
 ) -> Result<bool> {
+    // A resource the deployment turned off is never pulled. Answers that don't resolve fail the
+    // deployment with an error of their own.
+    let gate_answers = deployment
+        .runtime_metadata
+        .as_ref()
+        .map(|metadata| metadata.persisted_gate_answers.clone())
+        .unwrap_or_default();
+    let declined = alien_core::declined_live_resources(
+        stack,
+        &deployment.input_values,
+        &gate_answers,
+        &alien_deployment::frozen_gating_inputs(stack, deployment.platform),
+        deployment.platform,
+    )
+    .unwrap_or_default();
     // A sandbox released with a published bundle pulls the image it was built from only to render
     // its own bundle, which takes the Storage that setup adds for that.
     let has_bundle_storage = deployment
         .stack_state
         .as_ref()
         .is_some_and(|state| state.resources.contains_key(SANDBOX_BUNDLE_STORAGE_ID));
-    let lookups = stack.resources().flat_map(|(resource_id, entry)| {
+    let deployed = stack
+        .resources()
+        .filter(|(resource_id, _)| !declined.contains(resource_id));
+    let lookups = deployed.flat_map(|(resource_id, entry)| {
         let renders_bundle = has_bundle_storage && entry.lifecycle == ResourceLifecycle::Live;
         let bundled_from = entry
             .config

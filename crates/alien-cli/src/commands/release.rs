@@ -1979,7 +1979,7 @@ struct PushDestinations {
     /// Repository for container and daemon images when the manager stores them apart from the
     /// project repository; see [`provision_proxy_only_push_repository`].
     proxy_only_repository: Option<String>,
-    /// The manager whose registry this is, when a manager's.
+    /// The manager that serves this registry, or none when the caller named the repository.
     manager: Option<ManagerContext>,
 }
 
@@ -2162,8 +2162,8 @@ fn repository_renamed(error: &AlienError<alien_build::error::ErrorData>) -> bool
     )
 }
 
-/// How long another manager may take to name its repositories. Each test that meets one that never
-/// answers waits this long.
+/// How long another manager may take to name its repositories. Short in tests, which wait it out
+/// against a manager that never answers.
 #[cfg(feature = "platform")]
 const OTHER_MANAGER_ANSWER_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
 

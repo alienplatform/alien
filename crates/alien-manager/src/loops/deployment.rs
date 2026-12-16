@@ -341,6 +341,9 @@ impl DeploymentLoop {
         else {
             return Ok(());
         };
+        // Initial setup is left out: the next release does not retry an install that fails there,
+        // and the provisioning that follows it is checked. A failed rollout runs again only on a
+        // retry.
         let rolling_out = match status {
             DeploymentStatus::Pending
             | DeploymentStatus::Provisioning
@@ -3261,17 +3264,21 @@ mod tests {
     }
 
     #[cfg(feature = "sqlite")]
-    async fn tick_with_image(registry: &str, status: &str, image: &str) -> (String, String) {
+    fn release_of_worker(image: &str) -> Stack {
         let worker = Worker::new("api".to_string())
             .code(WorkerCode::Image {
                 image: image.to_string(),
             })
             .permissions("execution".to_string())
             .build();
-        let release = Stack::new("pulls".to_string())
+        Stack::new("pulls".to_string())
             .add(worker, ResourceLifecycle::Live)
-            .build();
-        tick_with_release(registry, status, None, release).await
+            .build()
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn tick_with_image(registry: &str, status: &str, image: &str) -> (String, String) {
+        tick_with_release(registry, status, None, release_of_worker(image)).await
     }
 
     /// A release whose image is not in this manager's registry is refused before anything is
@@ -3324,6 +3331,24 @@ mod tests {
             assert!(!error.contains("is not in its registry"), "{image}: {error}");
         }
         assert_eq!(another_project.hits_async().await, 0);
+
+        // A worker the deployment turned off pulls nothing.
+        for turned_on in [true, false] {
+            let mut release = release_of_worker("manager.test/artifacts-prj_a:gone");
+            release.inputs = vec![serde_json::from_value(serde_json::json!({
+                "id": "extra",
+                "kind": "boolean",
+                "providedBy": ["deployer"],
+                "required": false,
+                "label": "Extra",
+                "description": "Whether to run the worker.",
+                "default": { "type": "boolean", "value": turned_on },
+            }))
+            .unwrap()];
+            release.resources["api"].enabled_when = Some("extra".to_string());
+            let (_, error) = tick_with_release(&registry, "update-pending", None, release).await;
+            assert_eq!(error.contains(refusal), turned_on, "{error}");
+        }
     }
 
     /// A sandbox released with a published bundle is refused for the image that bundle was built
