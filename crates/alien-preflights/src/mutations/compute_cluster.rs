@@ -435,7 +435,8 @@ fn unsettled_daemon_pool(
 /// failure on one only warns when the plan keeps the counts too.
 ///
 /// A pool is settled when its machines run (created in `stack_state`), the deployment asks for
-/// the same machine and count, and every workload the daemon rule counts on it already runs on
+/// the same machine (and, for a saved choice, the same count; the planner compares the counts it
+/// plans for a release that names the machine), and every workload the daemon rule counts on it already runs on
 /// it (a workload the release moves from another pool has not run here). A running install can
 /// be short of daemon room (the scheduler leaves a daemon off a full machine), so a release that
 /// keeps the pool's machines and workloads must not stop it, even when it makes a running

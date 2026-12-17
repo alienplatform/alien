@@ -3857,6 +3857,26 @@ mod tests {
         assert_eq!(pool.errors.len(), 1, "{:?}", pool.errors);
         assert!(pool.errors[0].starts_with("Pool 'general' needs 4.00 vCPU"));
 
+        // A 3.5 vCPU daemon leaves 4.00 vCPU on each m7i.2xlarge: three machines hold nine 1 vCPU
+        // replicas and two do not, though two pass the fleet check, which counts the daemon once.
+        let stack = daemon_fit_stack(vec![
+            daemon("agent", "3.5", "1Gi"),
+            container("api", "1", "1Gi", 9),
+        ]);
+        let pool = plan_on(fixed(3, "m7i.2xlarge"), &stack, fixed(3, "m7i.2xlarge"));
+        assert_eq!(pool.errors, Vec::<String>::new());
+        assert_eq!(pool.warnings, Vec::<String>::new());
+        let pool = plan_on(fixed(3, "m7i.2xlarge"), &stack, fixed(2, "m7i.2xlarge"));
+        assert_eq!(pool.warnings, Vec::<String>::new());
+        assert_eq!(pool.errors.len(), 1, "{:?}", pool.errors);
+        assert!(
+            pool.errors[0].starts_with(
+                "Pool 'general' is too small for its containers: 2 x m7i.2xlarge hold 8.00 vCPU"
+            ),
+            "{:?}",
+            pool.errors
+        );
+
         let stack = daemon_fit_stack(vec![
             daemon("agent", "2", "1Gi"),
             container("api", "2", "2Gi", 4),
