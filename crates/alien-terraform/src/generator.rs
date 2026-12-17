@@ -6416,7 +6416,7 @@ fn readme_md(
     if !protected
         && verified_setup::supported(target, stack_settings.setup_management, registration)
     {
-        input_sections.push(verified_setup::README_INPUTS.to_string());
+        input_sections.push(verified_setup::readme_inputs(target));
     }
     // A protected module has no `management_url` to list.
     let registered = registration.is_some() || protected;
