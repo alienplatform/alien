@@ -50,15 +50,21 @@ impl StackMutation for SecretsVaultMutation {
         // The role that reads host daemons' secrets belongs to this vault. Only a setup
         // package's emitters create it, and a package is prepared against an empty state
         // outside a setup run; a direct setup creates no such role, so it doesn't take the
-        // vault for it. A host daemon has no profile to carry the grant
-        // `machine_secrets_installed` looks for, so an installed vault is what keeps it.
-        let host_daemon_reader = stack_state.platform == Platform::Aws
+        // vault for it.
+        let new_host_daemon_reader = stack_state.platform == Platform::Aws
             && alien_core::needs_daemon_secrets_reader(stack)
-            && ((stack_state.resources.is_empty() && !config.setup_run)
-                || stack_state.resources.contains_key(SECRETS_VAULT_ID));
+            && stack_state.resources.is_empty()
+            && !config.setup_run;
+        // An installed AWS vault stays through every release: it is Frozen, and an install may
+        // hold it for the host daemons' reader alone. A setup rerun keeps it for that reader
+        // while a host daemon remains.
+        let installed_on_aws = stack_state.platform == Platform::Aws
+            && stack_state.resources.contains_key(SECRETS_VAULT_ID)
+            && (!config.setup_run || alien_core::needs_daemon_secrets_reader(stack));
 
         explicitly_configured
-            || host_daemon_reader
+            || new_host_daemon_reader
+            || installed_on_aws
             || vault_needed_besides_daemon_reader(stack, stack_state, config)
     }
 
@@ -809,8 +815,8 @@ pub fn secrets_vault_only_for_daemon_reader(
         && !vault_needed_besides_daemon_reader(stack, stack_state, config)
 }
 
-/// Every reason for the vault other than a vault already in the stack or bound externally, and
-/// the host daemons' reader role.
+/// Every reason for the vault other than a vault already in the stack, bound externally or
+/// installed on AWS, and the host daemons' reader role.
 fn vault_needed_besides_daemon_reader(
     stack: &Stack,
     stack_state: &StackState,
@@ -1540,7 +1546,7 @@ mod tests {
     /// The role that reads host daemons' secrets belongs to the secrets vault, which only a setup
     /// package creates. A new install through one adds the vault; an ordinary release of an
     /// install without it, or a direct setup, does not, so nothing asks for setup; and once a
-    /// setup added it, releases keep it.
+    /// setup added it, releases keep it, and so does a setup rerun while a host daemon remains.
     #[tokio::test]
     async fn a_host_daemon_stack_gets_the_vault_from_setup_and_keeps_it() {
         let stack = daemon_stack(host_network());
@@ -1557,7 +1563,8 @@ mod tests {
         let cluster = alien_core::Resource::new(ComputeCluster::new("compute".to_string()).build());
         let installed = with_resource(StackState::new(Platform::Aws), "compute", cluster);
         let vault = alien_core::Resource::new(Vault::new(SECRETS_VAULT_ID.to_string()).build());
-        let installed_with_vault = with_resource(installed.clone(), SECRETS_VAULT_ID, vault);
+        let installed_with_vault =
+            with_resource(installed.clone(), SECRETS_VAULT_ID, vault.clone());
 
         let mutation = SecretsVaultMutation;
         assert!(mutation.should_run(&stack, &new_install, &config(false)));
@@ -1565,12 +1572,86 @@ mod tests {
         assert!(!mutation.should_run(&stack, &installed, &config(false)));
         assert!(!mutation.should_run(&stack, &installed, &config(true)));
         assert!(mutation.should_run(&stack, &installed_with_vault, &config(false)));
+        assert!(mutation.should_run(&stack, &installed_with_vault, &config(true)));
 
-        // A daemon without host access, and any other platform, are left as they were.
+        // A daemon without host access gets no vault, and other platforms neither add one for
+        // the reader nor keep an installed one.
         let isolated = daemon_stack(None);
         assert!(!mutation.should_run(&isolated, &new_install, &config(false)));
         let gcp = StackState::new(Platform::Gcp);
         assert!(!mutation.should_run(&stack, &gcp, &config(false)));
+        let gcp_with_vault = with_resource(gcp, SECRETS_VAULT_ID, vault);
+        assert!(!mutation.should_run(&isolated, &gcp_with_vault, &config(false)));
+
+        // Once nothing needs the installed vault, a release keeps it and a setup rerun drops it.
+        assert!(mutation.should_run(&isolated, &installed_with_vault, &config(false)));
+        assert!(!mutation.should_run(&isolated, &installed_with_vault, &config(true)));
+    }
+
+    /// A release that drops the last host daemon, or its host access, changes only Live
+    /// resources. The installed vault, which setup added for the daemon's secret reader, stays
+    /// in the release, so the release needs no setup.
+    #[tokio::test]
+    async fn a_release_without_host_daemons_keeps_the_installed_vault() {
+        let runner = crate::runner::PreflightRunner::new();
+        let config = DeploymentConfig::builder()
+            .deployment_name("agents".to_string())
+            .stack_settings(StackSettings::default())
+            .management_config(alien_core::ManagementConfig::Aws(
+                alien_core::AwsManagementConfig {
+                    managing_role_arn: String::new(),
+                },
+            ))
+            .environment_variables(empty_env_snapshot())
+            .allow_frozen_changes(false)
+            .external_bindings(ExternalBindings::default())
+            .build();
+        let installed = runner
+            .apply_mutations(
+                daemon_stack(host_network()),
+                &StackState::new(Platform::Aws),
+                &config,
+            )
+            .await
+            .unwrap();
+        assert!(installed.resources.contains_key(SECRETS_VAULT_ID));
+        let mut state = StackState::new(Platform::Aws);
+        for (id, entry) in &installed.resources {
+            if entry.lifecycle == ResourceLifecycle::Frozen {
+                let mut resource = StackResourceState::new_pending(
+                    entry.config.resource_type().to_string(),
+                    entry.config.clone(),
+                    Some(entry.lifecycle),
+                    entry.dependencies.clone(),
+                );
+                resource.status = alien_core::ResourceStatus::Running;
+                state.resources.insert(id.clone(), resource);
+            }
+        }
+
+        let mut without_daemon = daemon_stack(host_network());
+        without_daemon.resources.shift_remove("agent");
+        for release in [without_daemon, daemon_stack(None)] {
+            let released = runner
+                .apply_mutations(release, &state, &config)
+                .await
+                .unwrap();
+            assert!(released.resources.contains_key(SECRETS_VAULT_ID));
+            for result in [
+                FrozenResourcesUnchangedCheck {
+                    platform: Platform::Aws,
+                }
+                .check_with_config(&installed, &released, &config, Platform::Aws)
+                .await
+                .unwrap(),
+                PermissionProfilesUnchangedCheck
+                    .check_with_config(&installed, &released, &config, Platform::Aws)
+                    .await
+                    .unwrap(),
+            ] {
+                assert!(result.errors.is_empty(), "{:?}", result.errors);
+            }
+        }
     }
 
     #[tokio::test]
