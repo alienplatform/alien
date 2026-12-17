@@ -205,6 +205,19 @@ pub enum ErrorData {
         resources: String,
     },
 
+    /// The environment variables can't be delivered as asked.
+    #[error(
+        code = "INVALID_ENVIRONMENT_VARIABLES",
+        message = "Invalid environment variables: {message}",
+        retryable = "false",
+        internal = "false",
+        http_status_code = 400
+    )]
+    InvalidEnvironmentVariables {
+        /// Names the variable and the workloads, never a value.
+        message: String,
+    },
+
     /// Required configuration is missing.
     #[error(
         code = "MISSING_CONFIGURATION",

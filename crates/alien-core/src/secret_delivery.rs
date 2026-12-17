@@ -7,7 +7,7 @@
 //! of stringly-typed `matches!(resource_type, "container" | "daemon")` checks
 //! scattered across crates.
 
-use crate::Platform;
+use crate::{Platform, Stack, Worker};
 
 /// A compute resource kind that receives injected environment variables.
 ///
@@ -78,6 +78,20 @@ impl SecretDelivery {
     pub fn is_native_projection(self) -> bool {
         matches!(self, SecretDelivery::NativeProjection)
     }
+}
+
+/// The Workers of `stack` that load their secrets from the deployment's `secrets` vault. The
+/// vault holds one value per variable name, whatever the variable's targets are.
+pub fn vault_backed_workers(stack: &Stack, platform: Platform) -> Vec<&str> {
+    if SecretDelivery::resolve(platform, ComputeKind::Worker).is_native_projection() {
+        return Vec::new();
+    }
+    stack
+        .resources
+        .iter()
+        .filter(|(_, entry)| entry.config.resource_type() == Worker::RESOURCE_TYPE)
+        .map(|(resource_id, _)| resource_id.as_str())
+        .collect()
 }
 
 #[cfg(test)]

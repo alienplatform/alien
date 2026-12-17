@@ -1,9 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
+use alien_error::AlienError;
+
 use crate::error::Result;
 use crate::{CheckResult, CompileTimeCheck};
 use alien_core::{
-    Container, Daemon, Platform, Stack, StackInputDefaultValue, StackInputDefinition,
+    environment_conflict, is_deployer_secret_input, shared_target, vault_backed_workers, Container,
+    Daemon, ErrorData, Platform, Stack, StackInputDefaultValue, StackInputDefinition,
     StackInputGenerate, StackInputKind, StackInputProvider, StackInputValidation, Worker,
     STACK_INPUT_GENERATE_MAX_LENGTH, STACK_INPUT_GENERATE_MIN_LENGTH,
 };
@@ -76,6 +79,94 @@ impl CompileTimeCheck for StackInputPlatformsCheck {
         }
         Ok(result)
     }
+}
+
+/// New releases must not give one workload two values of an environment variable.
+/// Stacks released before this check keep deploying; there the deployment shows the conflict.
+pub struct StackInputEnvironmentConflictsCheck;
+
+#[async_trait::async_trait]
+impl CompileTimeCheck for StackInputEnvironmentConflictsCheck {
+    fn description(&self) -> &'static str {
+        "Stack inputs must not set one environment variable twice on a workload"
+    }
+
+    fn should_run(&self, stack: &Stack, _platform: Platform) -> bool {
+        !stack.inputs().is_empty()
+    }
+
+    async fn check(&self, stack: &Stack, platform: Platform) -> Result<CheckResult> {
+        let vault_workers = vault_backed_workers(stack, platform);
+        let mappings: Vec<_> = stack
+            .inputs()
+            .iter()
+            .filter(|input| input.applies_to(platform))
+            .flat_map(|input| input.env.iter().map(move |mapping| (input, mapping)))
+            .collect();
+        let mut result = CheckResult::success();
+        for (index, (first, first_mapping)) in mappings.iter().enumerate() {
+            for (second, second_mapping) in &mappings[index + 1..] {
+                if never_apply_together(first, second) {
+                    continue;
+                }
+                // One input has one value, and a value the deployer stores has its own entry.
+                let one_vault_entry = first.id != second.id
+                    && ![first, second].iter().any(|input| only_deployer(input));
+                let Some(shared) = environment_conflict(
+                    first_mapping.delivery(&first.kind),
+                    second_mapping.delivery(&second.kind),
+                    if one_vault_entry { &vault_workers } else { &[] },
+                ) else {
+                    continue;
+                };
+                let conflict = AlienError::new(ErrorData::EnvironmentVariableConflict {
+                    variable: first_mapping.name.clone(),
+                    first: format!("stack input '{}'", first.id),
+                    second: format!("stack input '{}'", second.id),
+                    shared,
+                })
+                .message;
+                // Two optional inputs may be alternatives, of which a deployment answers one, and
+                // separate targets only conflict when no deployer stores the secret.
+                let overlap = shared_target(
+                    &first_mapping.target_resources,
+                    &second_mapping.target_resources,
+                )
+                .is_some();
+                let may_be_stored = [first, second]
+                    .iter()
+                    .any(|input| is_deployer_secret_input(input));
+                if always_has_value(first)
+                    && always_has_value(second)
+                    && (overlap || !may_be_stored)
+                {
+                    result.add_error(conflict);
+                } else {
+                    result.add_warning(format!(
+                        "{conflict}. A deployment that gets both values from Alien is refused or runs without them"
+                    ));
+                }
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn never_apply_together(first: &StackInputDefinition, second: &StackInputDefinition) -> bool {
+    matches!(
+        (&first.when, &second.when),
+        (Some(a), Some(b)) if a.input == b.input && a.equals != b.equals
+    )
+}
+
+/// Whether the input's secret always comes from the deployer's own vault, by the input's id.
+fn only_deployer(input: &StackInputDefinition) -> bool {
+    is_deployer_secret_input(input) && input.provided_by.len() == 1
+}
+
+/// Whether the input has a value on every deployment it applies to.
+fn always_has_value(input: &StackInputDefinition) -> bool {
+    input.required || input.default.is_some() || input.is_generated()
 }
 
 fn validate_input(
@@ -673,6 +764,150 @@ mod tests {
             .errors
             .iter()
             .any(|error| error.contains("targets unknown resource")));
+    }
+
+    fn conflict_stack(inputs: Vec<StackInputDefinition>) -> Stack {
+        let worker = |id: &str| {
+            Worker::new(id.to_string())
+                .code(WorkerCode::Image {
+                    image: "example/worker:latest".to_string(),
+                })
+                .permissions("execution".to_string())
+                .build()
+        };
+        Stack::new("test-stack".to_string())
+            .inputs(inputs)
+            .add(worker("api"), ResourceLifecycle::Live)
+            .add(worker("jobs"), ResourceLifecycle::Live)
+            .build()
+    }
+
+    fn keyed(id: &str, kind: StackInputKind, targets: Option<&[&str]>) -> StackInputDefinition {
+        let mut input = string_input(id);
+        input.kind = kind;
+        input.required = true;
+        input.default = None;
+        input.env[0].name = "API_KEY".to_string();
+        input.env[0].var_type = None;
+        input.env[0].target_resources =
+            targets.map(|targets| targets.iter().map(|t| t.to_string()).collect());
+        input
+    }
+
+    #[tokio::test]
+    async fn one_variable_from_two_inputs_needs_separate_workloads() {
+        let check = |inputs: Vec<StackInputDefinition>, platform| async move {
+            let stack = conflict_stack(inputs);
+            StackInputEnvironmentConflictsCheck
+                .check(&stack, platform)
+                .await
+                .unwrap()
+        };
+        let plain = |id: &str, targets| keyed(id, StackInputKind::String, targets);
+        let secret = |id: &str, targets| keyed(id, StackInputKind::Secret, targets);
+        let api = Some(&["api"][..]);
+        let jobs = Some(&["jobs"][..]);
+
+        let apart = check(vec![plain("one", api), plain("two", jobs)], Platform::Aws).await;
+        assert!(apart.success && apart.warnings.is_empty());
+
+        let shared = check(
+            vec![plain("one", api), plain("two", Some(&["ap*"]))],
+            Platform::Aws,
+        )
+        .await;
+        assert_eq!(
+            shared.errors,
+            ["Environment variable 'API_KEY' is set by both stack input 'one' and stack input 'two' on workload 'api'. Use two variable names, or separate their targets if they overlap"]
+        );
+
+        // Cloud Workers read secrets from one vault by variable name.
+        let developer = |id: &str, targets| {
+            let mut input = secret(id, targets);
+            input.provided_by = vec![StackInputProvider::Developer];
+            input
+        };
+        let vault = vec![developer("one", api), developer("two", jobs)];
+        let aws = check(vault.clone(), Platform::Aws).await;
+        assert_eq!(
+            aws.errors,
+            ["Environment variable 'API_KEY' is set by both stack input 'one' and stack input 'two' on Workers 'api' and 'jobs', which read secrets from one shared vault. Use two variable names, or separate their targets if they overlap"]
+        );
+        assert!(check(vault, Platform::Kubernetes).await.success);
+
+        let deployer = check(vec![secret("one", api), secret("two", jobs)], Platform::Aws).await;
+        assert!(deployer.success && deployer.warnings.is_empty());
+        let shared = check(vec![secret("one", api), secret("two", api)], Platform::Aws).await;
+        assert_eq!(shared.errors.len(), 1);
+
+        let either = |id: &str, targets| {
+            let mut input = secret(id, targets);
+            input.provided_by = vec![StackInputProvider::Developer, StackInputProvider::Deployer];
+            input
+        };
+        let either = check(vec![either("one", api), either("two", jobs)], Platform::Aws).await;
+        assert!(either.success);
+        assert_eq!(either.warnings.len(), 1);
+
+        let mut twice = developer("one", api);
+        let mut second = twice.env[0].clone();
+        second.target_resources = Some(vec!["jobs".to_string()]);
+        twice.env.push(second);
+        assert!(check(vec![twice], Platform::Aws).await.success);
+    }
+
+    #[tokio::test]
+    async fn inputs_a_deployment_never_answers_together_do_not_conflict() {
+        let conditional = |id: &str, equals| {
+            let mut input = keyed(id, StackInputKind::String, None);
+            input.when = Some(alien_core::StackInputCondition {
+                input: "hosted".to_string(),
+                equals,
+            });
+            input
+        };
+        let errors = |inputs: Vec<StackInputDefinition>| async move {
+            StackInputEnvironmentConflictsCheck
+                .check(&conflict_stack(inputs), Platform::Aws)
+                .await
+                .unwrap()
+        };
+        let exclusive = errors(vec![conditional("one", true), conditional("two", false)]).await;
+        assert!(exclusive.success && exclusive.warnings.is_empty());
+        let together = errors(vec![conditional("one", true), conditional("two", true)]).await;
+        assert!(!together.success);
+
+        let mut on_gcp = keyed("two", StackInputKind::String, None);
+        on_gcp.platforms = Some(vec![Platform::Gcp]);
+        let apart = errors(vec![keyed("one", StackInputKind::String, None), on_gcp]).await;
+        assert!(apart.success && apart.warnings.is_empty());
+
+        let mut optional = keyed("two", StackInputKind::String, None);
+        optional.required = false;
+        let alternative = errors(vec![keyed("one", StackInputKind::String, None), optional]).await;
+        assert!(alternative.success, "{:?}", alternative.errors);
+        assert_eq!(alternative.warnings.len(), 1);
+    }
+
+    /// The check runs when a stack is built or released, and never on a stack that was
+    /// already released.
+    #[tokio::test]
+    async fn an_already_released_stack_with_a_conflict_still_deploys() {
+        let stack = conflict_stack(vec![
+            keyed("one", StackInputKind::String, None),
+            keyed("two", StackInputKind::String, None),
+        ]);
+        let registry = crate::PreflightRegistry::with_built_ins();
+        let description = StackInputEnvironmentConflictsCheck.description();
+        let named = |checks: Vec<&dyn CompileTimeCheck>| {
+            checks
+                .iter()
+                .any(|check| check.description() == description)
+        };
+        assert!(named(registry.get_build_time_checks(&stack, Platform::Aws)));
+        assert!(!named(
+            registry.get_compile_time_checks(&stack, Platform::Aws)
+        ));
     }
 
     fn generated_secret(length: u32) -> StackInputDefinition {
