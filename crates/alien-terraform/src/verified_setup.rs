@@ -348,7 +348,7 @@ fn quoted(value: &str) -> String {
 /// prefix it always had. The bucket holds nothing but the record.
 ///
 /// The role name `<id>-management` must fit IAM's 64 characters, so IDs over 53
-/// are refused.
+/// are refused, and must not be the management role `<resource prefix>-management`.
 const AWS_RECORD: &str = r#"
 resource "aws_s3_bucket" "setup_record" {
   count  = local.setup_record_enabled ? 1 : 0
@@ -415,6 +415,10 @@ resource "aws_iam_role" "setup_record" {
     precondition {
       condition     = length(var.setup_reservation_id) <= 53
       error_message = "setup_reservation_id must be at most 53 characters to name its management role: use the deployment ID from the setup page."
+    }
+    precondition {
+      condition     = var.setup_reservation_id != local.resource_prefix
+      error_message = "setup_reservation_id must differ from resource_prefix: both name a management role. Use the deployment ID from the setup page."
     }
   }
 }

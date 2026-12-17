@@ -516,6 +516,17 @@ run "the_longest_id_that_fits_a_role_name_is_accepted" {{
   }}
 }}
 
+run "an_id_equal_to_the_resource_prefix_is_refused" {{
+  command = plan
+  variables {{
+    setup_reservation_id   = "acme-app"
+    enrollment_code        = "{ENROLLMENT_CODE}"
+    setup_record_bucket    = "acme-setup-record"
+    management_external_id = "{EXTERNAL_ID}"
+  }}
+  expect_failures = [aws_iam_role.setup_record]
+}}
+
 run "an_id_too_long_for_a_role_name_is_refused" {{
   command = plan
   variables {{
