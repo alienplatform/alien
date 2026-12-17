@@ -81,7 +81,7 @@ fn host_network() -> Option<DaemonRuntime> {
 
 /// The stack as a setup package is prepared: template preflights, then mutations for a
 /// deployment that does not exist yet.
-async fn prepare(stack: &Stack) -> Stack {
+async fn prepare(stack: &Stack, settings: &StackSettings) -> Stack {
     let runner = PreflightRunner::new();
     runner
         .run_template_preflights(stack, Platform::Aws)
@@ -89,7 +89,7 @@ async fn prepare(stack: &Stack) -> Stack {
         .expect("template preflights pass");
     let config = DeploymentConfig::builder()
         .deployment_name(stack.id().to_string())
-        .stack_settings(StackSettings::default())
+        .stack_settings(settings.clone())
         .management_config(ManagementConfig::Aws(AwsManagementConfig {
             managing_role_arn: String::new(),
         }))
@@ -107,7 +107,7 @@ async fn prepare(stack: &Stack) -> Stack {
         .expect("template mutations apply")
 }
 
-fn cloudformation(source: &Stack, prepared: &Stack) -> Value {
+fn cloudformation(source: &Stack, prepared: &Stack, settings: &StackSettings) -> Value {
     let mut registry = CfRegistry::built_in();
     registry.register(
         ComputeCluster::RESOURCE_TYPE,
@@ -121,7 +121,7 @@ fn cloudformation(source: &Stack, prepared: &Stack) -> Value {
             registry: &registry,
             source_stack: source,
             target: CloudFormationTarget::Aws,
-            stack_settings: StackSettings::default(),
+            stack_settings: settings.clone(),
             setup_target: "aws".to_string(),
             setup_fingerprint: "test".to_string(),
             setup_fingerprint_version: 1,
@@ -154,20 +154,19 @@ const EXPECTED_POLICY: &str = r#"{
 }"#;
 
 /// The Terraform module, and every file of it in one text.
-fn terraform(prepared: &Stack, context: &str) -> (alien_terraform::ModuleFiles, String) {
+fn terraform(
+    prepared: &Stack,
+    settings: &StackSettings,
+    context: &str,
+) -> (alien_terraform::ModuleFiles, String) {
     let mut registry = TfRegistry::built_in();
     registry.register(
         ComputeCluster::RESOURCE_TYPE,
         Platform::Aws,
         ExtensionComputeCluster,
     );
-    let module = render_with_registry(
-        prepared,
-        TerraformTarget::Aws,
-        StackSettings::default(),
-        &registry,
-    )
-    .expect("the Terraform setup module renders");
+    let module = render_with_registry(prepared, TerraformTarget::Aws, settings.clone(), &registry)
+        .expect("the Terraform setup module renders");
     assert_terraform_valid(&module, context);
     let text = module
         .iter()
@@ -200,9 +199,10 @@ fn registration_format(template: &Value) -> u32 {
 #[tokio::test]
 async fn a_host_daemon_stack_gets_one_reader_role_in_both_packages() {
     let source = daemon_stack(host_network());
-    let prepared = prepare(&source).await;
+    let settings = StackSettings::default();
+    let prepared = prepare(&source, &settings).await;
 
-    let template = cloudformation(&source, &prepared);
+    let template = cloudformation(&source, &prepared, &settings);
     let readers: Vec<_> = resources_of(&template, "AWS::IAM::Role")
         .into_iter()
         .filter(|(id, _)| id.ends_with("DaemonSecretsRole"))
@@ -288,7 +288,7 @@ async fn a_host_daemon_stack_gets_one_reader_role_in_both_packages() {
     );
     assert_eq!(registration_format(&template), 4);
 
-    let (files, module) = terraform(&prepared, "host daemon reader");
+    let (files, module) = terraform(&prepared, &settings, "host daemon reader");
     let roles: Vec<_> = resource_attributes(&files, "aws_iam_role")
         .into_iter()
         .filter(|(label, _)| label == "secrets_daemon_secrets")
@@ -327,16 +327,94 @@ async fn a_host_daemon_stack_gets_one_reader_role_in_both_packages() {
 #[tokio::test]
 async fn a_stack_without_a_host_daemon_renders_as_before() {
     let source = daemon_stack(None);
-    let prepared = prepare(&source).await;
+    let settings = StackSettings::default();
+    let prepared = prepare(&source, &settings).await;
     assert!(!prepared
         .resources
         .contains_key(alien_core::SECRETS_VAULT_ID));
-    let template = cloudformation(&source, &prepared);
+    let template = cloudformation(&source, &prepared, &settings);
     assert!(!template.to_string().contains("daemon-secrets"));
     assert_eq!(
         registration_format(&template),
         alien_core::import::CURRENT_SETUP_IMPORT_FORMAT_VERSION
     );
-    let (_, module) = terraform(&prepared, "isolated daemon");
+    let (_, module) = terraform(&prepared, &settings, "isolated daemon");
     assert!(!module.contains("daemon-secrets"), "{module}");
+}
+
+/// Every `Fn::GetAtt` and `Ref` in `value` that names something `template` does not declare.
+/// CloudFormation refuses such a template before it creates anything.
+fn undeclared_references(template: &Value, value: &Value, missing: &mut Vec<String>) {
+    let declared = |name: &str| {
+        name.starts_with("AWS::")
+            || template["Resources"].get(name).is_some()
+            || template["Parameters"].get(name).is_some()
+    };
+    match value {
+        Value::Object(object) => {
+            for (key, inner) in object {
+                let target = match (key.as_str(), inner) {
+                    ("Fn::GetAtt", Value::Array(parts)) => parts.first().and_then(Value::as_str),
+                    ("Fn::GetAtt", Value::String(path)) => path.split('.').next(),
+                    ("Ref", Value::String(name)) => Some(name.as_str()),
+                    _ => None,
+                };
+                if let Some(target) = target.filter(|target| !declared(target)) {
+                    missing.push(format!("{key} {target}"));
+                }
+                undeclared_references(template, inner, missing);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                undeclared_references(template, item, missing);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// An automatic package leaves the compute cluster to the runtime, so the package declares no
+/// node role to point at. The reader trusts the node roles the runtime creates, by name, and
+/// no `Ref` or `Fn::GetAtt` in the CloudFormation template names something it does not declare.
+#[tokio::test]
+async fn an_automatic_package_trusts_the_node_roles_the_runtime_creates() {
+    let source = daemon_stack(host_network());
+    let settings = StackSettings {
+        setup_management: alien_core::SetupManagement::Automatic,
+        ..StackSettings::default()
+    };
+    let prepared = prepare(&source, &settings).await;
+
+    let template = cloudformation(&source, &prepared, &settings);
+    let mut missing = Vec::new();
+    undeclared_references(&template, &template, &mut missing);
+    assert_eq!(missing, Vec::<String>::new(), "{template:#}");
+    let readers: Vec<_> = resources_of(&template, "AWS::IAM::Role")
+        .into_iter()
+        .filter(|(id, _)| id.ends_with("DaemonSecretsRole"))
+        .collect();
+    assert_eq!(readers.len(), 1, "{template:#}");
+    assert_eq!(
+        readers[0].1["Properties"]["AssumeRolePolicyDocument"]["Statement"][0]["Condition"],
+        json!({"ArnEquals": {"aws:PrincipalArn": [
+            {"Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AWS::StackName}-compute-role"},
+            {"Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AWS::StackName}-compute-isolation-v1-role"},
+        ]}}),
+        "{template:#}"
+    );
+
+    let (files, module) = terraform(&prepared, &settings, "automatic host daemon reader");
+    let roles: Vec<_> = resource_attributes(&files, "aws_iam_role")
+        .into_iter()
+        .filter(|(label, _)| label == "secrets_daemon_secrets")
+        .collect();
+    assert_eq!(roles.len(), 1, "{module}");
+    assert_eq!(
+        roles[0].1["assume_role_policy"],
+        EXPECTED_TRUST
+            .replace("-compute-instances", "-compute-role")
+            .replace("-compute-isolation-v1\"", "-compute-isolation-v1-role\""),
+        "{module}"
+    );
 }

@@ -113,7 +113,15 @@ pub(crate) fn compute_node_role_arns(ctx: &EmitContext<'_>) -> Vec<CfExpression>
     let mut role_arns = Vec::new();
     for (id, entry) in ctx.stack.resources() {
         if entry.config.downcast_ref::<ComputeCluster>().is_some() {
-            if let Some(logical_id) = ctx.name_for(id) {
+            // An automatic package leaves the cluster to the runtime, which creates its node
+            // roles under these names.
+            if ctx.stack_settings.setup_management == alien_core::SetupManagement::Automatic {
+                for suffix in ["role", "isolation-v1-role"] {
+                    role_arns.push(CfExpression::sub(format!(
+                        "arn:${{AWS::Partition}}:iam::${{AWS::AccountId}}:role/${{AWS::StackName}}-{id}-{suffix}"
+                    )));
+                }
+            } else if let Some(logical_id) = ctx.name_for(id) {
                 role_arns.push(CfExpression::get_att(
                     format!("{logical_id}InstanceRole"),
                     "Arn",

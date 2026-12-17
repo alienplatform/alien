@@ -160,8 +160,15 @@ pub(crate) fn compute_node_role_arns(ctx: &EmitContext<'_>) -> Vec<Expression> {
             // traversing the compute-cluster IAM resource. The compute role's
             // execute policy may reference this service-account role; a direct
             // traversal here would therefore create a Terraform dependency
-            // cycle between the two roles.
-            for suffix in ["instances", "isolation-v1"] {
+            // cycle between the two roles. An automatic package leaves the
+            // cluster to the runtime, which names its node roles differently.
+            let suffixes =
+                if ctx.stack_settings.setup_management == alien_core::SetupManagement::Automatic {
+                    ["role", "isolation-v1-role"]
+                } else {
+                    ["instances", "isolation-v1"]
+                };
+            for suffix in suffixes {
                 role_arns.push(expr::template(format!(
                     "arn:aws:iam::${{data.aws_caller_identity.current.account_id}}:role/${{local.resource_prefix}}-{}-{suffix}",
                     cluster.id
