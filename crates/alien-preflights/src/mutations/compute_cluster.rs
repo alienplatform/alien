@@ -236,7 +236,7 @@ impl<'a> DeploymentCompute<'a> {
         stack: &Stack,
         config: &DeploymentConfig,
         enabled_gates: &HashSet<String>,
-    ) -> alien_error::Result<BTreeMap<String, String>, alien_core::ErrorData> {
+    ) -> alien_error::Result<BTreeMap<String, ComputePoolSelection>, alien_core::ErrorData> {
         let Some(registered) = self.registered else {
             return Ok(BTreeMap::new());
         };
@@ -257,14 +257,17 @@ impl<'a> DeploymentCompute<'a> {
             .iter()
             .filter_map(|(pool_id, load)| {
                 let selection = requested.and_then(|compute| compute.pools.get(pool_id));
-                let machine = match selection {
-                    Some(selection) => selection.machine()?,
+                let settled = match selection {
+                    Some(selection) => selection.machine().map(|_| selection.clone())?,
                     // The release names the machine, so it is the one before only when installed.
-                    None => cluster_machine(stack.resources.values().map(|e| &e.config), pool_id)
-                        .filter(|machine| {
+                    None => {
+                        let machine =
+                            cluster_machine(stack.resources.values().map(|e| &e.config), pool_id)?;
                         let installed = self.installed.resources.values().map(|s| &s.config);
-                        cluster_machine(installed, pool_id) == Some(machine)
-                    })?,
+                        cluster_group(installed, pool_id)
+                            .and_then(installed_selection)
+                            .filter(|installed| installed.machine() == Some(machine))?
+                    }
                 };
                 let same_workloads = loads_before.get(pool_id).is_some_and(|earlier| {
                     earlier.daemons == load.daemons && earlier.containers == load.containers
@@ -275,10 +278,21 @@ impl<'a> DeploymentCompute<'a> {
                         .containers
                         .iter()
                         .all(|id| size(before, id) == size(requested, id)))
-                .then(|| (pool_id.clone(), machine.to_string()))
+                .then(|| (pool_id.clone(), settled))
             })
             .collect())
     }
+}
+
+/// The pool's capacity group among the clusters in `resources`.
+fn cluster_group<'r>(
+    resources: impl Iterator<Item = &'r Resource>,
+    pool_id: &str,
+) -> Option<&'r CapacityGroup> {
+    resources
+        .filter_map(|resource| resource.downcast_ref::<ComputeCluster>())
+        .flat_map(|cluster| &cluster.capacity_groups)
+        .find(|group| group.group_id == pool_id)
 }
 
 /// The machine the clusters among `resources` name for a pool.
@@ -286,11 +300,7 @@ fn cluster_machine<'r>(
     resources: impl Iterator<Item = &'r Resource>,
     pool_id: &str,
 ) -> Option<&'r str> {
-    resources
-        .filter_map(|resource| resource.downcast_ref::<ComputeCluster>())
-        .flat_map(|cluster| &cluster.capacity_groups)
-        .find(|group| group.group_id == pool_id)
-        .and_then(|group| group.instance_type.as_deref())
+    cluster_group(resources, pool_id)?.instance_type.as_deref()
 }
 
 /// The series each installed Azure pool runs. Automatic selection keeps a pool in it when it
@@ -421,7 +431,7 @@ fn unsettled_daemon_pool(
     unsettled.unwrap_or(true)
 }
 
-/// Pools whose daemon room failure only warns, with the machine each runs today.
+/// Pools whose daemon room failure only warns, with the machine and counts each runs today.
 ///
 /// A pool is settled when its machines run (created in `stack_state`), the deployment asks for
 /// the same machine and count, and every workload the daemon rule counts on it already runs on
@@ -436,7 +446,7 @@ fn settled_daemon_pools(
     stack_state: &StackState,
     config: &DeploymentConfig,
     enabled_gates: &HashSet<String>,
-) -> alien_error::Result<BTreeMap<String, String>, alien_core::ErrorData> {
+) -> alien_error::Result<BTreeMap<String, ComputePoolSelection>, alien_core::ErrorData> {
     let loads = pool_machine_loads(stack, enabled_gates)?;
     let runs_on = |pool_id: &str, id: &String| {
         stack_state.resources.get(id).is_some_and(|state| {
@@ -463,14 +473,17 @@ fn settled_daemon_pools(
                 .filter(move |group| group_was_created(state, &group.group_id))
         })
         .filter_map(|group| {
-            let machine = group.instance_type.as_deref()?;
+            let installed = installed_selection(group)?;
             let unchanged = match chosen.and_then(|settings| settings.pools.get(&group.group_id)) {
                 Some(selection) => {
-                    selection.machine().is_none_or(|chosen| chosen == machine)
+                    selection
+                        .machine()
+                        .is_none_or(|chosen| Some(chosen) == installed.machine())
                         && selection.min_size() == group.min_size
                         && selection.max_size() == group.max_size
                 }
-                None => release_machine(&group.group_id).is_none_or(|chosen| chosen == machine),
+                None => release_machine(&group.group_id)
+                    .is_none_or(|chosen| Some(chosen) == installed.machine()),
             };
             let load = loads.get(&group.group_id)?;
             (unchanged
@@ -479,7 +492,7 @@ fn settled_daemon_pools(
                     .iter()
                     .chain(&load.containers)
                     .all(|id| runs_on(&group.group_id, id)))
-            .then(|| (group.group_id.clone(), machine.to_string()))
+            .then(|| (group.group_id.clone(), installed))
         })
         .collect())
 }
@@ -1504,27 +1517,29 @@ fn installed_pool_selections(
                         && release_group.instance_type.is_some()
                 })
         })
-        .filter_map(|group| {
-            let machine = Some(group.instance_type.clone()?);
-            let selection = if group.min_size == group.max_size {
-                ComputePoolSelection::Fixed {
-                    machines: group.max_size,
-                    machine,
-                    failure_domains: None,
-                    data_disk_gib: None,
-                }
-            } else {
-                ComputePoolSelection::Autoscale {
-                    min: group.min_size,
-                    max: group.max_size,
-                    machine,
-                    failure_domains: None,
-                    data_disk_gib: None,
-                }
-            };
-            Some((group.group_id.clone(), selection))
-        })
+        .filter_map(|group| Some((group.group_id.clone(), installed_selection(group)?)))
         .collect()
+}
+
+/// The machine and counts a capacity group names, as a selection; `None` without a machine.
+fn installed_selection(group: &CapacityGroup) -> Option<ComputePoolSelection> {
+    let machine = Some(group.instance_type.clone()?);
+    Some(if group.min_size == group.max_size {
+        ComputePoolSelection::Fixed {
+            machines: group.max_size,
+            machine,
+            failure_domains: None,
+            data_disk_gib: None,
+        }
+    } else {
+        ComputePoolSelection::Autoscale {
+            min: group.min_size,
+            max: group.max_size,
+            machine,
+            failure_domains: None,
+            data_disk_gib: None,
+        }
+    })
 }
 
 fn group_needs_materialization(

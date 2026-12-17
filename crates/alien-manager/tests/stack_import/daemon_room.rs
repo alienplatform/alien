@@ -1085,6 +1085,77 @@ async fn setup_run_again_without_a_compute_choice_is_accepted_on_a_short_pool() 
     assert_eq!(recorded_machine(&fixture, &id).await, "m7g.xlarge");
 }
 
+/// The release names `machines` x m7g.2xlarge for a 3.5 vCPU agent and nine 1 vCPU worker
+/// replicas. The agent leaves 4.00 vCPU on each machine, so three machines hold the worker and
+/// two do not, though two hold the agent and the worker counted once.
+fn named_fleet(machines: u32) -> Stack {
+    let mut stack = release("3.5");
+    let mut cluster = cluster_with(&[("general", Some("m7g.2xlarge"))]);
+    let group = &mut cluster
+        .downcast_mut::<ComputeCluster>()
+        .unwrap()
+        .capacity_groups[0];
+    group.min_size = machines;
+    group.max_size = machines;
+    stack.resources.get_mut("compute").unwrap().config = cluster;
+    let worker = &mut stack.resources.get_mut("worker").unwrap().config;
+    let worker = worker.downcast_mut::<Container>().unwrap();
+    worker.cpu = ResourceSpec {
+        min: "1".to_string(),
+        desired: "1".to_string(),
+    };
+    worker.replicas = Some(9);
+    stack
+}
+
+/// A pool that runs fine on the machines the release names gets no warning for a release, or a
+/// setup run again, that names fewer of them: they are a change, and the daemon room refuses it.
+#[tokio::test]
+async fn fewer_named_machines_without_room_for_the_daemon_are_refused() {
+    const TOO_SMALL: &str =
+        "Pool 'general' is too small for its containers: 2 x m7g.2xlarge hold 8.00 vCPU";
+    let fixture = fixture(named_fleet(3)).await;
+    let mut request = registration_with(
+        fixture.release_id.clone(),
+        StackSettings::default(),
+        named_fleet(3),
+    )
+    .await;
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::CREATED, "{json:#}");
+    let id = serde_json::from_value::<StackImportResponse>(json)
+        .unwrap()
+        .deployment_id;
+    run(
+        &fixture,
+        &id,
+        named_fleet(3),
+        fixture.release_id.as_deref().unwrap(),
+        DeploymentStatus::Running,
+        ResourceStatus::Running,
+    )
+    .await;
+
+    plan_update(&fixture, &id, named_fleet(3), &request)
+        .await
+        .expect("the installed machines hold the agent and the worker");
+    let error = plan_update(&fixture, &id, named_fleet(2), &request)
+        .await
+        .expect_err("two machines leave too little room next to the agent");
+    assert!(error.contains(TOO_SMALL), "{error}");
+
+    let smaller = publish(&fixture, named_fleet(2)).await;
+    fixture
+        .deployment_store
+        .set_deployment_desired_release(&alien_manager::auth::Subject::system(), &id, &smaller)
+        .await
+        .unwrap();
+    request.release_id = Some(smaller);
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json:#}");
+    assert!(json.to_string().contains(TOO_SMALL), "{json:#}");
+}
+
 /// An empty setup emitter for the cluster, containers and daemons, which the built-in registries
 /// do not register.
 struct ClusterSetup;

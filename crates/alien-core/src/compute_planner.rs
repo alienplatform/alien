@@ -230,11 +230,11 @@ pub struct DaemonRoom {
     /// since it may be off.
     pub enabled_gates: HashSet<String>,
     /// Pools whose machines and counted workloads run today and stay on the pool, with the
-    /// machine each runs. An automatic pick that lands on that machine is not moved to make room
-    /// for the daemons, and a daemon rule failure on it is reported in
-    /// [`ComputePoolPlan::warnings`] instead of `errors`. Any other machine is checked as a
-    /// change.
-    pub settled_pools: HashMap<String, String>,
+    /// machine and machine counts each runs. An automatic pick that lands on that machine is not
+    /// moved to make room for the daemons, and a daemon rule failure on that machine and those
+    /// counts is reported in [`ComputePoolPlan::warnings`] instead of `errors`. Any other machine
+    /// or count is checked as a change.
+    pub settled_pools: HashMap<String, ComputePoolSelection>,
 }
 
 /// [`plan_compute_with_room`] for a caller that knows the deployment's input values and
@@ -467,9 +467,8 @@ pub fn plan_compute_with_gates(
         // machines. A settled pool that moved to make room before picks the same way again,
         // and so keeps the machine it moved to.
         let load = &group.machine_load;
-        let installed_machine = daemon_room
-            .and_then(|daemon_room| daemon_room.settled_pools.get(&pool_id))
-            .map(String::as_str);
+        let settled = daemon_room.and_then(|daemon_room| daemon_room.settled_pools.get(&pool_id));
+        let installed_machine = settled.and_then(ComputePoolSelection::machine);
         if machine_override.is_none()
             && (installed_machine.is_none() || recommended.machine() != installed_machine)
             && recommended
@@ -556,7 +555,11 @@ pub fn plan_compute_with_gates(
             } else if let Err(message) =
                 check_pool_daemon_room(platform, &pool_id, &selected_choice, &group.machine_load)
             {
-                if installed_machine.is_some() && selected_choice.machine() == installed_machine {
+                if settled.is_some_and(|settled| {
+                    settled.machine() == selected_choice.machine()
+                        && settled.min_size() == selected_choice.min_size()
+                        && settled.max_size() == selected_choice.max_size()
+                }) {
                     warnings.push(message);
                 } else {
                     errors.push(message);
@@ -3800,16 +3803,21 @@ mod tests {
         );
     }
 
-    /// A settled pool only warns about daemon room on the machine it runs, and keeps refusing
-    /// what the fleet and one-replica checks refuse. Any other machine is a change.
+    /// A settled pool only warns about daemon room on the machine and counts it runs, and keeps
+    /// refusing what the fleet and one-replica checks refuse. Any other machine or count is a
+    /// change.
     #[test]
     fn a_settled_pool_warns_about_daemon_room_and_still_refuses_a_fleet_too_small() {
-        let plan_on = |installed: &str, stack: &Stack, pool: serde_json::Value| {
+        let plan_on = |installed: serde_json::Value, stack: &Stack, pool: serde_json::Value| {
             let settings: ComputeSettings =
                 serde_json::from_value(serde_json::json!({ "pools": { "general": pool } }))
                     .unwrap();
             let daemon_room = DaemonRoom {
-                settled_pools: [("general".to_string(), installed.to_string())].into(),
+                settled_pools: [(
+                    "general".to_string(),
+                    serde_json::from_value(installed).unwrap(),
+                )]
+                .into(),
                 ..Default::default()
             };
             plan_compute_with_gates(
@@ -3826,7 +3834,8 @@ mod tests {
             .find(|pool| pool.pool_id == "general")
             .unwrap()
         };
-        let plan = |stack: &Stack, pool: serde_json::Value| plan_on("m7i.xlarge", stack, pool);
+        let plan =
+            |stack: &Stack, pool: serde_json::Value| plan_on(fixed(2, "m7i.xlarge"), stack, pool);
         let stack = daemon_fit_stack(vec![
             daemon("agent", "2", "1Gi"),
             container("api", "2", "2Gi", 1),
@@ -3836,7 +3845,13 @@ mod tests {
         assert_eq!(pool.warnings.len(), 1, "{:?}", pool.warnings);
         assert!(pool.warnings[0].starts_with("Pool 'general' needs 4.00 vCPU"));
 
-        let pool = plan_on("m7i.2xlarge", &stack, fixed(2, "m7i.xlarge"));
+        let pool = plan_on(fixed(2, "m7i.2xlarge"), &stack, fixed(2, "m7i.xlarge"));
+        assert_eq!(pool.warnings, Vec::<String>::new());
+        assert_eq!(pool.errors.len(), 1, "{:?}", pool.errors);
+        assert!(pool.errors[0].starts_with("Pool 'general' needs 4.00 vCPU"));
+
+        // Fewer machines of the same type is a change too.
+        let pool = plan_on(fixed(3, "m7i.xlarge"), &stack, fixed(2, "m7i.xlarge"));
         assert_eq!(pool.warnings, Vec::<String>::new());
         assert_eq!(pool.errors.len(), 1, "{:?}", pool.errors);
         assert!(pool.errors[0].starts_with("Pool 'general' needs 4.00 vCPU"));
