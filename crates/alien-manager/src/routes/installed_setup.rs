@@ -511,6 +511,7 @@ async fn prepare_target(
                 alien_preflights::mutations::remote_stack_management::management_identity_installed(
                     &stack_state,
                 ),
+            deployment: None,
             predates_daemon_secrets_reader: false,
         },
         &settings,

@@ -49,6 +49,7 @@ use alien_core::{
 };
 use alien_error::{AlienError, Context, IntoAlienError};
 use alien_preflights::compatibility::PermissionProfilesUnchangedCheck;
+use alien_preflights::mutations::{DeploymentCompute, RegisteredCompute};
 
 use super::{auth, AppState};
 use crate::auth::{verified_setup::VerifiedSetupImport, Role, Scope, Subject};
@@ -775,11 +776,14 @@ async fn stack_import_as(
         req.platform,
     );
 
-    let prepared_stack =
-        match prepare_import_stack(source_stack.clone(), &req, &req.stack_settings).await {
-            Ok(stack) => stack,
-            Err(e) => return e.into_response(),
-        };
+    let installed = existing_deployment
+        .as_ref()
+        .filter(|existing| !is_pending_setup_reservation(existing, &release.id));
+    let prepared_stack = match prepare_registered_stack(source_stack.clone(), &req, installed).await
+    {
+        Ok(stack) => stack,
+        Err(e) => return e.into_response(),
+    };
 
     if let Err(error) = migrate_legacy_remote_bindings_handoff(&mut req, &prepared_stack) {
         return error.into_response();
@@ -2765,10 +2769,55 @@ fn changed_stack_settings(
     Ok(changed)
 }
 
+/// [`prepare_import_stack`] for the deployment being registered, on machines with room for its
+/// daemons, judged by what the deployment has installed and by the deployer's answers.
+///
+/// A new install, or a changed choice, without that room is refused here: the first deployment
+/// of an imported setup does not run those preflights.
+async fn prepare_registered_stack(
+    source_stack: Stack,
+    req: &StackImportRequest,
+    existing: Option<&DeploymentRecord>,
+) -> crate::error::Result<Stack> {
+    let nothing_installed = StackState::new(req.platform);
+    let deployment = DeploymentCompute {
+        installed: existing
+            .and_then(|existing| existing.stack_state.as_ref())
+            .unwrap_or(&nothing_installed),
+        input_values: &req.input_values,
+        // With no prepared stack there are no workloads to compare, so no pool is exempt;
+        // reimport refuses such a record anyway.
+        registered: existing.and_then(|existing| {
+            Some(RegisteredCompute {
+                compute: existing
+                    .stack_settings
+                    .as_ref()
+                    .and_then(|settings| settings.compute.as_ref()),
+                input_values: &existing.input_values,
+                prepared: existing
+                    .runtime_metadata
+                    .as_ref()?
+                    .prepared_stack
+                    .as_ref()?,
+            })
+        }),
+    };
+    prepare_import_stack_for(source_stack, req, &req.stack_settings, Some(deployment)).await
+}
+
 async fn prepare_import_stack(
     source_stack: Stack,
     req: &StackImportRequest,
     stack_settings: &StackSettings,
+) -> crate::error::Result<Stack> {
+    prepare_import_stack_for(source_stack, req, stack_settings, None).await
+}
+
+async fn prepare_import_stack_for(
+    source_stack: Stack,
+    req: &StackImportRequest,
+    stack_settings: &StackSettings,
+    deployment: Option<DeploymentCompute<'_>>,
 ) -> crate::error::Result<Stack> {
     let imported_quota_activation = req
         .resources
@@ -2786,6 +2835,7 @@ async fn prepare_import_stack(
             imported_management_identity: req.resources.iter().any(|resource| {
                 resource.resource_type == alien_core::RemoteStackManagement::RESOURCE_TYPE
             }),
+            deployment,
             predates_daemon_secrets_reader: req.setup_import_format_version
                 < alien_core::import::DAEMON_SECRETS_READER_SETUP_IMPORT_FORMAT_VERSION
                 && !req
@@ -2865,6 +2915,8 @@ pub(super) struct PrepareSetupStack<'a> {
     pub imported_quota_activation: bool,
     /// The setup delivered the management identity (`RemoteStackManagement`).
     pub imported_management_identity: bool,
+    /// The deployment whose pools need room for their daemons, when one is being registered.
+    pub deployment: Option<DeploymentCompute<'a>>,
     /// The setup predates the secrets vault that carries the host daemons' secret reader
     /// (`DAEMON_SECRETS_READER_SETUP_IMPORT_FORMAT_VERSION`) and delivered no secrets vault.
     pub predates_daemon_secrets_reader: bool,
@@ -2968,7 +3020,7 @@ pub(super) async fn prepare_setup_stack(
 
     let quota_activation_declared = source_stack.resources.contains_key("enable-cloud-quotas");
     let mut prepared = runner
-        .apply_mutations(source_stack, &stack_state, &config)
+        .apply_mutations_for(source_stack, &stack_state, &config, req.deployment)
         .await
         .map_err(|err| {
             AlienError::new(ErrorData::BadRequest {

@@ -333,6 +333,14 @@ pub trait StackMutation: Send + Sync {
         stack_state: &StackState,
         config: &DeploymentConfig,
     ) -> Result<Stack>;
+
+    /// This mutation for a deployment whose compute is known, when that changes what it does.
+    fn for_deployment<'a>(
+        &self,
+        _deployment: mutations::DeploymentCompute<'a>,
+    ) -> Option<Box<dyn StackMutation + 'a>> {
+        None
+    }
 }
 
 /// Registry of all available checks and mutations

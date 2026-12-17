@@ -3309,7 +3309,7 @@ fn variables_body(
             blocks.push(nested(bool_variable_block(
                 "select_zones_for_machines",
                 "For new installs. When true, new subnets use only availability zones that offer \
-                 every machine type the deployment selected, and the plan fails when fewer than \
+                 every machine type the deployment names, and the plan fails when fewer than \
                  availability_zones zones do, also on an install created without it. Subnets that \
                  already exist never move. Needs ec2:DescribeInstanceTypeOfferings.",
                 Some(false),
@@ -6681,7 +6681,7 @@ fn readme_network_inputs(
     selects_zones_for_machines: bool,
 ) -> String {
     let machine_zones = if selects_zones_for_machines {
-        "\n- `select_zones_for_machines`: used with `create-new`. Set it to `true` for a new install, so its subnets use only zones that offer the selected machine types. The identity running Terraform then needs `ec2:DescribeInstanceTypeOfferings`."
+        "\n- `select_zones_for_machines`: used with `create-new`. Set it to `true` for a new install, so its subnets use only zones that offer the machine types it names. A pool that picks its machine automatically adds no constraint. The identity running Terraform then needs `ec2:DescribeInstanceTypeOfferings`."
     } else {
         ""
     };

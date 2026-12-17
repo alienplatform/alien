@@ -789,10 +789,10 @@ pub(crate) fn selects_zones_for_machines(
 /// The zones new subnets use, as `local.<label>_zones`.
 ///
 /// With `var.select_zones_for_machines` (set by setup for new installs), only zones that offer
-/// every machine type the deployment selected, in the region's zone order. Otherwise the
-/// region's zones, unchanged. A pool's machine comes from the deployment settings when the pool
-/// is listed there, else from the stack's capacity group; a pool with neither has its machine
-/// chosen at deploy time and constrains nothing here.
+/// every machine type the deployment names, in the region's zone order. Otherwise the region's
+/// zones, unchanged. A pool's machine comes from the deployment settings when the pool is listed
+/// there, else from the stack's capacity group; an automatic pool has its machine chosen at
+/// registration and constrains nothing here.
 fn zone_selection(ctx: &EmitContext<'_>, label: &str) -> TfFragment {
     let mut fragment = TfFragment::default();
     let enabled = "var.select_zones_for_machines && var.network_mode == \"create-new\"";
@@ -868,6 +868,10 @@ fn filter_block(body: impl IntoIterator<Item = Structure>) -> hcl::Block {
 
 /// Machine types the stack's capacity groups name, by pool. Names that could not be a machine
 /// type are left out rather than written into the module.
+///
+/// A pool the module's settings list without a machine is automatic: preparing this module put
+/// a machine in its capacity group, but registration picks the one the install runs, which can be
+/// bigger.
 fn declared_machines(ctx: &EmitContext<'_>) -> std::collections::BTreeMap<String, String> {
     let plain = |value: &str| {
         !value.is_empty()
@@ -879,6 +883,13 @@ fn declared_machines(ctx: &EmitContext<'_>) -> std::collections::BTreeMap<String
         .resources()
         .filter_map(|(_, entry)| entry.config.downcast_ref::<ComputeCluster>())
         .flat_map(|cluster| &cluster.capacity_groups)
+        .filter(|group| {
+            ctx.stack_settings
+                .compute
+                .as_ref()
+                .and_then(|compute| compute.pools.get(&group.group_id))
+                .is_none_or(|selection| selection.machine().is_some())
+        })
         .filter_map(|group| {
             let machine = group.instance_type.as_deref()?;
             (plain(&group.group_id) && plain(machine))

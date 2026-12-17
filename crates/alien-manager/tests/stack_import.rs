@@ -5187,6 +5187,9 @@ mod reservation;
 #[path = "stack_import/hook_panics.rs"]
 mod hook_panics;
 
+#[path = "stack_import/daemon_room.rs"]
+mod daemon_room;
+
 #[tokio::test]
 async fn import_preserves_answers_controlled_by_group_inputs() {
     for (required, enabled) in [(false, true), (true, true), (false, false), (true, false)] {

@@ -18,8 +18,9 @@ use alien_cloudformation::{
 };
 use alien_core::{
     import::EmitContext, CapacityGroup, CapacityGroupScalePolicy, ComputeChoiceRange,
-    ComputeCluster, ComputePoolSelection, ComputeSettings, Network, NetworkSettings, Platform,
-    ResourceLifecycle, Result, Stack, StackSettings, Storage, Worker, WorkerCode,
+    ComputeCluster, ComputePoolSelection, ComputeSettings, Container, ContainerCode, Daemon,
+    DaemonCode, Network, NetworkSettings, Platform, ResourceLifecycle, ResourceSpec, Result, Stack,
+    StackSettings, Storage, Worker, WorkerCode,
 };
 use serde_json::{json, Value};
 
@@ -422,4 +423,105 @@ fn machine_override_without_a_machine_list_still_converts_to_a_verified_intent()
     );
     alien_cloudformation::add_verified_setup_intent(&mut template)
         .expect("the verified intent accepts the machine override");
+}
+
+/// Installs choose a pool's machine by parameter, and CloudFormation refuses a stack update whose
+/// parameter value is not in `AllowedValues`. A machine too small for the daemons next to a
+/// container replica stays listed, because an install may run on it; registration refuses it for
+/// a new install.
+#[test]
+fn the_machine_list_keeps_a_machine_without_daemon_room() {
+    let spec = |value: &str| ResourceSpec {
+        min: value.to_string(),
+        desired: value.to_string(),
+    };
+    let mut worker = Container::new("worker".to_string())
+        .cluster("compute".to_string())
+        .code(ContainerCode::Image {
+            image: "example.com/worker:1".to_string(),
+        })
+        .cpu(spec("2"))
+        .memory(spec("2Gi"))
+        .permissions("execution".to_string())
+        .build();
+    worker.replicas = Some(1);
+    let agent = Daemon::new("agent".to_string())
+        .cluster("compute".to_string())
+        .code(DaemonCode::Image {
+            image: "example.com/agent:1".to_string(),
+        })
+        .cpu(spec("2"))
+        .memory(spec("1Gi"))
+        .permissions("execution".to_string())
+        .build();
+    let stack = Stack::new("short-pool".to_string())
+        .add(
+            ComputeCluster::new("compute".to_string())
+                .capacity_group(group(
+                    "general",
+                    CapacityGroupScalePolicy::Fixed {
+                        machines: range(1, 3, 2),
+                    },
+                ))
+                .build(),
+            ResourceLifecycle::Frozen,
+        )
+        .add(worker, ResourceLifecycle::Live)
+        .add(agent, ResourceLifecycle::Live)
+        .build();
+    let settings = StackSettings {
+        compute: Some(ComputeSettings {
+            containers: Default::default(),
+            pools: [(
+                "general".to_string(),
+                ComputePoolSelection::Fixed {
+                    machines: 2,
+                    machine: None,
+                    failure_domains: None,
+                    data_disk_gib: None,
+                },
+            )]
+            .into(),
+        }),
+        ..StackSettings::default()
+    };
+    let mut registry = CfRegistry::built_in();
+    for resource_type in [
+        ComputeCluster::RESOURCE_TYPE,
+        Container::RESOURCE_TYPE,
+        Daemon::RESOURCE_TYPE,
+    ] {
+        registry.register(resource_type, Platform::Aws, ComputeClusterEmitter);
+    }
+    let template = generate_cloudformation_template(
+        &stack,
+        CloudFormationOptions {
+            pins: alien_core::SetupPins::compiled_in(),
+            registry: &registry,
+            source_stack: &stack,
+            target: CloudFormationTarget::Aws,
+            stack_settings: settings,
+            setup_target: "aws".to_string(),
+            setup_fingerprint: "test".to_string(),
+            setup_fingerprint_version: 1,
+            registration: RegistrationMode::CustomResource {
+                lambda_arn: "arn:aws:lambda:us-east-1:123456789012:function:register".to_string(),
+                callback_url: None,
+            },
+            description: None,
+            management_trust: Default::default(),
+        },
+    )
+    .expect("template should render");
+    let allowed = template.parameters["ComputeGeneralMachine"]
+        .allowed_values
+        .as_ref()
+        .expect("the machine list is closed here");
+    for machine in ["m7g.xlarge", "m7g.2xlarge", ""] {
+        assert!(
+            allowed.contains(&CfExpression::from(machine)),
+            "{machine:?} is missing from {allowed:?}"
+        );
+    }
+    assert!(!allowed.contains(&CfExpression::from("m7g.large")));
 }

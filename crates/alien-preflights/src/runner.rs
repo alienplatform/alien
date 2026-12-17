@@ -1,4 +1,5 @@
 use crate::error::{ErrorData, Result};
+use crate::mutations::DeploymentCompute;
 use crate::{CheckResult, ClusterCloud, CompileTimeCheck, PreflightRegistry, PreflightSummary};
 use alien_core::{DeploymentConfig, Platform, Stack, StackState};
 use alien_error::{AlienError, Context, ContextError};
@@ -486,6 +487,19 @@ impl PreflightRunner {
         stack_state: &StackState,
         config: &DeploymentConfig,
     ) -> Result<Stack> {
+        self.apply_mutations_for(stack, stack_state, config, None)
+            .await
+    }
+
+    /// [`Self::apply_mutations`] for `deployment`, whose pools need room for their daemons.
+    /// Without one the stack is a template for deployments not known yet.
+    pub async fn apply_mutations_for(
+        &self,
+        stack: Stack,
+        stack_state: &StackState,
+        config: &DeploymentConfig,
+        deployment: Option<DeploymentCompute<'_>>,
+    ) -> Result<Stack> {
         info!(
             "Applying stack mutations for platform {:?}",
             stack_state.platform
@@ -501,6 +515,9 @@ impl PreflightRunner {
         let config = &effective_config;
 
         for mutation in self.registry.get_all_mutations() {
+            let for_deployment =
+                deployment.and_then(|deployment| mutation.for_deployment(deployment));
+            let mutation = for_deployment.as_deref().unwrap_or(mutation);
             if !mutation.should_run(&current_stack, stack_state, config) {
                 continue;
             }
@@ -813,7 +830,11 @@ impl PreflightRunner {
             .await?;
         let config = chosen_config.as_ref().unwrap_or(config);
         let uses_extensions = uses_extension_features(&stack);
-        let mutated_stack = match self.apply_mutations(stack, stack_state, config).await {
+        let deployment = DeploymentCompute::of(stack_state, config);
+        let mutated_stack = match self
+            .apply_mutations_for(stack, stack_state, config, Some(deployment))
+            .await
+        {
             Ok(mutated_stack) => mutated_stack,
             // An extension the compile checks refused can make a mutation fail on it too; the
             // refusal is what the developer has to fix, so it is reported first.
