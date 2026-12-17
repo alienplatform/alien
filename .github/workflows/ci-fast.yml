@@ -552,6 +552,15 @@ jobs:
           sudo ip addr add 10.244.7.9/32 dev lo
           cargo nextest run --locked -p alien-egress-gateway --features local --test links --run-ignored all --no-tests=fail
 
+      - name: Local Postgres recovery tests
+        if: needs.changes.outputs.rust_mode != 'affected' || needs.changes.outputs.rust_core == 'true'
+        env:
+          ALIEN_PGVECTOR_RELEASES_URL: https://releases.alien.dev/pgvector
+        run: |
+          cargo nextest run --locked -p alien-local --test postgres_integration \
+            --run-ignored only --no-tests=fail \
+            --filter-expr 'test(=local_postgres_binding_connects_and_round_trips) | test(=local_postgres_recovers_a_surviving_server_after_manager_crash)'
+
       - name: Local Redis integration tests
         if: needs.changes.outputs.rust_mode != 'affected' || needs.changes.outputs.rust_core == 'true'
         # Runs the pinned Valkey image through the runner's Docker engine: start, password,
