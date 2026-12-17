@@ -191,17 +191,17 @@ pub struct DeploymentCompute<'a> {
     pub installed: &'a StackState,
     /// The deployer's answers.
     pub input_values: &'a HashMap<String, serde_json::Value>,
-    /// What the deployment has when its setup registers again, else `None`.
+    /// What the deployment has when its setup registers again, else `None` (also when its
+    /// record has no prepared stack).
     pub registered: Option<RegisteredCompute<'a>>,
 }
 
-/// The compute choices and answers an earlier registration of a setup left, and the stack the
-/// deployment last recorded as prepared.
+/// The compute choices and answers an earlier registration of a setup left.
 #[derive(Clone, Copy)]
 pub struct RegisteredCompute<'a> {
     pub compute: Option<&'a ComputeSettings>,
     pub input_values: &'a HashMap<String, serde_json::Value>,
-    /// The workloads each pool held when the deployment was last prepared.
+    /// The stack the deployment last prepared; its pools' workloads are the ones before.
     pub prepared: &'a Stack,
 }
 

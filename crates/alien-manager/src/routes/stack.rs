@@ -2785,6 +2785,8 @@ async fn prepare_registered_stack(
             .and_then(|existing| existing.stack_state.as_ref())
             .unwrap_or(&nothing_installed),
         input_values: &req.input_values,
+        // With no prepared stack there are no workloads to compare, so no pool is exempt;
+        // reimport refuses such a record anyway.
         registered: existing.and_then(|existing| {
             Some(RegisteredCompute {
                 compute: existing
