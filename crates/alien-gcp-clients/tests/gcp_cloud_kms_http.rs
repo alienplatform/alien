@@ -15,6 +15,7 @@ async fn a_failed_encrypt_never_records_the_plaintext() {
             region: "us-central1".into(),
             credentials: GcpCredentials::AccessToken {
                 token: "test-token".into(),
+                quota_project_id: None,
             },
             service_overrides: Some(ServiceOverrides {
                 endpoints: HashMap::from([("cloudkms".into(), server.base_url())]),
@@ -60,6 +61,7 @@ async fn an_unparsable_decrypt_answer_never_records_the_plaintext() {
             region: "us-central1".into(),
             credentials: GcpCredentials::AccessToken {
                 token: "test-token".into(),
+                quota_project_id: None,
             },
             service_overrides: Some(ServiceOverrides {
                 endpoints: HashMap::from([("cloudkms".into(), server.base_url())]),

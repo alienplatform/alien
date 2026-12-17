@@ -713,6 +713,7 @@ fn a_gcp_remote_sandbox_response_carries_the_agent_platform_tag_and_both_names()
             region: "us-central1".to_string(),
             credentials: alien_core::GcpCredentials::AccessToken {
                 token: "token".to_string(),
+                quota_project_id: None,
             },
             service_overrides: None,
             project_number: None,
@@ -1227,6 +1228,7 @@ fn response_contract_constructs_only_materialized_provider_credentials() {
             region: "us-central1".to_string(),
             credentials: GcpCredentials::AccessToken {
                 token: "token".to_string(),
+                quota_project_id: None,
             },
             service_overrides: None,
             project_number: Some("123".to_string()),

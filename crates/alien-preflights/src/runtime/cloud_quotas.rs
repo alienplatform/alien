@@ -754,6 +754,7 @@ mod tests {
             region: "us-central1".into(),
             credentials: alien_core::GcpCredentials::AccessToken {
                 token: "test-token".into(),
+                quota_project_id: None,
             },
             service_overrides: Some(alien_core::GcpServiceOverrides {
                 endpoints: ["compute", "cloudquotas", "iam", "serviceusage"]

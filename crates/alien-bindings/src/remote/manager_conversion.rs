@@ -81,7 +81,10 @@ impl ResolvedRemoteBinding {
                     client_config: Box::new(alien_core::GcpClientConfig {
                         project_id: client_config.project_id,
                         region: client_config.region,
-                        credentials: alien_core::GcpCredentials::AccessToken { token },
+                        credentials: alien_core::GcpCredentials::AccessToken {
+                            token,
+                            quota_project_id: None,
+                        },
                         service_overrides: None,
                         project_number: client_config.project_number,
                     }),
@@ -132,7 +135,10 @@ impl ResolvedRemoteBinding {
                     client_config: Box::new(alien_core::GcpClientConfig {
                         project_id: client_config.project_id,
                         region: client_config.region,
-                        credentials: alien_core::GcpCredentials::AccessToken { token },
+                        credentials: alien_core::GcpCredentials::AccessToken {
+                            token,
+                            quota_project_id: None,
+                        },
                         service_overrides: None,
                         project_number: client_config.project_number,
                     }),
@@ -208,7 +214,10 @@ impl ResolvedRemoteBinding {
                     client_config: Box::new(alien_core::GcpClientConfig {
                         project_id: client_config.project_id,
                         region: client_config.region,
-                        credentials: alien_core::GcpCredentials::AccessToken { token },
+                        credentials: alien_core::GcpCredentials::AccessToken {
+                            token,
+                            quota_project_id: None,
+                        },
                         service_overrides: None,
                         project_number: client_config.project_number,
                     }),
@@ -282,7 +291,10 @@ impl ResolvedRemoteBinding {
                     client_config: Box::new(alien_core::GcpClientConfig {
                         project_id: client_config.project_id,
                         region: client_config.region,
-                        credentials: alien_core::GcpCredentials::AccessToken { token },
+                        credentials: alien_core::GcpCredentials::AccessToken {
+                            token,
+                            quota_project_id: None,
+                        },
                         service_overrides: None,
                         project_number: client_config.project_number,
                     }),
@@ -366,7 +378,10 @@ impl ResolvedRemoteBinding {
                     client_config: Box::new(alien_core::GcpClientConfig {
                         project_id: client_config.project_id,
                         region: client_config.region,
-                        credentials: alien_core::GcpCredentials::AccessToken { token },
+                        credentials: alien_core::GcpCredentials::AccessToken {
+                            token,
+                            quota_project_id: None,
+                        },
                         service_overrides: None,
                         project_number: client_config.project_number,
                     }),
@@ -540,7 +555,10 @@ impl ResolvedRemoteBinding {
                     client_config: Box::new(alien_core::GcpClientConfig {
                         project_id: client_config.project_id,
                         region: client_config.region,
-                        credentials: alien_core::GcpCredentials::AccessToken { token },
+                        credentials: alien_core::GcpCredentials::AccessToken {
+                            token,
+                            quota_project_id: None,
+                        },
                         service_overrides: None,
                         project_number: None,
                     }),

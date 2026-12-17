@@ -61,6 +61,11 @@ pub trait GcpClientConfigExt {
     /// Get the endpoint for a specific service, with override support (returns Option)
     fn get_service_endpoint_option(&self, service_name: &str) -> Option<&str>;
 
+    /// The project to send as `x-goog-user-project`: only a user's OAuth access token carries
+    /// one. Impersonated, federated, metadata and key-based identities never do, since they
+    /// may lack `serviceusage.services.use` on the target project.
+    fn quota_project_id(&self) -> Option<String>;
+
     /// Get bearer token for the given audience
     async fn get_bearer_token(&self, audience: &str) -> Result<String>;
 
@@ -151,6 +156,7 @@ impl GcpClientConfigExt for GcpClientConfig {
             (
                 GcpCredentials::AccessToken {
                     token: token.clone(),
+                    quota_project_id: None,
                 },
                 project_id.clone(),
                 region.clone(),
@@ -313,10 +319,22 @@ impl GcpClientConfigExt for GcpClientConfig {
         })
     }
 
+    /// The project to send as `x-goog-user-project`: only a user's OAuth access token carries
+    /// one. Impersonated, federated, metadata and key-based identities never do, since they
+    /// may lack `serviceusage.services.use` on the target project.
+    fn quota_project_id(&self) -> Option<String> {
+        match &self.credentials {
+            GcpCredentials::AccessToken {
+                quota_project_id, ..
+            } => quota_project_id.clone(),
+            _ => None,
+        }
+    }
+
     /// Generates a bearer token for GCP API authentication
     async fn get_bearer_token(&self, _audience: &str) -> Result<String> {
         match &self.credentials {
-            GcpCredentials::AccessToken { token } => Ok(token.clone()),
+            GcpCredentials::AccessToken { token, .. } => Ok(token.clone()),
             GcpCredentials::Federated { .. } => federation::exchange(self, &Client::new())
                 .await
                 .map(|minted| minted.token),
@@ -1107,6 +1125,7 @@ impl GcpClientConfigExt for GcpClientConfig {
             region: "us-central1".to_string(),
             credentials: GcpCredentials::AccessToken {
                 token: "mock-access-token-12345".to_string(),
+                quota_project_id: None,
             },
             service_overrides: None,
             project_number: None,

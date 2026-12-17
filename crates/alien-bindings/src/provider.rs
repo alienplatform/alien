@@ -2779,6 +2779,7 @@ mod tests {
                     region: "us-central1".into(),
                     credentials: alien_core::GcpCredentials::AccessToken {
                         token: "test-token".into(),
+                        quota_project_id: None,
                     },
                     service_overrides: None,
                     project_number: None,
@@ -2816,6 +2817,7 @@ mod tests {
                 region: "us-central1".into(),
                 credentials: alien_core::GcpCredentials::AccessToken {
                     token: "test-token".into(),
+                    quota_project_id: None,
                 },
                 service_overrides: None,
                 project_number: None,
@@ -2938,6 +2940,7 @@ mod tests {
                     region: "us-central1".into(),
                     credentials: alien_core::GcpCredentials::AccessToken {
                         token: "test-token".into(),
+                        quota_project_id: None,
                     },
                     service_overrides: None,
                 })),

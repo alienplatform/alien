@@ -102,6 +102,7 @@ impl GcpConfig {
         if let Some(token) = &self.access_token {
             return Some(alien_core::GcpCredentials::AccessToken {
                 token: token.clone(),
+                quota_project_id: None,
             });
         }
         self.credentials_json
@@ -758,7 +759,7 @@ mod tests {
         ])
         .unwrap();
         match config.credentials() {
-            Some(GcpCredentials::AccessToken { token }) => assert_eq!(token, "ya29.token"),
+            Some(GcpCredentials::AccessToken { token, .. }) => assert_eq!(token, "ya29.token"),
             other => panic!("expected the access token, got {other:?}"),
         }
     }

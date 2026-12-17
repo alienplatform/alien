@@ -6077,6 +6077,7 @@ mod tests {
             project_number: None,
             credentials: alien_core::GcpCredentials::AccessToken {
                 token: "synthetic-token".to_string(),
+                quota_project_id: None,
             },
             service_overrides: Some(alien_core::GcpServiceOverrides {
                 endpoints: HashMap::from([("iamcredentials".to_string(), server.base_url())]),

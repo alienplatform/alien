@@ -158,6 +158,7 @@ async fn public_private() {
                 .unwrap()
                 .trim()
                 .into(),
+            quota_project_id: None,
         },
     };
     let private = Storage::new("assets".into()).versioning(true).build();

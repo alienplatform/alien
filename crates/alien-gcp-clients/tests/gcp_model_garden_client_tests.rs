@@ -13,6 +13,7 @@ fn client(server: &MockServer) -> ModelGardenClient {
             region: "us-central1".to_string(),
             credentials: GcpCredentials::AccessToken {
                 token: "test-token".to_string(),
+                quota_project_id: None,
             },
             service_overrides: Some(ServiceOverrides {
                 endpoints: HashMap::from([("aiplatform".to_string(), server.base_url())]),

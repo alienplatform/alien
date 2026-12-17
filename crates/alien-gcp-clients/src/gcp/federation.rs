@@ -165,6 +165,7 @@ pub(crate) async fn exchange(
         service_overrides: config.service_overrides.clone(),
         credentials: GcpCredentials::AccessToken {
             token: sts.access_token,
+            quota_project_id: None,
         },
     };
     let minted = IamClient::new(http.clone(), target)
