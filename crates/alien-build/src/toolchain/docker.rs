@@ -6,6 +6,7 @@ use alien_core::AlienEvent;
 use alien_error::{AlienError, Context, IntoAlienError};
 use async_trait::async_trait;
 use flate2::{write::GzEncoder, Compression};
+use fs2::FileExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -14,7 +15,10 @@ use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::Duration;
 use tokio::process::Command;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tracing::info;
 
 /// Docker toolchain implementation using Docker buildx for multi-architecture builds.
@@ -36,6 +40,73 @@ pub struct DockerToolchain {
 
 struct BuildxBuilder {
     name: String,
+}
+
+static BUILDX_BUILDER_LOCKS: OnceLock<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>> =
+    OnceLock::new();
+
+fn buildx_builder_lock(builder_name: &str) -> Arc<AsyncMutex<()>> {
+    let map = BUILDX_BUILDER_LOCKS.get_or_init(Default::default);
+    let mut guard = map.lock().expect("buildx builder lock map poisoned");
+    guard.entry(builder_name.to_string()).or_default().clone()
+}
+
+/// Exclusive per-builder setup lock across both tasks in one process and
+/// concurrent processes sharing a host cache directory.
+///
+/// Field drop order matters: `_file` releases the cross-process file lock
+/// before `_in_process` wakes the next waiter in this process.
+struct BuildxBuilderSetupGuard {
+    _file: File,
+    _in_process: OwnedMutexGuard<()>,
+}
+
+async fn lock_buildx_builder_setup(builder_name: &str) -> Result<BuildxBuilderSetupGuard> {
+    let in_process = buildx_builder_lock(builder_name).lock_owned().await;
+    let error = || {
+        DockerToolchain::docker_build_error(format!(
+            "Failed to acquire the buildx builder setup lock for '{builder_name}'"
+        ))
+    };
+    let lock_dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("alien")
+        .join("buildx-builder-locks");
+    let lock_path = lock_dir.join(format!(
+        "{:x}.lock",
+        Sha256::digest(builder_name.as_bytes())
+    ));
+    tokio::fs::create_dir_all(&lock_dir)
+        .await
+        .into_alien_error()
+        .context(error())?;
+    let file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .await
+        .into_alien_error()
+        .context(error())?
+        .into_std()
+        .await;
+    loop {
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => {
+                return Ok(BuildxBuilderSetupGuard {
+                    _file: file,
+                    _in_process: in_process,
+                });
+            }
+            // Contention is an asynchronous wait, so cancellation cannot strand a blocking
+            // worker and prevent the CLI's Tokio runtime from shutting down.
+            Err(err) if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(source) => return Err(source).into_alien_error().context(error()),
+        }
+    }
 }
 
 impl DockerToolchain {
@@ -212,7 +283,7 @@ impl DockerToolchain {
         Ok(())
     }
 
-    async fn create_builder(builder_name: &str, endpoint: &str) -> Result<()> {
+    async fn create_builder_instance(builder_name: &str, endpoint: &str) -> Result<()> {
         let mut command = Command::new("docker");
         command.args([
             "buildx",
@@ -239,7 +310,12 @@ impl DockerToolchain {
                 String::from_utf8_lossy(&output.stderr).trim()
             ))));
         }
+        Ok(())
+    }
 
+    #[cfg(test)]
+    async fn create_builder(builder_name: &str, endpoint: &str) -> Result<()> {
+        Self::create_builder_instance(builder_name, endpoint).await?;
         Self::bootstrap_builder(builder_name).await
     }
 
@@ -325,6 +401,7 @@ impl DockerToolchain {
         })?;
 
         if Self::driver_supports_oci_export(driver) {
+            let _guard = lock_buildx_builder_setup(name).await?;
             Self::bootstrap_builder(name).await?;
             return Ok(BuildxBuilder {
                 name: name.to_string(),
@@ -375,6 +452,7 @@ impl DockerToolchain {
         }
         let digest = format!("{:x}", scope.finalize());
         let name = format!("alien-cache-v1-{}", &digest[..16]);
+        let _guard = lock_buildx_builder_setup(&name).await?;
         let existing = Command::new("docker")
             .args(["buildx", "inspect", &name])
             .output()
@@ -384,9 +462,10 @@ impl DockerToolchain {
                 "Could not inspect the cached builder",
             ))?;
         if !existing.status.success() {
-            if let Err(error) = Self::create_builder(&name, endpoint).await {
-                // Another process can create the same daemon-scoped builder first.
-                // Never remove it: concurrent builds may already be using it.
+            if let Err(error) = Self::create_builder_instance(&name, endpoint).await {
+                // Another host without a shared cache directory can create the same
+                // daemon-scoped builder first. Never remove it: concurrent builds may
+                // already be using it.
                 let raced = Command::new("docker")
                     .args(["buildx", "inspect", &name])
                     .output()

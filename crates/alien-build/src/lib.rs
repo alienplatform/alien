@@ -86,30 +86,41 @@ struct CargoMetadataNode {
     dependencies: Vec<String>,
 }
 
-/// Dedupe key for identifying containers that can share the same binary build.
-/// Containers with the same (src, toolchain_type, binary_name) produce identical binaries.
+/// Dedupe key for identifying workloads (workers or containers) that can share
+/// the same binary or image build.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DedupeKey {
     src: String,
-    toolchain_type: ToolchainType,
-    binary_name: String,
-    /// The `USER` the image is built with (see [`kubernetes_image_user`]). Containers that get
+    toolchain: ToolchainKey,
+    /// The `USER` the image is built with (see [`kubernetes_image_user`]). Workloads that get
     /// different users never share an image.
     image_user: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum ToolchainType {
-    Rust,
-    TypeScript,
-    Python,
-    Docker,
+enum ToolchainKey {
+    Rust {
+        binary_name: String,
+    },
+    TypeScript {
+        binary_name: String,
+    },
+    Python {
+        python_version: Option<String>,
+        package: Option<String>,
+        command: Vec<String>,
+    },
+    Docker {
+        dockerfile: String,
+        target: Option<String>,
+        build_args: Vec<(String, String)>,
+    },
 }
 
 impl DedupeKey {
-    /// The key a container builds under: containers whose images get different users (restricted
+    /// The key a workload builds under: workloads whose images get different users (restricted
     /// profile, explicit `runAsUser`, opt-out) never share an image.
-    fn for_container(
+    fn for_workload(
         src: &str,
         toolchain: &ToolchainConfig,
         settings: &BuildSettings,
@@ -125,15 +136,17 @@ impl DedupeKey {
         match toolchain {
             ToolchainConfig::Rust { binary_name } => Self {
                 src: src.to_string(),
-                toolchain_type: ToolchainType::Rust,
-                binary_name: binary_name.clone(),
+                toolchain: ToolchainKey::Rust {
+                    binary_name: binary_name.clone(),
+                },
                 image_user: None,
             },
             ToolchainConfig::TypeScript { binary_name } => Self {
                 src: src.to_string(),
-                toolchain_type: ToolchainType::TypeScript,
+                toolchain: ToolchainKey::TypeScript {
+                    binary_name: binary_name.clone().unwrap_or_else(|| "default".to_string()),
+                },
                 image_user: None,
-                binary_name: binary_name.clone().unwrap_or_else(|| "default".to_string()),
             },
             ToolchainConfig::Python {
                 python_version,
@@ -141,23 +154,35 @@ impl DedupeKey {
                 command,
             } => Self {
                 src: src.to_string(),
-                toolchain_type: ToolchainType::Python,
+                toolchain: ToolchainKey::Python {
+                    python_version: python_version.clone(),
+                    package: package.clone(),
+                    command: command.clone(),
+                },
                 image_user: None,
-                binary_name: format!(
-                    "{}\0{}\0{}",
-                    python_version.as_deref().unwrap_or_default(),
-                    package.as_deref().unwrap_or_default(),
-                    command.join("\0")
-                ),
             },
-            ToolchainConfig::Docker { dockerfile, .. } => Self {
-                src: src.to_string(),
-                toolchain_type: ToolchainType::Docker,
-                image_user: None,
-                binary_name: dockerfile
-                    .clone()
-                    .unwrap_or_else(|| "Dockerfile".to_string()),
-            },
+            ToolchainConfig::Docker {
+                dockerfile,
+                build_args,
+                target,
+            } => {
+                let mut sorted_build_args: Vec<(String, String)> = build_args
+                    .as_ref()
+                    .map(|args| args.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                    .unwrap_or_default();
+                sorted_build_args.sort();
+                Self {
+                    src: src.to_string(),
+                    toolchain: ToolchainKey::Docker {
+                        dockerfile: dockerfile
+                            .clone()
+                            .unwrap_or_else(|| "Dockerfile".to_string()),
+                        target: target.clone(),
+                        build_args: sorted_build_args,
+                    },
+                    image_user: None,
+                }
+            }
         }
     }
 }
@@ -437,17 +462,46 @@ pub async fn build_stack(mut stack: Stack, settings: &BuildSettings) -> Result<S
         }
     }
 
-    // Build all functions in parallel with fail-fast behavior
+    // Build all workers in parallel with fail-fast behavior.
+    // Deduplicate workers that produce the same image (same src, toolchain inputs, and image user).
     if !functions_to_build.is_empty() {
         // Get targets for this build
         let build_targets = settings.get_targets();
 
+        let mut dedupe_groups: HashMap<DedupeKey, Vec<(String, Worker)>> = HashMap::new();
+        for (resource_id, func, src, toolchain) in functions_to_build {
+            let dedupe_key =
+                DedupeKey::for_workload(&src, &toolchain, settings, func.security.as_ref());
+            dedupe_groups
+                .entry(dedupe_key)
+                .or_default()
+                .push((resource_id, func));
+        }
+        // Sort each group so the representative worker (and artifact directory prefix)
+        // is deterministic across runs and across multi-runner partial builds.
+        for group in dedupe_groups.values_mut() {
+            group.sort_by(|(a, _), (b, _)| a.cmp(b));
+        }
+
+        let unique_builds = dedupe_groups.len();
+        let total_workers = dedupe_groups.values().map(|v| v.len()).sum::<usize>();
+
         info!(
-            "Building {} functions for {} target(s): {:?}",
-            functions_to_build.len(),
+            "Building {} workers ({} unique builds) for {} target(s): {:?}",
+            total_workers,
+            unique_builds,
             build_targets.len(),
             build_targets
         );
+
+        if unique_builds < total_workers {
+            info!(
+                "Deduplication: {} workers share builds, will build {} unique artifacts instead of {}",
+                total_workers - unique_builds,
+                unique_builds,
+                total_workers
+            );
+        }
 
         // Get current event bus to propagate to spawned tasks
         let current_bus = alien_core::EventBus::current();
@@ -455,10 +509,16 @@ pub async fn build_stack(mut stack: Stack, settings: &BuildSettings) -> Result<S
         // Create cancellation token for fail-fast behavior
         let cancel_token = tokio_util::sync::CancellationToken::new();
 
-        let build_tasks: Vec<_> = functions_to_build
+        let build_tasks: Vec<_> = dedupe_groups
             .into_iter()
-            .map(|(resource_id, func, src, toolchain)| {
-                let func_id = func.id.clone();
+            .map(|(dedupe_key, workers_group)| {
+                let (_representative_resource_id, representative_worker) =
+                    workers_group.first().unwrap();
+                let func_id = representative_worker.id.clone();
+                let (src, toolchain) = match &representative_worker.code {
+                    WorkerCode::Source { src, toolchain } => (src.clone(), toolchain.clone()),
+                    _ => unreachable!("We only collected Source workers"),
+                };
                 let stack_id = stack_id.clone();
                 let settings = settings.clone();
                 let output_dir = output_dir.clone();
@@ -471,13 +531,23 @@ pub async fn build_stack(mut stack: Stack, settings: &BuildSettings) -> Result<S
 
                     // Define the actual work function
                     let build_work = async move {
-                        info!("Starting parallel build for resource: {}", func_id);
+                        let related_resources: Vec<String> =
+                            workers_group.iter().map(|(_, w)| w.id.clone()).collect();
+
+                        if workers_group.len() > 1 {
+                            info!(
+                                "Building shared image for {} workers: {:?}",
+                                workers_group.len(),
+                                related_resources
+                            );
+                        } else {
+                            info!("Starting parallel build for resource: {}", func_id);
+                        }
 
                         // Check if we're already cancelled
                         if cancel_token.is_cancelled() {
                             return (
-                                resource_id.clone(),
-                                func,
+                                workers_group,
                                 Err(AlienError::new(ErrorData::BuildCanceled {
                                     resource_name: func_id.clone(),
                                 })),
@@ -494,8 +564,8 @@ pub async fn build_stack(mut stack: Stack, settings: &BuildSettings) -> Result<S
                                 &settings,
                                 &output_dir,
                                 toolchain::WorkloadKind::Worker,
-                                &[],
-                                kubernetes_image_user(&settings, func.security.as_ref()),
+                                &related_resources,
+                                dedupe_key.image_user,
                             ) => result,
                             _ = cancel_token.cancelled() => {
                                 info!("Build for worker '{}' was cancelled", func_id);
@@ -507,17 +577,25 @@ pub async fn build_stack(mut stack: Stack, settings: &BuildSettings) -> Result<S
 
                         match &result {
                             Ok(image_uri) => {
-                                info!(
-                                    "Successfully built OCI image for resource '{}' to: {}",
-                                    func_id, image_uri
-                                );
+                                if workers_group.len() > 1 {
+                                    info!(
+                                        "Successfully built shared OCI image for {} workers to: {}",
+                                        workers_group.len(),
+                                        image_uri
+                                    );
+                                } else {
+                                    info!(
+                                        "Successfully built OCI image for resource '{}' to: {}",
+                                        func_id, image_uri
+                                    );
+                                }
                             }
                             Err(e) => {
                                 info!("Failed to build worker '{}': {}", func_id, e);
                             }
                         }
 
-                        (resource_id, func, result)
+                        (workers_group, result)
                     };
 
                     // CRITICAL: Run with event bus context to ensure events propagate properly
@@ -536,7 +614,7 @@ pub async fn build_stack(mut stack: Stack, settings: &BuildSettings) -> Result<S
             .collect();
 
         // Wait for first failure or all completions (fail-fast)
-        let mut build_results = Vec::new(); // Now stores (resource_id, updated_func)
+        let mut build_results = Vec::new(); // Stores (resource_id, updated_func)
         let mut completed_tasks = 0;
 
         // Use futures::future::select_all to get results as they complete
@@ -548,17 +626,20 @@ pub async fn build_stack(mut stack: Stack, settings: &BuildSettings) -> Result<S
             remaining_tasks = rest;
 
             match result {
-                Ok((resource_id, func, build_result)) => {
+                Ok((workers_group, build_result)) => {
                     match build_result {
                         Ok(image_uri) => {
-                            // Success - update the function
-                            let mut updated_func = func;
-                            if let WorkerCode::Source { toolchain, .. } = &updated_func.code {
-                                updated_func.runtime_identity_exchange =
-                                    worker_runtime_exchanges_identity(toolchain, settings);
+                            for (resource_id, func) in workers_group {
+                                let mut updated_func = func;
+                                if let WorkerCode::Source { toolchain, .. } = &updated_func.code {
+                                    updated_func.runtime_identity_exchange =
+                                        worker_runtime_exchanges_identity(toolchain, settings);
+                                }
+                                updated_func.code = WorkerCode::Image {
+                                    image: image_uri.clone(),
+                                };
+                                build_results.push((resource_id, updated_func));
                             }
-                            updated_func.code = WorkerCode::Image { image: image_uri };
-                            build_results.push((resource_id, updated_func));
                             completed_tasks += 1;
                         }
                         Err(e) => {
@@ -607,8 +688,8 @@ pub async fn build_stack(mut stack: Stack, settings: &BuildSettings) -> Result<S
         }
 
         info!(
-            "Completed parallel building of {} functions",
-            completed_tasks
+            "Completed parallel building of {} unique builds for {} workers",
+            completed_tasks, total_workers
         );
     }
 
@@ -980,19 +1061,22 @@ pub async fn build_stack(mut stack: Stack, settings: &BuildSettings) -> Result<S
 
         let build_targets = container_settings.get_targets();
 
-        // Group containers by dedupe key (src, toolchain_type, binary_name)
+        // Group containers by dedupe key (src, toolchain inputs, image user)
         let mut dedupe_groups: HashMap<DedupeKey, Vec<(String, Container)>> = HashMap::new();
         for (resource_id, container, src, toolchain) in containers_to_build {
-            let dedupe_key = DedupeKey::for_container(
+            let dedupe_key = DedupeKey::for_workload(
                 &src,
                 &toolchain,
                 &container_settings,
                 container.security.as_ref(),
             );
             dedupe_groups
-                .entry(dedupe_key.clone())
+                .entry(dedupe_key)
                 .or_default()
                 .push((resource_id, container));
+        }
+        for group in dedupe_groups.values_mut() {
+            group.sort_by(|(a, _), (b, _)| a.cmp(b));
         }
 
         let unique_builds = dedupe_groups.len();
@@ -6209,7 +6293,7 @@ mod tests {
             profile: alien_core::ContainerSecurityProfile::Restricted,
             ..opted_out.clone()
         };
-        let key = |security| DedupeKey::for_container("src", &toolchain, &kubernetes, security);
+        let key = |security| DedupeKey::for_workload("src", &toolchain, &kubernetes, security);
         let restricted = key(Some(&plain_restricted));
         assert_eq!(restricted, key(Some(&plain_restricted)));
         assert_ne!(restricted, key(Some(&opted_out)));
@@ -6218,6 +6302,228 @@ mod tests {
         assert_ne!(restricted, key(Some(&explicit)));
         assert_eq!(key(Some(&opted_out)), key(Some(&explicit)));
         assert_eq!(key(None), key(Some(&opted_out)));
+    }
+
+    #[test]
+    fn docker_dedupe_key_distinguishes_dockerfile_target_and_build_args() {
+        let settings = BuildSettings {
+            output_directory: String::new(),
+            platform: PlatformBuildSettings::Local {},
+            targets: None,
+            cache_url: None,
+            override_base_image: None,
+            debug_mode: false,
+            rebuild: false,
+            pull_base_images: false,
+            require_pinned_base_images: false,
+        };
+        let key = |toolchain: ToolchainConfig| {
+            DedupeKey::for_workload("src", &toolchain, &settings, None)
+        };
+
+        let default_df = key(ToolchainConfig::Docker {
+            dockerfile: None,
+            build_args: None,
+            target: None,
+        });
+        let explicit_df = key(ToolchainConfig::Docker {
+            dockerfile: Some("Dockerfile".to_string()),
+            build_args: Some(HashMap::new()),
+            target: None,
+        });
+        assert_eq!(default_df, explicit_df);
+
+        let worker_df = key(ToolchainConfig::Docker {
+            dockerfile: Some("Dockerfile.worker".to_string()),
+            build_args: None,
+            target: None,
+        });
+        assert_ne!(default_df, worker_df);
+
+        let target_a = key(ToolchainConfig::Docker {
+            dockerfile: Some("Dockerfile.worker".to_string()),
+            build_args: None,
+            target: Some("stage-a".to_string()),
+        });
+        let target_b = key(ToolchainConfig::Docker {
+            dockerfile: Some("Dockerfile.worker".to_string()),
+            build_args: None,
+            target: Some("stage-b".to_string()),
+        });
+        assert_ne!(worker_df, target_a);
+        assert_ne!(target_a, target_b);
+
+        let args_1 = key(ToolchainConfig::Docker {
+            dockerfile: Some("Dockerfile.worker".to_string()),
+            build_args: Some(HashMap::from([
+                ("A".to_string(), "1".to_string()),
+                ("B".to_string(), "2".to_string()),
+            ])),
+            target: Some("stage-a".to_string()),
+        });
+        let args_1_reordered = key(ToolchainConfig::Docker {
+            dockerfile: Some("Dockerfile.worker".to_string()),
+            build_args: Some(HashMap::from([
+                ("B".to_string(), "2".to_string()),
+                ("A".to_string(), "1".to_string()),
+            ])),
+            target: Some("stage-a".to_string()),
+        });
+        let args_2 = key(ToolchainConfig::Docker {
+            dockerfile: Some("Dockerfile.worker".to_string()),
+            build_args: Some(HashMap::from([
+                ("A".to_string(), "1".to_string()),
+                ("B".to_string(), "3".to_string()),
+            ])),
+            target: Some("stage-a".to_string()),
+        });
+        assert_eq!(args_1, args_1_reordered);
+        assert_ne!(target_a, args_1);
+        assert_ne!(args_1, args_2);
+    }
+
+    #[tokio::test]
+    async fn build_stack_deduplicates_identical_docker_workers() {
+        if !docker_available() {
+            eprintln!(
+                "Skipping build_stack_deduplicates_identical_docker_workers: docker not available"
+            );
+            return;
+        }
+
+        let src = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("app-a"), b"worker-a").unwrap();
+        std::fs::write(src.path().join("app-b"), b"worker-b").unwrap();
+        std::fs::write(
+            src.path().join("Dockerfile.worker"),
+            "FROM scratch AS stage-a\nARG MODE=default\nCOPY app-a /app\nCMD [\"/app\"]\n\
+             FROM scratch AS stage-b\nCOPY app-b /app\nCMD [\"/app\"]\n",
+        )
+        .unwrap();
+
+        let src_str = src.path().to_string_lossy().into_owned();
+        let make_worker = |id: &str, target: &str, build_args: Option<HashMap<String, String>>| {
+            Worker::new(id.to_string())
+                .permissions(id.to_string())
+                .code(WorkerCode::Source {
+                    src: src_str.clone(),
+                    toolchain: ToolchainConfig::Docker {
+                        dockerfile: Some("Dockerfile.worker".to_string()),
+                        build_args,
+                        target: Some(target.to_string()),
+                    },
+                })
+                .build()
+        };
+
+        // Add shared workers in non-alphabetical order to also prove deterministic representative selection.
+        let mut stack = Stack::new("worker-dedupe".to_string())
+            .add(
+                make_worker("closer", "stage-a", None),
+                alien_core::ResourceLifecycle::Live,
+            )
+            .add(
+                make_worker("alerts", "stage-a", None),
+                alien_core::ResourceLifecycle::Live,
+            )
+            .add(
+                make_worker("batches", "stage-a", None),
+                alien_core::ResourceLifecycle::Live,
+            )
+            .add(
+                make_worker("distinct-target", "stage-b", None),
+                alien_core::ResourceLifecycle::Live,
+            )
+            .add(
+                make_worker(
+                    "distinct-arg",
+                    "stage-a",
+                    Some(HashMap::from([("MODE".to_string(), "custom".to_string())])),
+                ),
+                alien_core::ResourceLifecycle::Live,
+            )
+            .build();
+        for id in [
+            "closer",
+            "alerts",
+            "batches",
+            "distinct-target",
+            "distinct-arg",
+        ] {
+            stack.permissions.profiles.insert(
+                id.to_string(),
+                alien_core::permissions::PermissionProfile::new(),
+            );
+        }
+
+        let settings = BuildSettings {
+            output_directory: output.path().to_string_lossy().into_owned(),
+            platform: PlatformBuildSettings::Local {},
+            targets: Some(vec![BinaryTarget::linux_container_target()]),
+            cache_url: None,
+            override_base_image: None,
+            debug_mode: false,
+            rebuild: false,
+            pull_base_images: false,
+            require_pinned_base_images: false,
+        };
+
+        let built = build_stack(stack, &settings)
+            .await
+            .expect("stack build should succeed");
+
+        let images: HashMap<String, String> = built
+            .resources()
+            .filter_map(|(id, entry)| {
+                entry
+                    .config
+                    .downcast_ref::<Worker>()
+                    .and_then(|worker| match &worker.code {
+                        WorkerCode::Image { image } => Some((id.clone(), image.clone())),
+                        WorkerCode::Source { .. } => None,
+                    })
+            })
+            .collect();
+
+        assert_eq!(images.len(), 5);
+        let shared = &images["alerts"];
+        assert_eq!(&images["batches"], shared);
+        assert_eq!(&images["closer"], shared);
+        assert!(
+            Path::new(shared)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("alerts-"),
+            "representative should be deterministic (alerts-*), got {shared}"
+        );
+        assert_ne!(&images["distinct-target"], shared);
+        assert_ne!(&images["distinct-arg"], shared);
+        assert_ne!(&images["distinct-target"], &images["distinct-arg"]);
+
+        // Only 3 image directories should be materialized on disk (not 5).
+        let build_dirs: Vec<_> = std::fs::read_dir(output.path().join("build/local"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_dir())
+            .collect();
+        assert_eq!(
+            build_dirs.len(),
+            3,
+            "expected 3 artifact dirs, got {build_dirs:?}"
+        );
+
+        // Push target collection groups the 3 shared workers into a single push.
+        let push_targets = collect_push_targets(&built).unwrap();
+        assert_eq!(push_targets.len(), 3);
+        let shared_push = push_targets
+            .iter()
+            .find(|target| target.local_image_dir == Path::new(shared))
+            .expect("shared worker push target");
+        let mut shared_names = shared_push.resource_names.clone();
+        shared_names.sort();
+        assert_eq!(shared_names, vec!["alerts", "batches", "closer"]);
     }
 
     #[test]
