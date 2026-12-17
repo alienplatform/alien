@@ -52,6 +52,45 @@ pub struct ManagerContext {
     /// the user's identity — user OAuth tokens don't carry that themselves.
     /// `None` in single-tenant modes (dev, standalone).
     pub workspace: Option<String>,
+    /// The project's other managers on the resolved platform. Empty when the platform reports none.
+    pub other_managers: Vec<OtherManager>,
+}
+
+/// A manager of the project besides the one the platform resolves to.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OtherManager {
+    pub manager_name: String,
+    pub manager_url: String,
+}
+
+#[cfg(feature = "platform")]
+impl ManagerContext {
+    /// The same caller's connection to `other`, with the project's repository there.
+    pub async fn connect_other(
+        &self,
+        other: &OtherManager,
+        project_id: &str,
+        platform: &str,
+    ) -> Result<ManagerContext> {
+        let manager_url = normalize_base_url(&other.manager_url);
+        let repository_name =
+            create_or_get_artifact_repo(&self.http_client, &manager_url, project_id, platform)
+                .await?;
+        Ok(ManagerContext {
+            client: ServerSdkClient::new_with_client(&manager_url, self.http_client.clone()),
+            manager_url,
+            manager_name: Some(other.manager_name.clone()),
+            manager_is_system: None,
+            manager_cloud: None,
+            http_client: self.http_client.clone(),
+            auth_token: self.auth_token.clone(),
+            repository_name: Some(repository_name),
+            repository_uri: None,
+            workspace: self.workspace.clone(),
+            other_managers: Vec::new(),
+        })
+    }
 }
 
 #[cfg(feature = "platform")]
@@ -505,6 +544,7 @@ impl ExecutionMode {
             repository_name: None,
             repository_uri: None,
             workspace: Some(workspace.to_string()),
+            other_managers: Vec::new(),
         })
     }
 
@@ -563,6 +603,7 @@ impl ExecutionMode {
                     repository_name: None, // Resolved at push time via manager's /v1/build-config
                     repository_uri: Some(manager_url),
                     workspace: None,
+                    other_managers: Vec::new(),
                 })
             }
             Self::Dev { port } => {
@@ -581,6 +622,7 @@ impl ExecutionMode {
                     repository_name: Some("artifacts/default".to_string()),
                     repository_uri: Some(manager_url),
                     workspace: None,
+                    other_managers: Vec::new(),
                 })
             }
             #[cfg(feature = "platform")]
@@ -745,6 +787,7 @@ impl ExecutionMode {
                     repository_name: repo_name,
                     repository_uri: None,
                     workspace: workspace_query,
+                    other_managers: resolved.other_managers,
                 })
             }
         }
@@ -899,6 +942,8 @@ struct ResolveResponse {
     #[serde(default)]
     manager_cloud: Option<String>,
     project_id: String,
+    #[serde(default)]
+    other_managers: Vec<OtherManager>,
 }
 
 /// How long a manager that answers 503 is waited for before the command fails.

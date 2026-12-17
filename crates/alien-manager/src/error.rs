@@ -623,6 +623,21 @@ pub enum ErrorData {
     )]
     ValueExportFailed { reason: String },
 
+    /// A deployment's release has an image this manager's registry does not hold.
+    #[error(
+        code = "RELEASE_IMAGE_NOT_IN_REGISTRY",
+        message = "Release '{release_id}' can't run on this instance: the image of '{resource_id}' is not in its registry. Create a new release with `alien release` to push it here.",
+        retryable = "false",
+        internal = "false",
+        http_status_code = 409
+    )]
+    ReleaseImageNotInRegistry {
+        /// The release being deployed.
+        release_id: String,
+        /// The resource whose image is missing.
+        resource_id: String,
+    },
+
     /// Internal server error
     #[error(
         code = "INTERNAL_ERROR",

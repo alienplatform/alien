@@ -1384,7 +1384,7 @@ fn repository_path_under_prefix(image: &str, prefix: &str) -> Option<String> {
     }
 }
 
-fn image_repository_path(image: &str) -> Option<String> {
+pub(crate) fn image_repository_path(image: &str) -> Option<String> {
     let without_scheme = alien_core::image_rewrite::strip_url_scheme(image);
     let (_host, path) = without_scheme.split_once('/')?;
     let path_without_digest = path.split_once('@').map_or(path, |(path, _)| path);
