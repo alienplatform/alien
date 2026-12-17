@@ -828,9 +828,16 @@ pub fn generate_cloudformation_template_with_profile(
         deployer_secrets_vault_binding.as_ref(),
     )?;
 
+    let setup_import_format_version =
+        if alien_core::setup_has_daemon_secrets_reader(stack, options.target.is_kubernetes()) {
+            alien_core::import::DAEMON_SECRETS_READER_SETUP_IMPORT_FORMAT_VERSION
+        } else {
+            CURRENT_SETUP_IMPORT_FORMAT_VERSION
+        };
     if let Some(service_token) = options.registration.service_token(&mut template)? {
         add_custom_resource(
             &mut template,
+            setup_import_format_version,
             service_token.clone(),
             management_config.clone(),
             stack_settings.clone(),
@@ -855,6 +862,7 @@ pub fn generate_cloudformation_template_with_profile(
     if options.registration.emits_outputs() {
         add_outputs(
             &mut template,
+            setup_import_format_version,
             management_config,
             stack_settings,
             &options,
@@ -3650,6 +3658,7 @@ fn is_iam_role_arn(arn: &str) -> bool {
 
 fn add_custom_resource(
     template: &mut CfTemplate,
+    setup_import_format_version: u32,
     service_token: CfExpression,
     management_config: Option<CfExpression>,
     stack_settings: CfExpression,
@@ -3709,7 +3718,7 @@ fn add_custom_resource(
         "Platform".to_string() => CfExpression::from(options.target.deployment_platform().as_str()),
         "Region".to_string() => CfExpression::ref_("AWS::Region"),
         "SetupTarget".to_string() => CfExpression::from(options.setup_target.clone()),
-        "SetupImportFormatVersion".to_string() => CfExpression::from(CURRENT_SETUP_IMPORT_FORMAT_VERSION),
+        "SetupImportFormatVersion".to_string() => CfExpression::from(setup_import_format_version),
         "SetupFingerprint".to_string() => CfExpression::from(options.setup_fingerprint.clone()),
         "SetupFingerprintVersion".to_string() => CfExpression::from(options.setup_fingerprint_version),
         "StackSettings".to_string() => stack_settings,
@@ -3808,6 +3817,7 @@ fn add_setup_started_resource(
 
 fn add_outputs(
     template: &mut CfTemplate,
+    setup_import_format_version: u32,
     management_config: Option<CfExpression>,
     stack_settings: CfExpression,
     options: &CloudFormationOptions<'_>,
@@ -3871,7 +3881,7 @@ fn add_outputs(
         OUTPUT_SETUP_IMPORT_FORMAT_VERSION.to_string(),
         output(
             "Setup registration payload format version.",
-            CfExpression::from(CURRENT_SETUP_IMPORT_FORMAT_VERSION),
+            CfExpression::from(setup_import_format_version),
         ),
     );
     template.outputs.insert(

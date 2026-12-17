@@ -99,6 +99,7 @@ fn registration_request() -> PrepareSetupStack<'static> {
         management_config: None,
         imported_quota_activation: false,
         imported_management_identity: false,
+        predates_daemon_secrets_reader: false,
     }
 }
 

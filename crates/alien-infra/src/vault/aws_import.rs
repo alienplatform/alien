@@ -26,6 +26,7 @@ impl ResourceImporter for AwsVaultImporter {
             account_id: Some(data.account_id),
             region: Some(data.region),
             vault_prefix: Some(data.parameter_prefix),
+            daemon_secrets_role_arn: data.daemon_secrets_role_arn,
             permissions_revision: None,
             _internal_stay_count: None,
         };
