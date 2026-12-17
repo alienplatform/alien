@@ -431,7 +431,8 @@ fn unsettled_daemon_pool(
     unsettled.unwrap_or(true)
 }
 
-/// Pools whose daemon room failure only warns, with the machine and counts each runs today.
+/// Pools that keep the machine they run today, with that machine and its counts. A daemon room
+/// failure on one only warns when the plan keeps the counts too.
 ///
 /// A pool is settled when its machines run (created in `stack_state`), the deployment asks for
 /// the same machine and count, and every workload the daemon rule counts on it already runs on

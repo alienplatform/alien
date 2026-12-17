@@ -230,10 +230,11 @@ pub struct DaemonRoom {
     /// since it may be off.
     pub enabled_gates: HashSet<String>,
     /// Pools whose machines and counted workloads run today and stay on the pool, with the
-    /// machine and machine counts each runs. An automatic pick that lands on that machine is not
-    /// moved to make room for the daemons, and a daemon rule failure on that machine and those
-    /// counts is reported in [`ComputePoolPlan::warnings`] instead of `errors`. Any other machine
-    /// or count is checked as a change.
+    /// machine and machine counts each keeps (what it runs, or the choice a setup registers
+    /// again). An automatic pick that lands on that machine is not moved to make room for the
+    /// daemons, and a daemon rule failure on that machine and those counts is reported in
+    /// [`ComputePoolPlan::warnings`] instead of `errors`. Any other machine or count is checked
+    /// as a change.
     pub settled_pools: HashMap<String, ComputePoolSelection>,
 }
 

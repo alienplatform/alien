@@ -1087,7 +1087,8 @@ async fn setup_run_again_without_a_compute_choice_is_accepted_on_a_short_pool() 
 
 /// The release names `machines` x m7g.2xlarge for a 3.5 vCPU agent and nine 1 vCPU worker
 /// replicas. The agent leaves 4.00 vCPU on each machine, so three machines hold the worker and
-/// two do not, though two hold the agent and the worker counted once.
+/// two do not. Two machines pass the fleet check, which counts the agent once, so only the
+/// daemon room check refuses them.
 fn named_fleet(machines: u32) -> Stack {
     let mut stack = release("3.5");
     let mut cluster = cluster_with(&[("general", Some("m7g.2xlarge"))]);
@@ -1108,8 +1109,8 @@ fn named_fleet(machines: u32) -> Stack {
     stack
 }
 
-/// A pool that runs fine on the machines the release names gets no warning for a release, or a
-/// setup run again, that names fewer of them: they are a change, and the daemon room refuses it.
+/// A release, or a setup run again, that names fewer of the machines a pool runs on is a change:
+/// the daemon room refuses it instead of warning.
 #[tokio::test]
 async fn fewer_named_machines_without_room_for_the_daemon_are_refused() {
     const TOO_SMALL: &str =
