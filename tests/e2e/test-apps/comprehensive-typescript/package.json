@@ -12,7 +12,7 @@
     "@alienplatform/core": "workspace:*",
     "@alienplatform/sdk": "workspace:*",
     "bullmq": "^5.0.0",
-    "hono": "^4.0.0",
+    "hono": "^4.13.16",
     "ioredis": "^5.4.0",
     "redis": "^5.0.0"
   },
