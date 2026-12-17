@@ -2785,12 +2785,19 @@ async fn prepare_registered_stack(
             .and_then(|existing| existing.stack_state.as_ref())
             .unwrap_or(&nothing_installed),
         input_values: &req.input_values,
-        registered: existing.map(|existing| RegisteredCompute {
-            compute: existing
-                .stack_settings
-                .as_ref()
-                .and_then(|settings| settings.compute.as_ref()),
-            input_values: &existing.input_values,
+        registered: existing.and_then(|existing| {
+            Some(RegisteredCompute {
+                compute: existing
+                    .stack_settings
+                    .as_ref()
+                    .and_then(|settings| settings.compute.as_ref()),
+                input_values: &existing.input_values,
+                prepared: existing
+                    .runtime_metadata
+                    .as_ref()?
+                    .prepared_stack
+                    .as_ref()?,
+            })
         }),
     };
     prepare_import_stack_for(source_stack, req, &req.stack_settings, Some(deployment)).await

@@ -1085,6 +1085,55 @@ async fn setup_run_again_without_a_compute_choice_is_accepted_on_a_short_pool() 
     assert_eq!(recorded_machine(&fixture, &id).await, "m7g.xlarge");
 }
 
+/// The 2 vCPU agent runs alone on 2 x m7g.xlarge. A newer release adds the 2 vCPU worker, which
+/// does not fit next to the agent: setup run again for it is refused, though the compute choice
+/// is the same.
+#[tokio::test]
+async fn setup_run_again_for_a_release_that_adds_a_workload_without_room_is_refused() {
+    let agent_alone = || {
+        let mut stack = release("2");
+        stack.resources.shift_remove("worker");
+        stack
+    };
+    let fixture = fixture(agent_alone()).await;
+    let request = registration_with(
+        fixture.release_id.clone(),
+        settings(SetupManagement::Manual, Some("m7g.xlarge")),
+        agent_alone(),
+    )
+    .await;
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::CREATED, "{json:#}");
+    let id = serde_json::from_value::<StackImportResponse>(json)
+        .unwrap()
+        .deployment_id;
+    run(
+        &fixture,
+        &id,
+        agent_alone(),
+        fixture.release_id.as_deref().unwrap(),
+        DeploymentStatus::Running,
+        ResourceStatus::Running,
+    )
+    .await;
+
+    let with_worker = publish(&fixture, release("2")).await;
+    fixture
+        .deployment_store
+        .set_deployment_desired_release(&alien_manager::auth::Subject::system(), &id, &with_worker)
+        .await
+        .unwrap();
+    let request = registration_with(
+        Some(with_worker),
+        settings(SetupManagement::Manual, Some("m7g.xlarge")),
+        release("2"),
+    )
+    .await;
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json:#}");
+    assert!(json.to_string().contains(REFUSAL), "{json:#}");
+}
+
 /// The release names `machines` x m7g.2xlarge for a 3.5 vCPU agent and nine 1 vCPU worker
 /// replicas. The agent leaves 4.00 vCPU on each machine, so three machines hold the worker and
 /// two do not. Two machines pass the fleet check, which counts the agent once, so only the

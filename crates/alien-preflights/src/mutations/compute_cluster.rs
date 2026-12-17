@@ -195,11 +195,14 @@ pub struct DeploymentCompute<'a> {
     pub registered: Option<RegisteredCompute<'a>>,
 }
 
-/// The compute choices and answers an earlier registration of a setup left.
+/// The compute choices and answers an earlier registration of a setup left, and the stack the
+/// deployment last recorded as prepared.
 #[derive(Clone, Copy)]
 pub struct RegisteredCompute<'a> {
     pub compute: Option<&'a ComputeSettings>,
     pub input_values: &'a HashMap<String, serde_json::Value>,
+    /// The workloads each pool held when the deployment was last prepared.
+    pub prepared: &'a Stack,
 }
 
 impl<'a> DeploymentCompute<'a> {
@@ -244,8 +247,12 @@ impl<'a> DeploymentCompute<'a> {
         let requested = config.stack_settings.compute.as_ref();
         let loads = pool_machine_loads(stack, enabled_gates)?;
         let loads_before = pool_machine_loads(
-            stack,
-            &enabled_workload_gates(stack, registered.input_values, self.installed.platform),
+            registered.prepared,
+            &enabled_workload_gates(
+                registered.prepared,
+                registered.input_values,
+                self.installed.platform,
+            ),
         )?;
         let size = |compute: Option<&ComputeSettings>, id: &String| {
             compute
@@ -2400,6 +2407,7 @@ mod tests {
             registered: Some(RegisteredCompute {
                 compute: config.stack_settings.compute.as_ref(),
                 input_values: &config.input_values,
+                prepared: &placed,
             }),
             ..DeploymentCompute::of(&state, &config)
         };
