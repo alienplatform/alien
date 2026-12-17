@@ -2827,6 +2827,12 @@ async fn prepare_import_stack_for(
                 resource.resource_type == alien_core::RemoteStackManagement::RESOURCE_TYPE
             }),
             deployment,
+            predates_daemon_secrets_reader: req.setup_import_format_version
+                < alien_core::import::DAEMON_SECRETS_READER_SETUP_IMPORT_FORMAT_VERSION
+                && !req
+                    .resources
+                    .iter()
+                    .any(|resource| resource.id == alien_core::SECRETS_VAULT_ID),
         },
         stack_settings,
     )
@@ -2902,6 +2908,9 @@ pub(super) struct PrepareSetupStack<'a> {
     pub imported_management_identity: bool,
     /// The deployment whose pools need room for their daemons, when one is being registered.
     pub deployment: Option<DeploymentCompute<'a>>,
+    /// The setup predates the secrets vault that carries the host daemons' secret reader
+    /// (`DAEMON_SECRETS_READER_SETUP_IMPORT_FORMAT_VERSION`) and delivered no secrets vault.
+    pub predates_daemon_secrets_reader: bool,
 }
 
 /// Derives the stack setup installs: the source stack after template
@@ -3012,6 +3021,26 @@ pub(super) async fn prepare_setup_stack(
                 ),
             })
         })?;
+    // A package from before the host daemons' secret reader has no secrets vault when the stack
+    // needs one only for that reader. Keep it absent: the install keeps its current secret
+    // path until setup is rerun with a new package.
+    if req.predates_daemon_secrets_reader
+        && req.platform == Platform::Aws
+        && alien_preflights::mutations::secrets_vault::secrets_vault_only_for_daemon_reader(
+            &prepared,
+            &stack_state,
+            &config,
+        )
+    {
+        prepared
+            .resources
+            .shift_remove(alien_core::SECRETS_VAULT_ID);
+        if let alien_core::permissions::ManagementPermissions::Extend(profile) =
+            &mut prepared.permissions.management
+        {
+            profile.0.shift_remove(alien_core::SECRETS_VAULT_ID);
+        }
+    }
     // Older setup artifacts never enabled the optional quota API. Keep it
     // absent, rather than fabricate imported Running state or ask a management
     // identity to perform setup. Disabled quota reads remain non-blocking.
@@ -3497,14 +3526,14 @@ mod setup_update_authorization_tests {
     #[test]
     fn future_setup_format_is_rejected_before_payload_deserialization() {
         let error = parse_stack_import_request(serde_json::json!({
-            "setupImportFormatVersion": 4,
+            "setupImportFormatVersion": 5,
             "resources": "not a valid resource list"
         }))
         .unwrap_err();
         assert!(matches!(
             error.error,
             Some(ErrorData::IncompatibleSetupImport {
-                found_version: 4,
+                found_version: 5,
                 ..
             })
         ));
@@ -3825,6 +3854,244 @@ mod setup_update_authorization_tests {
             without.resources.keys().collect::<Vec<_>>(),
             with.resources.keys().collect::<Vec<_>>()
         );
+    }
+
+    /// An AWS stack whose daemon runs with host access, so without a permission profile.
+    fn host_daemon_stack() -> Stack {
+        let daemon = alien_core::Daemon::new("agent".to_string())
+            .cluster("compute".to_string())
+            .code(alien_core::DaemonCode::Image {
+                image: "example.com/agent:latest".to_string(),
+            })
+            .cpu(alien_core::ResourceSpec {
+                min: "0.25".to_string(),
+                desired: "0.25".to_string(),
+            })
+            .memory(alien_core::ResourceSpec {
+                min: "128Mi".to_string(),
+                desired: "128Mi".to_string(),
+            })
+            .runtime(alien_core::DaemonRuntime {
+                network_mode: Some("host".to_string()),
+                ..Default::default()
+            })
+            .build();
+        Stack::new("agents".into())
+            .add(
+                alien_core::ComputeCluster::new("compute".to_string()).build(),
+                ResourceLifecycle::Frozen,
+            )
+            .add(daemon, ResourceLifecycle::Live)
+            .build()
+    }
+
+    /// The resources a setup registers for `prepared`, as the generators decide them.
+    fn registered(req: &StackImportRequest, prepared: &Stack) -> Vec<ImportedResource> {
+        prepared
+            .resources()
+            .filter(|(_, entry)| {
+                alien_core::emits_package_scaffolding(
+                    entry,
+                    req.stack_settings.setup_management,
+                    alien_core::SetupTarget::new(req.platform, req.base_platform),
+                )
+            })
+            .map(|(id, entry)| ImportedResource {
+                id: id.clone(),
+                resource_type: entry.config.resource_type(),
+                import_data: serde_json::json!({}),
+            })
+            .collect()
+    }
+
+    /// Why a host daemon's secret reader role is part of the secrets vault and not a setup
+    /// resource of its own: a manager checks that a registration holds exactly the setup
+    /// resources it expects. A new resource, here the role of a `daemon-secrets` profile, is
+    /// refused by a manager that does not expect it, and its absence is refused by one that does.
+    #[tokio::test]
+    async fn a_new_setup_resource_is_refused_by_a_manager_of_the_other_version() {
+        let req = request();
+        let before = host_daemon_stack();
+        let mut after = before.clone();
+        // The reader as a setup resource of its own: a permission profile's role.
+        after.permissions.profiles.insert(
+            "host-reader".to_string(),
+            alien_core::PermissionProfile::new(),
+        );
+        let old_manager = prepare_import_stack(before, &req, &req.stack_settings)
+            .await
+            .unwrap();
+        let new_manager = prepare_import_stack(after, &req, &req.stack_settings)
+            .await
+            .unwrap();
+        let old_package = StackImportRequest {
+            resources: registered(&req, &old_manager),
+            ..request()
+        };
+        let new_package = StackImportRequest {
+            resources: registered(&req, &new_manager),
+            ..request()
+        };
+        validate_import_handoff(&old_package, &old_manager).unwrap();
+        validate_import_handoff(&new_package, &new_manager).unwrap();
+
+        let error = validate_import_handoff(&new_package, &old_manager).unwrap_err();
+        assert!(
+            error.message.contains("setup does not own")
+                && error.message.contains("host-reader-sa"),
+            "{}",
+            error.message
+        );
+        let error = validate_import_handoff(&old_package, &new_manager).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("missing setup-owned resources: host-reader-sa"),
+            "{}",
+            error.message
+        );
+    }
+
+    /// The secrets vault carries the host daemons' secret reader. A daemon-only stack gets the
+    /// vault for it, so a package from before has no vault: it still registers, without one, and
+    /// a package with the reader registers with it.
+    #[tokio::test]
+    async fn packages_from_before_and_after_the_reader_register_a_host_daemon_stack() {
+        let source = host_daemon_stack();
+        let mut new_package = StackImportRequest {
+            setup_import_format_version:
+                alien_core::import::DAEMON_SECRETS_READER_SETUP_IMPORT_FORMAT_VERSION,
+            resources: vec![ImportedResource {
+                id: alien_core::SECRETS_VAULT_ID.to_string(),
+                resource_type: alien_core::Vault::RESOURCE_TYPE,
+                import_data: serde_json::json!({}),
+            }],
+            ..request()
+        };
+        let with_reader =
+            prepare_import_stack(source.clone(), &new_package, &new_package.stack_settings)
+                .await
+                .unwrap();
+        assert!(with_reader
+            .resources
+            .contains_key(alien_core::SECRETS_VAULT_ID));
+        new_package.resources = registered(&new_package, &with_reader);
+        validate_import_handoff(&new_package, &with_reader).unwrap();
+
+        let mut old_package = request();
+        old_package.resources = registered(&old_package, &with_reader)
+            .into_iter()
+            .filter(|resource| resource.id != alien_core::SECRETS_VAULT_ID)
+            .collect();
+        let without_reader =
+            prepare_import_stack(source, &old_package, &old_package.stack_settings)
+                .await
+                .unwrap();
+        assert!(!without_reader
+            .resources
+            .contains_key(alien_core::SECRETS_VAULT_ID));
+        validate_import_handoff(&old_package, &without_reader).unwrap();
+    }
+
+    /// An older package is let off the vault only when the reader is its sole reason. When the
+    /// stack needs the vault for anything else, a package without it is still refused.
+    #[tokio::test]
+    async fn an_older_package_still_needs_a_vault_the_stack_needs_otherwise() {
+        let with_worker = {
+            let mut stack = host_daemon_stack();
+            stack.resources.insert(
+                "api".to_string(),
+                alien_core::ResourceEntry {
+                    config: alien_core::Resource::new(
+                        Worker::new("api".to_string())
+                            .code(WorkerCode::Image {
+                                image: "example.com/api:latest".to_string(),
+                            })
+                            .permissions("api".to_string())
+                            .build(),
+                    ),
+                    lifecycle: ResourceLifecycle::Live,
+                    dependencies: Vec::new(),
+                    display_name: None,
+                    description: None,
+                    remote_access: false,
+                    enabled_when: None,
+                },
+            );
+            stack
+                .permissions
+                .profiles
+                .insert("api".to_string(), alien_core::PermissionProfile::new());
+            stack
+        };
+        let with_profiled_daemon = {
+            let mut stack = host_daemon_stack();
+            stack.resources.insert(
+                "web".to_string(),
+                alien_core::ResourceEntry {
+                    config: alien_core::Resource::new(
+                        alien_core::Daemon::new("web".to_string())
+                            .cluster("compute".to_string())
+                            .code(alien_core::DaemonCode::Image {
+                                image: "example.com/web:latest".to_string(),
+                            })
+                            .cpu(alien_core::ResourceSpec {
+                                min: "0.25".to_string(),
+                                desired: "0.25".to_string(),
+                            })
+                            .memory(alien_core::ResourceSpec {
+                                min: "128Mi".to_string(),
+                                desired: "128Mi".to_string(),
+                            })
+                            .permissions("web".to_string())
+                            .build(),
+                    ),
+                    lifecycle: ResourceLifecycle::Live,
+                    dependencies: Vec::new(),
+                    display_name: None,
+                    description: None,
+                    remote_access: false,
+                    enabled_when: None,
+                },
+            );
+            stack
+                .permissions
+                .profiles
+                .insert("web".to_string(), alien_core::PermissionProfile::new());
+            stack
+        };
+        for (case, stack) in [
+            ("worker", with_worker),
+            ("profiled daemon", with_profiled_daemon),
+        ] {
+            let mut old_package = request();
+            let as_registered =
+                prepare_import_stack(stack.clone(), &old_package, &old_package.stack_settings)
+                    .await
+                    .unwrap();
+            assert!(
+                as_registered
+                    .resources
+                    .contains_key(alien_core::SECRETS_VAULT_ID),
+                "{case}"
+            );
+            // Everything an older package registers for this stack, except the vault.
+            old_package.resources = registered(&old_package, &as_registered)
+                .into_iter()
+                .filter(|resource| resource.id != alien_core::SECRETS_VAULT_ID)
+                .collect();
+            let prepared = prepare_import_stack(stack, &old_package, &old_package.stack_settings)
+                .await
+                .unwrap();
+            let error = validate_import_handoff(&old_package, &prepared).unwrap_err();
+            assert!(
+                error
+                    .message
+                    .contains("missing setup-owned resources: secrets."),
+                "{case}: {}",
+                error.message
+            );
+        }
     }
 
     #[tokio::test]

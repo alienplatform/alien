@@ -56,6 +56,24 @@ impl StackInputEnvironmentMapping {
     pub fn targets(&self, resource_id: &str) -> bool {
         environment_variable_applies(&self.target_resources, resource_id)
     }
+
+    /// Whether this mapping of an input of kind `kind` produces a secret variable.
+    pub fn is_secret(&self, kind: &StackInputKind) -> bool {
+        match self.var_type {
+            Some(StackInputEnvironmentVariableType::Secret) => true,
+            Some(StackInputEnvironmentVariableType::Plain) => false,
+            None => *kind == StackInputKind::Secret,
+        }
+    }
+
+    /// Where this mapping of an input of kind `kind` is delivered.
+    pub fn delivery(&self, kind: &StackInputKind) -> EnvironmentDelivery<'_> {
+        EnvironmentDelivery {
+            name: &self.name,
+            target_resources: &self.target_resources,
+            secret: self.is_secret(kind),
+        }
+    }
 }
 
 /// Whether an environment variable with these `target_resources` reaches
@@ -88,6 +106,97 @@ pub fn environment_variable_applies(
 ) -> bool {
     resource_id != crate::sandbox_egress::SANDBOX_EGRESS_GATEWAY_ID
         && targets_resource(target_resources, resource_id)
+}
+
+/// What two `target_resources` lists both reach, as a pattern: an exact id, a
+/// `prefix*`, or `*` for every resource. `None` when no resource id can match both.
+///
+/// Lists that can meet count as meeting, whether or not a resource with such an id exists.
+/// `testdata/environment_target_overlap.json` holds the cases.
+pub fn shared_target(first: &Option<Vec<String>>, second: &Option<Vec<String>>) -> Option<String> {
+    let every = [String::from("*")];
+    let first = first.as_deref().unwrap_or(&every);
+    let second = second.as_deref().unwrap_or(&every);
+    first.iter().find_map(|a| {
+        second
+            .iter()
+            .find_map(|b| match (a.strip_suffix('*'), b.strip_suffix('*')) {
+                (None, None) => (a == b).then(|| a.clone()),
+                (Some(prefix), None) => b.starts_with(prefix).then(|| b.clone()),
+                (None, Some(prefix)) => a.starts_with(prefix).then(|| a.clone()),
+                (Some(x), Some(y)) if x.starts_with(y) => Some(a.clone()),
+                (Some(x), Some(y)) => y.starts_with(x).then(|| b.clone()),
+            })
+    })
+}
+
+/// Whether `outer` reaches every resource `inner` reaches.
+pub fn targets_cover(outer: &Option<Vec<String>>, inner: &Option<Vec<String>>) -> bool {
+    let Some(outer) = outer else {
+        return true;
+    };
+    let every = [String::from("*")];
+    inner.as_deref().unwrap_or(&every).iter().all(|target| {
+        outer.iter().any(|pattern| {
+            pattern == target
+                || pattern
+                    .strip_suffix('*')
+                    .is_some_and(|prefix| target.starts_with(prefix))
+        })
+    })
+}
+
+/// Where one environment variable is delivered, without its value.
+#[derive(Debug, Clone, Copy)]
+pub struct EnvironmentDelivery<'a> {
+    pub name: &'a str,
+    pub target_resources: &'a Option<Vec<String>>,
+    pub secret: bool,
+}
+
+impl<'a> From<&'a crate::EnvironmentVariable> for EnvironmentDelivery<'a> {
+    fn from(variable: &'a crate::EnvironmentVariable) -> Self {
+        Self {
+            name: &variable.name,
+            target_resources: &variable.target_resources,
+            secret: variable.var_type == crate::EnvironmentVariableType::Secret,
+        }
+    }
+}
+
+/// Where two deliveries of one variable name get in each other's way, worded for an error;
+/// `None` when every workload gets at most one of them.
+///
+/// `vault_workers` are the Workers that load their secrets from the deployment's shared
+/// vault by variable name (see [`crate::vault_backed_workers`]). Two of them can't have
+/// different secrets under one name, even when the targets don't overlap.
+pub fn environment_conflict(
+    first: EnvironmentDelivery<'_>,
+    second: EnvironmentDelivery<'_>,
+    vault_workers: &[&str],
+) -> Option<String> {
+    if first.name != second.name {
+        return None;
+    }
+    if let Some(shared) = shared_target(first.target_resources, second.target_resources) {
+        return Some(match shared.strip_suffix('*') {
+            Some("") => "every workload".to_string(),
+            Some(prefix) => format!("workloads whose name starts with '{prefix}'"),
+            None => format!("workload '{shared}'"),
+        });
+    }
+    if !(first.secret && second.secret) {
+        return None;
+    }
+    let reached = |delivery: EnvironmentDelivery<'_>| {
+        vault_workers
+            .iter()
+            .find(|worker| environment_variable_applies(delivery.target_resources, worker))
+    };
+    let (first, second) = (reached(first)?, reached(second)?);
+    Some(format!(
+        "Workers '{first}' and '{second}', which read secrets from one shared vault"
+    ))
 }
 
 /// Environment variable handling for a stack input mapping.
@@ -351,14 +460,15 @@ pub enum GateInputIssue {
 /// Only inputs that apply to `platform` count: an input that lists
 /// `platforms` without it produces nothing. List values become
 /// comma-separated strings. Secret inputs produce secret variables unless the
-/// mapping sets a type. Two mappings resolving to the same variable name are
-/// rejected.
+/// mapping sets a type. Two mappings that give one workload two values of the
+/// same variable are rejected.
 pub fn resolve_stack_input_environment_variables(
     inputs: &[StackInputDefinition],
     values: &std::collections::HashMap<String, serde_json::Value>,
     platform: Platform,
 ) -> crate::Result<Vec<crate::EnvironmentVariable>> {
     let mut variables: Vec<crate::EnvironmentVariable> = Vec::new();
+    let mut sources: Vec<&str> = Vec::new();
     for input in inputs
         .iter()
         .filter(|input| !input.env.is_empty())
@@ -372,28 +482,28 @@ pub fn resolve_stack_input_environment_variables(
             Some(value) => environment_string(value),
         };
         for mapping in &input.env {
-            if variables
+            let conflict = variables
                 .iter()
-                .any(|variable| variable.name == mapping.name)
-            {
+                .zip(&sources)
+                .find_map(|(variable, source)| {
+                    environment_conflict(variable.into(), mapping.delivery(&input.kind), &[])
+                        .map(|shared| (*source, shared))
+                });
+            if let Some((source, shared)) = conflict {
                 return Err(alien_error::AlienError::new(
-                    crate::ErrorData::GenericError {
-                        message: format!(
-                            "Stack inputs map more than one value to environment variable '{}'",
-                            mapping.name
-                        ),
+                    crate::ErrorData::EnvironmentVariableConflict {
+                        variable: mapping.name.clone(),
+                        first: format!("stack input '{source}'"),
+                        second: format!("stack input '{}'", input.id),
+                        shared,
                     },
                 ));
             }
-            let secret = match mapping.var_type {
-                Some(StackInputEnvironmentVariableType::Secret) => true,
-                Some(StackInputEnvironmentVariableType::Plain) => false,
-                None => input.kind == StackInputKind::Secret,
-            };
+            sources.push(&input.id);
             variables.push(crate::EnvironmentVariable {
                 name: mapping.name.clone(),
                 value: value.clone(),
-                var_type: if secret {
+                var_type: if mapping.is_secret(&input.kind) {
                     crate::EnvironmentVariableType::Secret
                 } else {
                     crate::EnvironmentVariableType::Plain
@@ -433,6 +543,57 @@ mod environment_tests {
 
     use super::*;
     use crate::EnvironmentVariableType;
+
+    #[derive(serde::Deserialize)]
+    struct OverlapCase {
+        case: String,
+        first: Option<Vec<String>>,
+        second: Option<Vec<String>>,
+        shared: Option<String>,
+    }
+
+    #[test]
+    fn shared_target_follows_the_overlap_table() {
+        let cases: Vec<OverlapCase> =
+            serde_json::from_str(include_str!("../testdata/environment_target_overlap.json"))
+                .unwrap();
+        let ids = ["api", "api-v2", "web", "jobs", "API", "a*i", "ap", "web-1"];
+        for case in cases {
+            let OverlapCase {
+                case,
+                first,
+                second,
+                shared,
+            } = case;
+            assert_eq!(shared_target(&first, &second), shared, "{case}");
+            assert_eq!(shared_target(&second, &first), shared, "{case}, reversed");
+            // The rule agrees with the one that delivers variables.
+            let delivered_to_both = ids
+                .iter()
+                .any(|id| targets_resource(&first, id) && targets_resource(&second, id));
+            assert_eq!(delivered_to_both, shared.is_some(), "{case}, delivered");
+        }
+    }
+
+    #[test]
+    fn targets_cover_every_workload_of_the_inner_list() {
+        let list = |targets: &[&str]| Some(targets.iter().map(|t| t.to_string()).collect());
+        for (outer, inner, covered) in [
+            (None, None, true),
+            (None, list(&["api"]), true),
+            (list(&["*"]), None, true),
+            (list(&["api"]), None, false),
+            (list(&["api*"]), list(&["api", "api-v2*"]), true),
+            (list(&["api"]), list(&["api*"]), false),
+            (list(&["api"]), list(&["api", "web"]), false),
+        ] {
+            assert_eq!(
+                targets_cover(&outer, &inner),
+                covered,
+                "{outer:?} {inner:?}"
+            );
+        }
+    }
 
     #[test]
     fn an_env_mapping_targets_every_resource_or_its_patterns() {

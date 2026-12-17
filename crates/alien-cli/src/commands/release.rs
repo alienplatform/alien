@@ -1,3 +1,5 @@
+#[cfg(feature = "platform")]
+use crate::execution_context::OtherManager;
 use crate::execution_context::{ExecutionMode, ManagerContext};
 use crate::get_current_dir;
 use crate::git_utils::collect_git_metadata;
@@ -33,6 +35,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+#[cfg(feature = "platform")]
+use std::time::Duration;
 use std::time::Instant;
 use tracing::{info, warn};
 
@@ -1975,6 +1979,8 @@ struct PushDestinations {
     /// Repository for container and daemon images when the manager stores them apart from the
     /// project repository; see [`provision_proxy_only_push_repository`].
     proxy_only_repository: Option<String>,
+    /// The manager that serves this registry, or none when the caller named the repository.
+    manager: Option<ManagerContext>,
 }
 
 impl PushDestinations {
@@ -1996,15 +2002,31 @@ async fn resolve_push_destinations(
     platform: Platform,
     built_stack: &Stack,
 ) -> Result<PushDestinations> {
-    let platform_str = platform.as_str();
-    let (settings, public_registry_host) = if let Some(ref image_repo) = args.image_repo {
-        (create_manual_push_settings(args, image_repo)?, None)
-    } else {
-        let per_platform = ctx.resolve_manager(project_id, platform_str).await?;
-        build_proxy_push_settings(&per_platform, &platform, project_id).await?
-    };
+    if let Some(image_repo) = &args.image_repo {
+        return Ok(PushDestinations {
+            settings: create_manual_push_settings(args, image_repo)?,
+            public_registry_host: None,
+            sandbox_repository: None,
+            proxy_only_repository: None,
+            manager: None,
+        });
+    }
+    let manager = ctx.resolve_manager(project_id, platform.as_str()).await?;
+    manager_push_destinations(manager, ctx, project_id, platform, built_stack).await
+}
 
-    let managed_aws_push = platform == Platform::Aws && args.image_repo.is_none() && !ctx.is_dev();
+/// Where `manager` keeps the project's images for `platform`.
+async fn manager_push_destinations(
+    manager: ManagerContext,
+    ctx: &ExecutionMode,
+    project_id: &str,
+    platform: Platform,
+    built_stack: &Stack,
+) -> Result<PushDestinations> {
+    let (settings, public_registry_host) =
+        build_proxy_push_settings(&manager, &platform, project_id).await?;
+
+    let managed_aws_push = platform == Platform::Aws && !ctx.is_dev();
     let needs_sandbox_push = managed_aws_push
         && built_stack.resources().any(|(_, entry)| {
             entry.config.downcast_ref::<Sandbox>().is_some_and(|sandbox| {
@@ -2030,14 +2052,12 @@ async fn resolve_push_destinations(
             image.is_some_and(|image| Path::new(image).is_dir())
         });
     let sandbox_repository = if needs_sandbox_push {
-        let manager = ctx.resolve_manager(project_id, platform_str).await?;
         provision_sandbox_push_repository(&manager, &platform, project_id, ctx.is_platform())
             .await?
     } else {
         None
     };
     let proxy_only_repository = if needs_proxy_only_push {
-        let manager = ctx.resolve_manager(project_id, platform_str).await?;
         Some(provision_proxy_only_push_repository(&manager, project_id).await?)
     } else {
         None
@@ -2047,6 +2067,7 @@ async fn resolve_push_destinations(
         public_registry_host,
         sandbox_repository,
         proxy_only_repository,
+        manager: Some(manager),
     })
 }
 
@@ -2069,8 +2090,6 @@ async fn push_platform_stack(
     let push_failed = || ErrorData::ReleaseFailed {
         message: format!("Failed to push images for {} platform", platform.as_str()),
     };
-    // Signing checks each pushed image against the archives it was built into.
-    let built_for_pinning = pin_digests.then(|| built_stack.clone());
     let mut destinations =
         resolve_push_destinations(args, ctx, project_id, platform, &built_stack).await?;
     let first = push_stack_with_cache_to_destinations(
@@ -2082,12 +2101,7 @@ async fn push_platform_stack(
     )
     .await;
     let mut pushed = match first {
-        Err(error)
-            if matches!(
-                error.error,
-                Some(alien_build::error::ErrorData::ImagePushRepositoryRenamed { .. })
-            ) =>
-        {
+        Err(error) if repository_renamed(&error) => {
             let current =
                 resolve_push_destinations(args, ctx, project_id, platform, &built_stack).await?;
             if current.settings.repository == destinations.settings.repository
@@ -2101,7 +2115,7 @@ async fn push_platform_stack(
             );
             destinations = current;
             push_stack_with_cache_to_destinations(
-                built_stack,
+                built_stack.clone(),
                 platform,
                 output_dir,
                 &destinations.settings,
@@ -2115,12 +2129,17 @@ async fn push_platform_stack(
     // Look digests up where the images were pushed, before any rewrite to the
     // host deployments pull from: the digest is the same on both.
     let mut unpinned = None;
-    if let Some(built) = &built_for_pinning {
+    if pin_digests {
         let mut pinned = pushed.clone();
-        match pin_stack_images(&mut pinned, built, &destinations.settings.options).await {
+        // Signing checks each pushed image against the archives it was built into.
+        match pin_stack_images(&mut pinned, &built_stack, &destinations.settings.options).await {
             Ok(()) => pushed = pinned,
             Err(error) => unpinned = Some(error_reason(&error)),
         }
+    }
+    #[cfg(feature = "platform")]
+    if let (Platform::Aws, Some(manager)) = (platform, &destinations.manager) {
+        push_to_other_managers(manager, ctx, project_id, platform, &built_stack, &pushed).await;
     }
     if let Some(public_host) = destinations.public_registry_host {
         let push_host = destinations
@@ -2133,6 +2152,95 @@ async fn push_platform_stack(
         retarget_stack_registry(&mut pushed, &push_host, &public_host);
     }
     Ok((pushed, unpinned))
+}
+
+/// Whether a registry refused a push because its repositories were renamed after they were resolved.
+fn repository_renamed(error: &AlienError<alien_build::error::ErrorData>) -> bool {
+    matches!(
+        error.error,
+        Some(alien_build::error::ErrorData::ImagePushRepositoryRenamed { .. })
+    )
+}
+
+/// How long another manager may take to name its repositories. Short in tests, which wait it out
+/// against a manager that never answers.
+#[cfg(feature = "platform")]
+const OTHER_MANAGER_ANSWER_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
+
+/// How long a push to another manager may take, so one that stalls can't hold a release back
+/// forever. Long enough for large images on a slow connection.
+#[cfg(feature = "platform")]
+const OTHER_MANAGER_PUSH_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// Pushes the released images to the project's other managers too: a deployment pulls only from
+/// the registry of its own manager.
+///
+/// A manager that can't be reached is reported and doesn't fail the release, so one that is down
+/// doesn't keep the release from the others. Its deployments refuse the release until the
+/// images are in that registry.
+#[cfg(feature = "platform")]
+async fn push_to_other_managers<'a>(
+    default: &'a ManagerContext,
+    ctx: &ExecutionMode,
+    project_id: &str,
+    platform: Platform,
+    built_stack: &Stack,
+    released: &Stack,
+) {
+    let built_images = built_stack
+        .resources()
+        .filter_map(|(_, entry)| code_image(&entry.config))
+        .any(|image| Path::new(image).is_dir());
+    if !built_images {
+        return;
+    }
+    let push_to = |other: &'a OtherManager| async move {
+        let timed_out = |step: &str, limit: Duration| {
+            AlienError::new(ErrorData::ReleaseFailed {
+                message: format!("{step} took more than {} seconds", limit.as_secs()),
+            })
+        };
+        let destinations = tokio::time::timeout(OTHER_MANAGER_ANSWER_LIMIT, async {
+            let manager = default
+                .connect_other(other, project_id, platform.as_str())
+                .await?;
+            manager_push_destinations(manager, ctx, project_id, platform, built_stack).await
+        })
+        .await
+        .map_err(|_| timed_out("Its answer", OTHER_MANAGER_ANSWER_LIMIT))??;
+        let push = alien_build::push_released_images(
+            built_stack,
+            released,
+            platform,
+            &destinations.settings,
+            destinations.image_destinations(),
+        );
+        tokio::time::timeout(OTHER_MANAGER_PUSH_LIMIT, push)
+            .await
+            .map_err(|_| timed_out("The push", OTHER_MANAGER_PUSH_LIMIT))
+    };
+    let pushes = default.other_managers.iter().map(|other| async move {
+        let pushed: Result<()> = async {
+            let mut pushed = push_to(other).await?;
+            // The same rename that `push_platform_stack` resolves again for, on this manager.
+            if pushed.as_ref().is_err_and(repository_renamed) {
+                pushed = push_to(other).await?;
+            }
+            pushed.context(ErrorData::ReleaseFailed {
+                message: format!("Failed to push images for {} platform", platform.as_str()),
+            })
+        }
+        .await;
+        if let Err(error) = pushed {
+            let _progress = crate::ui::pause_progress();
+            eprintln!(
+                "Warning: the images did not reach instance '{}': {}\n  Its deployments can't run this release. Fix this, then run `alien release` again.",
+                other.manager_name,
+                error_reason(&error)
+            );
+        }
+    });
+    futures::future::join_all(pushes).await;
 }
 
 /// Create push settings from manual CLI arguments
@@ -3218,10 +3326,12 @@ fn save_push_cache(
 /// `worker:worker-a1b2c3d4` for `/path/to/.alien/build/aws/worker-a1b2c3d4`. A sandbox's key also
 /// folds in the agent this CLI layers onto it on `platform`, as its artifact hash does at build, so
 /// releasing a `--prebuilt` artifact with a CLI carrying another agent pushes that agent.
+/// `v2:` marks a sandbox whose manifest carries no annotations. An entry without it names a digest
+/// that a copy on another manager no longer matches.
 fn push_cache_key(kind: &str, path: &str, platform: Platform) -> Option<String> {
     let name = PathBuf::from(path).file_name()?.to_str()?.to_string();
     let name = if kind == Sandbox::RESOURCE_TYPE.as_ref() {
-        alien_build::sandbox_image_hash(name, platform)
+        format!("v2:{}", alien_build::sandbox_image_hash(name, platform))
     } else {
         name
     };
@@ -4008,6 +4118,9 @@ mod tests {
         // Keyed by the artifact and the agent layered onto it, so another agent misses.
         let key = push_cache_key("sandbox", &local_path, Platform::Aws).expect("a key");
         assert_ne!(key, "sandbox:sbx-9f8e7d6c");
+        // An entry without the `v2:` marker names a digest a copy on another manager won't match.
+        let annotated = alien_build::sandbox_image_hash("sbx-9f8e7d6c".to_string(), Platform::Aws);
+        assert_ne!(key, format!("sandbox:{annotated}"));
         let cache = HashMap::from([(key.clone(), "registry.example.com/base:tag".to_string())]);
         let hits = apply_push_cache(
             &mut stack,
@@ -4488,21 +4601,23 @@ mod tests {
         let upstream = format!("http://{}", registry.bound_addr());
         let resolves = Arc::new(AtomicUsize::new(0));
         let resolved = resolves.clone();
+        let resolve = move || {
+            let repository = if resolved.fetch_add(1, Ordering::SeqCst) == 0 {
+                "acme-artifacts/prj_a"
+            } else {
+                "artifacts/prj_a"
+            };
+            std::future::ready(axum::Json(serde_json::json!({
+                "repositoryName": repository,
+                "name": repository,
+            })))
+        };
         let client = reqwest::Client::new();
         let app = axum::Router::new()
+            .route("/v1/build-config", axum::routing::get(resolve.clone()))
             .route(
-                "/v1/build-config",
-                axum::routing::get(move || {
-                    let resolved = resolved.clone();
-                    async move {
-                        let repository = if resolved.fetch_add(1, Ordering::SeqCst) == 0 {
-                            "acme-artifacts/prj_a"
-                        } else {
-                            "artifacts/prj_a"
-                        };
-                        axum::Json(serde_json::json!({ "repositoryName": repository }))
-                    }
-                }),
+                "/v1/artifact-registry/repositories/prj_a",
+                axum::routing::get(resolve),
             )
             .fallback(move |request: axum::extract::Request| {
                 let client = client.clone();
@@ -4803,10 +4918,12 @@ mod tests {
     /// A hosted manager in front of a real registry. It names the project's repository
     /// `artifacts/prj_a`; when `splits` it answers a `proxyOnly` request with
     /// `primary-artifacts/prj_a`, as the hosted manager does, and otherwise ignores the field, as a
-    /// manager from before it does. Records each repository request body.
+    /// manager from before it does. Records each repository request body. `others`, when set, is
+    /// what the platform answers as the project's other managers; an older platform answers none.
     #[cfg(feature = "platform")]
     async fn start_hosted_manager(
         splits: bool,
+        others: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
     ) -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
         use axum::{extract::Json, routing::get};
 
@@ -4824,13 +4941,14 @@ mod tests {
             .route(
                 "/v1/resolve",
                 get(move || {
-                    let manager_url = manager_url.clone();
-                    async move {
-                        axum::Json(serde_json::json!({
-                            "managerUrl": manager_url,
-                            "projectId": "prj_a",
-                        }))
+                    let mut resolved = serde_json::json!({
+                        "managerUrl": manager_url,
+                        "projectId": "prj_a",
+                    });
+                    if let Some(others) = others.lock().unwrap().clone() {
+                        resolved["otherManagers"] = others;
                     }
+                    async move { axum::Json(resolved) }
                 }),
             )
             .route(
@@ -4917,7 +5035,7 @@ mod tests {
     #[tokio::test]
     async fn aws_container_and_daemon_images_go_where_the_manager_keeps_proxy_only_images() {
         for splits in [true, false] {
-            let (url, requests) = start_hosted_manager(splits).await;
+            let (url, requests) = start_hosted_manager(splits, Arc::default()).await;
             let output = tempfile::tempdir().unwrap();
             let output_dir = output.path().to_path_buf();
             let build = output_dir.join("build/aws");
@@ -5020,6 +5138,183 @@ mod tests {
                 "splits={splits}: one request for the proxy-only repository, none for others"
             );
         }
+    }
+
+    /// A deployment pulls from its own manager's registry, so an AWS release puts every image in
+    /// each manager's own repository for it, under the tag or digest the release names. A manager
+    /// added after a first release gets the images from the next one, even when nothing was built
+    /// in between, and one that is down doesn't fail the release.
+    #[cfg(feature = "platform")]
+    #[tokio::test]
+    async fn aws_images_reach_every_manager_of_the_project() {
+        for signed in [false, true] {
+            let others = Arc::new(std::sync::Mutex::new(None));
+            let (url, _) = start_hosted_manager(false, others.clone()).await;
+            let (second_url, _) = start_hosted_manager(true, Arc::default()).await;
+            let output = tempfile::tempdir().unwrap();
+            let output_dir = output.path().to_path_buf();
+            let build = output_dir.join("build/aws");
+            for name in ["web", "jobs"] {
+                write_arm64_artifact(&build.join(name), name).await;
+            }
+            let artifact = |name: &str| build.join(name).display().to_string();
+            let worker = Worker::new("jobs".to_string())
+                .code(WorkerCode::Image {
+                    image: artifact("jobs"),
+                })
+                .permissions("execution".to_string())
+                .build();
+            let public = format!("docker.io/library/redis@sha256:{}", "a".repeat(64));
+            let stack = Stack::new("everywhere".to_string())
+                .add(
+                    test_container("web", artifact("web")),
+                    ResourceLifecycle::Live,
+                )
+                .add(
+                    test_container("cache", public.clone()),
+                    ResourceLifecycle::Live,
+                )
+                .add(worker, ResourceLifecycle::Live)
+                .build();
+            let ctx = ExecutionMode::Platform {
+                base_url: url.clone(),
+                api_key: Some("test-key".to_string()),
+                no_browser: true,
+                workspace: Some("sample-workspace".to_string()),
+                project: Some("prj_a".to_string()),
+            };
+            let args = ReleaseArgs::try_parse_from(["release"]).unwrap();
+            let release = || async {
+                let (pushed, unpinned) = push_platform_stack(
+                    &args,
+                    &ctx,
+                    "prj_a",
+                    Platform::Aws,
+                    stack.clone(),
+                    &output_dir,
+                    signed,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("signed={signed}: push failed: {e:?}"));
+                assert_eq!(unpinned, None, "signed={signed}");
+                pushed
+                    .resources()
+                    .map(|(id, entry)| {
+                        let image = code_image(&entry.config).expect("an image");
+                        (id.clone(), image.to_string())
+                    })
+                    .collect::<HashMap<_, _>>()
+            };
+            let digest = |image: String| async move {
+                alien_build::registry::manifest_digest(
+                    &image,
+                    &dockdash::PushOptions {
+                        protocol: ClientProtocol::Http,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+            };
+            let host = url.trim_start_matches("http://");
+            let second_host = second_url.trim_start_matches("http://");
+            let on_second = |id: &str, image: &str| {
+                let reference = image
+                    .strip_prefix(&format!("{host}/artifacts/prj_a"))
+                    .unwrap_or_else(|| panic!("signed={signed}: {id} is released as {image}"))
+                    .to_string();
+                let repository = if id == "web" {
+                    "primary-artifacts/prj_a"
+                } else {
+                    "artifacts/prj_a"
+                };
+                format!("{second_host}/{repository}{reference}")
+            };
+
+            let first = release().await;
+            assert_eq!(first["cache"], public);
+            for id in ["web", "jobs"] {
+                assert_eq!(digest(on_second(id, &first[id])).await, None);
+            }
+
+            // Accepts connections and never answers.
+            let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let silent_url = format!("http://{}", silent.local_addr().unwrap());
+            *others.lock().unwrap() = Some(serde_json::json!([
+                { "managerName": "down", "managerUrl": "http://127.0.0.1:1" },
+                { "managerName": "silent", "managerUrl": silent_url },
+                { "managerName": "second", "managerUrl": second_url },
+            ]));
+            let released = release().await;
+            assert_eq!(released, first, "the release names one address per image");
+            for id in ["web", "jobs"] {
+                let expected = digest(released[id].clone()).await;
+                assert!(expected.is_some(), "signed={signed}: {id} is missing");
+                assert_eq!(
+                    digest(on_second(id, &released[id])).await,
+                    expected,
+                    "signed={signed}: {id} on the second manager"
+                );
+            }
+        }
+    }
+
+    /// Each manager renames its own repositories in its own rollout, so a push another manager
+    /// refuses for that is pushed again there under its current name.
+    #[cfg(feature = "platform")]
+    #[tokio::test]
+    async fn a_rename_on_another_manager_is_pushed_again_there() {
+        let (second_url, resolves) = start_renaming_manager(is_write).await;
+        let others = serde_json::json!([{ "managerName": "second", "managerUrl": second_url }]);
+        let (url, _) =
+            start_hosted_manager(false, Arc::new(std::sync::Mutex::new(Some(others)))).await;
+        let output = tempfile::tempdir().unwrap();
+        let output_dir = output.path().to_path_buf();
+        let artifact = output_dir.join("build/aws/jobs");
+        write_arm64_artifact(&artifact, "jobs").await;
+        let worker = Worker::new("jobs".to_string())
+            .code(WorkerCode::Image {
+                image: artifact.display().to_string(),
+            })
+            .permissions("execution".to_string())
+            .build();
+        let stack = Stack::new("renamed".to_string())
+            .add(worker, ResourceLifecycle::Live)
+            .build();
+        let ctx = ExecutionMode::Platform {
+            base_url: url.clone(),
+            api_key: Some("test-key".to_string()),
+            no_browser: true,
+            workspace: Some("sample-workspace".to_string()),
+            project: Some("prj_a".to_string()),
+        };
+        let args = ReleaseArgs::try_parse_from(["release"]).unwrap();
+
+        let (released, _) = push_platform_stack(
+            &args,
+            &ctx,
+            "prj_a",
+            Platform::Aws,
+            stack,
+            &output_dir,
+            false,
+        )
+        .await
+        .expect("pushes");
+
+        let (_, entry) = released.resources().next().unwrap();
+        let on_second = code_image(&entry.config).unwrap().replace(
+            url.trim_start_matches("http://"),
+            second_url.trim_start_matches("http://"),
+        );
+        assert!(on_second.contains("/artifacts/prj_a:"), "{on_second}");
+        let options = dockdash::PushOptions {
+            protocol: ClientProtocol::Http,
+            ..Default::default()
+        };
+        let digest = alien_build::registry::manifest_digest(&on_second, &options).await;
+        assert!(digest.unwrap().is_some(), "{on_second} is missing");
+        assert_eq!(resolves.load(Ordering::SeqCst), 2);
     }
 
     fn test_container(name: &str, image: String) -> Container {

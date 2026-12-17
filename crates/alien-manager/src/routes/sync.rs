@@ -27,7 +27,10 @@ use alien_error::{AlienError, Context, GenericError, IntoAlienError};
 
 use crate::error::ErrorData;
 use crate::ids;
-use crate::loops::deployment::{target_release_stack, ManagementRenderer, RunnerConfigSources};
+use crate::loops::deployment::{
+    inputs_not_applied, is_inputs_not_applied, shows_inputs_not_applied, target_release_stack,
+    ManagementRenderer, RunnerConfigSources,
+};
 use crate::traits::{
     CreateDeploymentParams, CreateTokenParams, DeploymentAcquireMode, DeploymentFilter,
     DeploymentRecord, ReconcileData, ReconcileInput, ReleaseRecord, TokenType,
@@ -653,6 +656,74 @@ async fn redact_reported_values(
     .map_err(|e| e.into_generic())
 }
 
+/// Shows on the deployment which stack inputs a runner or an operator ran it without, as the
+/// manager's own loop does for its steps.
+async fn show_inputs_not_applied(
+    state: &AppState,
+    deployment: &DeploymentRecord,
+    saved_state: &mut DeploymentState,
+) {
+    // A report repeats the error it was handed; whether it still holds is worked out here.
+    saved_state.error = saved_state
+        .error
+        .take()
+        .filter(|error| !is_inputs_not_applied(error));
+    if saved_state.error.is_some()
+        || saved_state.status.is_failed()
+        || deployment_is_deleting(deployment)
+        || agent_state_is_delete_progress(saved_state)
+        || is_protected(deployment)
+        || !shows_inputs_not_applied(deployment)
+    {
+        return;
+    }
+    let loaded = crate::values::with_release_stack(
+        state.values.as_deref(),
+        state.release_store.as_ref(),
+        deployment,
+    )
+    .await;
+    // The step is done and must be saved, so without an answer the deployment keeps what it
+    // shows.
+    let shown = || deployment_record_error(&deployment.error).filter(is_inputs_not_applied);
+    saved_state.error = match loaded {
+        Ok(Some((stack, held))) => inputs_not_applied(&stack, &held),
+        Ok(None) => shown(),
+        Err(error) => {
+            tracing::warn!(
+                deployment_id = %deployment.id,
+                %error,
+                "Could not work out which stack inputs the deployment runs without"
+            );
+            shown()
+        }
+    };
+}
+
+/// Why a pull target can't carry the deployment's stack inputs, when that fails the deployment.
+/// One that has nothing to deploy keeps its status.
+async fn pull_inputs_refusal(
+    state: &AppState,
+    deployment: &DeploymentRecord,
+) -> Option<AlienError> {
+    if deployment_is_deleting(deployment)
+        || is_protected(deployment)
+        || matches!(deployment.status.as_str(), "running" | "refresh-failed")
+    {
+        return None;
+    }
+    let (stack, held) = crate::values::with_release_stack(
+        state.values.as_deref(),
+        state.release_store.as_ref(),
+        deployment,
+    )
+    .await
+    .ok()??;
+    crate::loops::deployment::resolve_input_environment(&stack, &held)
+        .err()
+        .map(|error| error.into_generic())
+}
+
 /// An acquired deployment as the runner that acquired it receives it.
 ///
 /// `deploymentConfig` is the config the manager's own loop would run with, so
@@ -700,6 +771,12 @@ async fn acquired_deployment_response(
     // The record's saved state carries markers for held values; the runner's
     // executor compares it with the config above, which carries the values.
     let mut served = record.clone();
+    // Worked out again from each report of the runner, see `show_inputs_not_applied`.
+    served.error = served.error.take().filter(|_| {
+        !deployment_record_error(&record.error)
+            .as_ref()
+            .is_some_and(is_inputs_not_applied)
+    });
     crate::values::HeldValues::of_step(
         values,
         sources.config,
@@ -911,6 +988,7 @@ async fn reconcile(
     {
         return error.into_response();
     }
+    show_inputs_not_applied(&state, &deployment, &mut saved_state).await;
     let generated_slots = match generated_slot_report(&state, &deployment).await {
         Ok(slots) => slots,
         Err(response) => return response,
@@ -5899,6 +5977,220 @@ pub(crate) mod tests {
         assert_eq!(resolved[0].value, variable.value);
     }
 
+    /// A runner and an operator don't report which inputs they ran without, so the manager
+    /// works it out from what it sent them.
+    #[tokio::test]
+    async fn a_reported_step_shows_the_inputs_it_ran_without() {
+        let stack = |targets: &[&str]| {
+            let input = serde_json::from_value(json!({
+                "id": "sharedKey", "kind": "string", "providedBy": ["deployer"],
+                "required": true, "label": "Key", "description": "Key",
+                "env": [{"name": "API_KEY", "targetResources": targets}]
+            }))
+            .unwrap();
+            Stack::new("app".to_string()).inputs(vec![input]).build()
+        };
+        let partly_taken = stack(&["web", "collector"]);
+        let record = |status: &str, error: Option<Value>| {
+            let mut record = deployment_record_with_state(status, None);
+            record.user_environment_variables = Some(vec![EnvironmentVariable {
+                name: "API_KEY".to_string(),
+                value: "own-value".to_string(),
+                var_type: alien_core::EnvironmentVariableType::Plain,
+                target_resources: Some(vec!["web".to_string()]),
+            }]);
+            record
+                .input_values
+                .insert("sharedKey".to_string(), json!("input-value"));
+            record.error = error;
+            record
+        };
+
+        // Through the operator's sync.
+        let synced = |record, stack| async move {
+            let (_, reconciled, _) = sync_operator_reporting(record, None, None, stack, None).await;
+            reconciled[0].state.error.clone()
+        };
+        let shown = synced(record("updating", None), partly_taken.clone())
+            .await
+            .expect("the update shows it");
+        assert_eq!(shown.code, "STACK_INPUTS_NOT_APPLIED");
+        assert!(shown.message.contains("'sharedKey'") && shown.message.contains("'API_KEY'"));
+        let stored = serde_json::to_value(&shown).unwrap();
+        assert!(!stored.to_string().contains("-value"), "{stored}");
+
+        let checked = synced(record("running", None), partly_taken.clone()).await;
+        assert_eq!(checked, None, "a check of a Running deployment stays quiet");
+        let kept = synced(
+            record("running", Some(stored.clone())),
+            partly_taken.clone(),
+        )
+        .await;
+        assert_eq!(kept, Some(shown.clone()));
+        let fixed = synced(
+            record("running", Some(stored.clone())),
+            stack(&["collector"]),
+        )
+        .await;
+        assert_eq!(fixed, None);
+
+        // Through the report of an `alien deploy` run, which repeats the error it was handed.
+        for (targets, expected) in [(partly_taken, Some(shown)), (stack(&["collector"]), None)] {
+            let mut record = record("updating", Some(stored.clone()));
+            record.desired_release_id = Some("rel_one".to_string());
+            record.supplied_stacks = Some(crate::traits::deployment_store::SuppliedStacks {
+                current: None,
+                desired: Some(targets),
+            });
+            let reported = Arc::new(Mutex::new(None));
+            let mut store = MockDeploymentStore::new();
+            let loaded = record.clone();
+            store
+                .expect_get_deployment()
+                .returning(move |_, _| Ok(Some(loaded.clone())));
+            let received = reported.clone();
+            store.expect_reconcile().returning(move |_, data| {
+                *received.lock().expect("report") = Some(data.state.error);
+                Ok(ReconcileOutcome {
+                    record: record.clone(),
+                    target_operations_bundle_set: None,
+                    target_dynamic_containers: None,
+                    target_operator_image: None,
+                })
+            });
+            store
+                .expect_retarget_settled_deployment()
+                .returning(|_, _, _, _, _| Ok(false));
+            let temp = tempfile::tempdir().expect("test directory");
+            let db = Arc::new(
+                SqliteDatabase::new(&temp.path().join("manager.db").to_string_lossy())
+                    .await
+                    .expect("database"),
+            );
+            let state = test_app_state(
+                temp.path(),
+                Arc::new(store),
+                Arc::new(SqliteReleaseStore::new(db.clone())),
+                Arc::new(LocalCredentialResolver::new(temp.path().to_path_buf())),
+                db,
+            )
+            .await;
+            let response = super::router()
+                .with_state(state)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/sync/reconcile")
+                        .header("authorization", "Bearer runner-token")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "deploymentId": "dep_test", "session": "runner",
+                                "state": {
+                                    "status": "running", "platform": "kubernetes",
+                                    "protocolVersion": CURRENT_DEPLOYMENT_PROTOCOL_VERSION,
+                                    "error": stored,
+                                }
+                            })
+                            .to_string(),
+                        ))
+                        .expect("request"),
+                )
+                .await
+                .expect("reconcile response");
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(reported.lock().expect("report").take(), Some(expected));
+        }
+    }
+
+    /// An Operator can't be sent a target whose inputs conflict, so the update fails and shows
+    /// why. A Running deployment isn't failed for it.
+    #[tokio::test]
+    async fn a_pull_update_with_conflicting_inputs_fails_with_the_conflict() {
+        let input = |id: &str, targets: Option<Vec<&str>>| {
+            serde_json::from_value(json!({
+                "id": id, "kind": "string", "providedBy": ["deployer"],
+                "required": true, "label": "Key", "description": "Key",
+                "env": [{"name": "API_KEY", "targetResources": targets}]
+            }))
+            .unwrap()
+        };
+        let shown = json!({
+            "code": "STACK_INPUTS_NOT_APPLIED", "message": "Some stack inputs are not applied",
+            "retryable": false, "internal": false
+        });
+        let failed = Some(DeploymentStatus::UpdateFailed);
+        let refused = json!({
+            "code": "ENVIRONMENT_VARIABLE_CONFLICT",
+            "message": "Environment variable 'API_KEY' is set by both stack input 'first' and \
+                        stack input 'second' on workload 'web'. Use two variable names, or \
+                        separate their targets if they overlap",
+            "retryable": false, "internal": false
+        });
+        for (status, error, claims, expected) in [
+            ("update-pending", None, true, failed),
+            ("update-pending", None, false, failed),
+            ("running", None, true, None),
+            ("running", Some(shown), true, None),
+            // The next sync of the failed update, without claims, writes nothing again, unless
+            // its owner asked for a retry.
+            ("update-failed", Some(refused.clone()), false, None),
+            ("update-failed+retry", Some(refused.clone()), false, failed),
+        ] {
+            let retry = status.ends_with("+retry");
+            let mut record = pull_record_in_cluster(
+                status.trim_end_matches("+retry"),
+                alien_core::KubernetesClusterOwnership::Existing,
+            );
+            record.retry_requested = retry;
+            record.error = error;
+            for id in ["first", "second"] {
+                record
+                    .input_values
+                    .insert(id.to_string(), json!(format!("value-of-{id}")));
+            }
+            let sync = sync_with_options(
+                record,
+                Arc::new(UnresolvableManagementIdentity),
+                None,
+                SyncOptions {
+                    stack: Stack::new("app".to_string())
+                        .inputs(vec![
+                            input("first", None),
+                            input("second", Some(vec!["web"])),
+                        ])
+                        .build(),
+                    claims,
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(sync.status, StatusCode::BAD_REQUEST, "{}", sync.response);
+            let answered = sync.response.to_string();
+            assert!(answered.contains("'API_KEY'") && answered.contains("'second'"), "{answered}");
+            let failed = sync
+                .reconciled
+                .iter()
+                .find(|data| data.state.status.is_failed());
+            assert_eq!(
+                failed.map(|data| data.state.status),
+                expected,
+                "{status}, claims {claims}"
+            );
+            if let Some(failed) = failed {
+                assert!(!failed.state.retry_requested, "{status}");
+                let error = serde_json::to_string(&failed.state.error).unwrap();
+                assert!(
+                    ["'first'", "'second'", "'API_KEY'", "'web'"]
+                        .iter()
+                        .all(|name| error.contains(name)),
+                    "{error}"
+                );
+                assert!(!error.contains("value-of"), "{error}");
+            }
+        }
+    }
+
     /// The reported case: a control plane supplies the config and stacks, the
     /// manager's loop starts the update, and `alien deploy` acquires it. The
     /// acquired config must be the one the loop runs with, or the second
@@ -6833,6 +7125,7 @@ async fn agent_sync(
                     {
                         return error.into_response();
                     }
+                    show_inputs_not_applied(&state, &deployment, &mut saved_state).await;
                     let generated_slots = match generated_slot_report(&state, &deployment).await {
                         Ok(slots) => slots,
                         Err(response) => return response,
@@ -7189,7 +7482,7 @@ async fn agent_sync(
                     match build_pull_target(
                         &state,
                         &deployment,
-                        r,
+                        r.clone(),
                         management_config,
                         agent_token,
                         req.supports_pod_security,
@@ -7198,7 +7491,39 @@ async fn agent_sync(
                     .await
                     {
                         Ok(target) => Some(target),
-                        Err(response) => return response,
+                        Err(response) => {
+                            return match pull_inputs_refusal(&state, &deployment).await {
+                                // Already saved, with no claim to release and no retry to
+                                // answer: nothing to write again.
+                                Some(error)
+                                    if execution_claim.is_none()
+                                        && !deployment.retry_requested
+                                        && deployment.status.ends_with("-failed")
+                                        && deployment
+                                            .error
+                                            .as_ref()
+                                            .and_then(|saved| saved.get("message"))
+                                            .and_then(|message| message.as_str())
+                                            == Some(error.message.as_str()) =>
+                                {
+                                    error.into_response()
+                                }
+                                Some(error) => {
+                                    save_pull_render_failure(
+                                        &state,
+                                        &subject,
+                                        &deployment,
+                                        &r,
+                                        &req.session,
+                                        execution_claim,
+                                        true,
+                                        error,
+                                    )
+                                    .await
+                                }
+                                None => response,
+                            }
+                        }
                     }
                 }
             }
@@ -7423,11 +7748,12 @@ async fn agent_sync(
     .into_response()
 }
 
-/// Answers a sync whose target can't render because the management identity
-/// doesn't resolve. Under the execution claim this sync acquired, the failure
-/// is saved in the phase's failed status, so it shows on the deployment and the
-/// target isn't offered again until a retry; without one (an Operator that
-/// predates claims) the Operator gets the error on each sync.
+/// Answers a sync whose target can't render: the management identity doesn't
+/// resolve, or stack inputs conflict. Under the execution claim this sync
+/// acquired, the failure is saved in the phase's failed status, so it shows on
+/// the deployment and the target isn't offered again until a retry. Without a
+/// claim only a refusal is saved, where the store has no claims; otherwise the
+/// Operator gets the error on each sync.
 async fn save_pull_render_failure(
     state: &AppState,
     subject: &crate::auth::Subject,

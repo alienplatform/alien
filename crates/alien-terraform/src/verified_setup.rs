@@ -6,7 +6,9 @@
 //! 1. `this` reserves the deployment ID with the enrollment code.
 //! 2. The module writes a setup record (JSON) to a bucket it owns, at
 //!    `setup/<setup_reservation_id>/intent.json`. Only the managing identity
-//!    may read that object and list that exact key.
+//!    may read that object and list that exact key. On AWS, when its own policy
+//!    allows no S3 action, it reads through `<setup_reservation_id>-management`,
+//!    a role that can only read that object and list its bucket.
 //! 3. `setup_observe` asks the manager to read the record and activate the
 //!    deployment. It carries no token. It carries the code, which the manager
 //!    uses only after it has read the record.
@@ -31,7 +33,21 @@ use crate::{
 };
 
 /// README section for modules that offer verified setup.
-pub(crate) const README_INPUTS: &str = "Verified setup (instead of `token`):\n\n- `setup_reservation_id`: deployment ID reserved for this setup.\n- `enrollment_code`: one-use code issued with the reservation. It is valid for one hour and needed only until the first apply succeeds.\n- `setup_record_bucket`: name of a new bucket this module creates. It holds the setup record at `setup/<setup_reservation_id>/intent.json`, which only the managing identity can read. The manager reads it to activate the deployment, and checks that it is gone before it deletes the deployment on `terraform destroy`.\n\nSet either `token` or `setup_reservation_id`. A module applied with `token` keeps registering with it.";
+pub(crate) fn readme_inputs(target: TerraformTarget) -> String {
+    let reader_role = match target.cloud_platform() {
+        alien_core::Platform::Gcp => "",
+        _ => "- `management_external_id`: the ExternalId from the setup page, which the management roles require. With verified setup it also creates the role `<setup_reservation_id>-management`: the managing identity can assume it, with that ExternalId, to read the setup record and list its bucket, and nothing else. A managing identity that can only assume roles reads the record through it; without it, such an identity cannot activate the deployment. Keep the value set afterwards: removing it deletes the role, and `terraform destroy` of an active deployment managed by such an identity then cannot finish.\n",
+    };
+    format!("Verified setup (instead of `token`):\n\n- `setup_reservation_id`: deployment ID reserved for this setup.\n- `enrollment_code`: one-use code issued with the reservation. It is valid for one hour and needed only until the first apply succeeds.\n- `setup_record_bucket`: name of a new bucket this module creates. It holds the setup record at `setup/<setup_reservation_id>/intent.json`, which only the managing identity can read. The manager reads the record to activate the deployment, and checks that it is gone before it deletes the deployment on `terraform destroy`.\n{reader_role}\nSet either `token` or `setup_reservation_id`. A module applied with `token` keeps registering with it.")
+}
+
+/// The validation of `setup_reservation_id`, and the longest value it admits.
+pub(crate) const SETUP_RESERVATION_ID_CONDITION: &str = "var.setup_reservation_id == null || can(regex(\"^[A-Za-z0-9_-]{1,128}$\", var.setup_reservation_id))";
+pub(crate) const SETUP_RESERVATION_ID_CHARS: usize = 128;
+
+/// The validation of `setup_record_bucket`, and the longest value it admits.
+pub(crate) const SETUP_RECORD_BUCKET_CONDITION: &str = "var.setup_record_bucket == null || can(regex(\"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$\", var.setup_record_bucket))";
+pub(crate) const SETUP_RECORD_BUCKET_CHARS: usize = 63;
 
 /// Resource label of the post-record activation resource.
 pub(crate) const OBSERVE_LABEL: &str = "setup_observe";
@@ -67,7 +83,7 @@ pub(crate) fn variables(target: TerraformTarget) -> Vec<Block> {
             "Deployment ID reserved for verified setup. Set it with setup_record_bucket, and with enrollment_code on the first apply, instead of token.",
             false,
             Some((
-                "var.setup_reservation_id == null || can(regex(\"^[A-Za-z0-9_-]{1,128}$\", var.setup_reservation_id))",
+                SETUP_RESERVATION_ID_CONDITION,
                 "setup_reservation_id must be 1-128 letters, numbers, underscores or hyphens.",
             )),
         ),
@@ -82,7 +98,7 @@ pub(crate) fn variables(target: TerraformTarget) -> Vec<Block> {
             &format!("Name of a new {bucket_kind} bucket that this module creates to hold the setup record. Required with setup_reservation_id."),
             false,
             Some((
-                "var.setup_record_bucket == null || can(regex(\"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$\", var.setup_record_bucket))",
+                SETUP_RECORD_BUCKET_CONDITION,
                 "setup_record_bucket must be 3-63 lowercase letters, numbers, dots or hyphens, starting and ending with a letter or number.",
             )),
         ),
@@ -187,7 +203,7 @@ pub(crate) fn reserve_preconditions(target: TerraformTarget) -> Vec<Block> {
     .collect()
 }
 
-/// Bucket resources the manager needs for both activation and the absence
+/// Resources the manager needs for both activation and the absence
 /// check on destroy. `this` depends on them so they outlive it.
 pub(crate) fn reserve_dependencies(target: TerraformTarget) -> Vec<Expression> {
     let addresses: &[&str] = match target.cloud_platform() {
@@ -201,6 +217,7 @@ pub(crate) fn reserve_dependencies(target: TerraformTarget) -> Vec<Expression> {
             "aws_s3_bucket.setup_record",
             "aws_s3_bucket_public_access_block.setup_record",
             "aws_s3_bucket_policy.setup_record",
+            "aws_iam_role_policy.setup_record",
         ],
     };
     addresses.iter().map(expr::raw).collect()
@@ -318,6 +335,20 @@ fn quoted(value: &str) -> String {
 
 /// The managing role reads the exact record and lists only its key. A
 /// complete listing without the key is how the manager proves deletion.
+///
+/// The bucket policy alone does not let a role of another account in: that
+/// role's own policy must allow the read too. A managing role that may only
+/// assume `*-management` roles reads through the role below instead. Its trust
+/// always requires the ExternalId, so without one the role is not created.
+///
+/// To prove deletion the manager first reads the object, and needs S3's 404:
+/// S3 gives it only to a caller that may list the bucket, and answers 403
+/// otherwise. AWS does not document whether a grant limited to a prefix counts.
+/// The role, new here, lists its bucket without one; the bucket policy keeps the
+/// prefix it always had. The bucket holds nothing but the record.
+///
+/// The role name `<id>-management` must fit IAM's 64 characters, so IDs over 53
+/// are refused, and must not be the management role `<resource prefix>-management`.
 const AWS_RECORD: &str = r#"
 resource "aws_s3_bucket" "setup_record" {
   count  = local.setup_record_enabled ? 1 : 0
@@ -357,6 +388,62 @@ resource "aws_s3_bucket_policy" "setup_record" {
     ]
   })
   depends_on = [aws_s3_bucket_public_access_block.setup_record]
+}
+
+resource "aws_iam_role" "setup_record" {
+  count       = local.setup_record_enabled && nonsensitive(var.management_external_id != "") ? 1 : 0
+  name        = "${var.setup_reservation_id}-management"
+  description = "Reads this deployment's setup record, and nothing else."
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "AllowManagingRole"
+        Effect    = "Allow"
+        Principal = { AWS = var.managing_role_arn }
+        Action    = "sts:AssumeRole"
+        Condition = {
+          StringEquals = {
+            "aws:PrincipalArn" = var.managing_role_arn
+            "sts:ExternalId"   = var.management_external_id
+          }
+        }
+      },
+    ]
+  })
+  lifecycle {
+    precondition {
+      condition     = length(var.setup_reservation_id) <= 53
+      error_message = "setup_reservation_id must be at most 53 characters to name its management role: use the deployment ID from the setup page."
+    }
+    precondition {
+      condition     = var.setup_reservation_id != local.resource_prefix
+      error_message = "setup_reservation_id must differ from resource_prefix: both name a management role. Use the deployment ID from the setup page."
+    }
+  }
+}
+
+resource "aws_iam_role_policy" "setup_record" {
+  count = length(aws_iam_role.setup_record)
+  name  = "read-setup-record"
+  role  = aws_iam_role.setup_record[0].id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "ReadSetupRecord"
+        Effect   = "Allow"
+        Action   = "s3:GetObject"
+        Resource = "${aws_s3_bucket.setup_record[0].arn}/${local.setup_record_key}"
+      },
+      {
+        Sid      = "ListSetupRecord"
+        Effect   = "Allow"
+        Action   = "s3:ListBucket"
+        Resource = aws_s3_bucket.setup_record[0].arn
+      },
+    ]
+  })
 }
 
 resource "aws_s3_object" "setup_record" {

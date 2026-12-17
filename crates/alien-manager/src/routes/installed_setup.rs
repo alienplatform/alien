@@ -512,6 +512,7 @@ async fn prepare_target(
                     &stack_state,
                 ),
             deployment: None,
+            predates_daemon_secrets_reader: false,
         },
         &settings,
     )
