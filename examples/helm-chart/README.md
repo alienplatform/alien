@@ -121,14 +121,17 @@ project directory, sign in and approve the code in your browser.
 alien login
 ```
 
-Return to the project directory. `alien init` writes and commits `alien.yaml`, the operator
-dependency and the pull Secret; review the commit before releasing.
+Return to the project directory. `alien init` writes `alien.yaml`, the operator dependency
+and the pull Secret, and leaves them uncommitted. Read them, then commit them before releasing:
+a release is named by its commit.
 
 <!-- verify -->
 ```sh
 alien init --non-interactive
-git show --stat
+git add -A
+git diff --cached --stat
 cat alien.yaml
+git commit --quiet -m "Add Alien"
 ```
 
 ### Publish and install with Alien
