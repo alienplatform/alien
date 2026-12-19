@@ -39,15 +39,17 @@ alien login
 ```
 
 Return to the project directory. `alien init` finds the chart and the Terraform folder, writes
-`alien.yaml` with both templates and adds the operator to the chart. Review the changes, then
-commit them.
+`alien.yaml` with both templates and adds the operator to the chart. Read the changes with
+`git status` and `git diff` (or `git show` if `alien init` committed them), and commit them if they
+aren't yet.
 
 <!-- verify -->
 ```sh
 alien init --non-interactive
 git status --short
+git diff
 cat alien.yaml
-git add -A && git commit --quiet -m "Add Alien"
+git add -A && { git diff --cached --quiet || git commit --quiet -m "Add Alien"; }
 ```
 
 `alien check` reports that Terraform installs the chart: `chart = var.chart` and

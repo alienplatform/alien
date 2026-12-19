@@ -85,8 +85,14 @@ Terraform and the cluster trust it.
 terraform destroy
 ```
 
-This removes the Helm release: the API, Postgres and the operator. Helm can stop the operator
-before the API pod exits. The database claim and password Secret remain in the app namespace,
-and the operator namespace remains with its ServiceAccount. The operator's identity, state and
-pull Secrets are removed, so a new install needs a new setup link. Both namespaces remain. Keep
-the database password with the claim if you plan to use the data again.
+This removes the Helm release: the API, Postgres and the operator, and the operator's identity,
+state and pull Secrets, so a new install needs a new setup link. These stay:
+
+- the namespace and the operator's namespace, `<namespace>-acme-operator`
+- Postgres's volume claim and its volume, and the Secret `acme-postgres` with its password
+- the operator's ServiceAccount
+- the ConfigMap `acme-live-settings` in the namespace
+
+Keep the password Secret with the claim if you plan to use the data again. To remove the rest,
+delete both namespaces. The storage class decides whether the volume is deleted with its claim.
+Back up any data you need first.
