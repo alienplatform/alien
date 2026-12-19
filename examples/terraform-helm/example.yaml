@@ -1,0 +1,5 @@
+description: An API and its Postgres database, shipped as the vendor's Terraform that installs the vendor's Helm chart into a Kubernetes cluster the customer already runs
+runs_on: [kubernetes]
+where: [aws, gcp, azure, on_prem]
+packaging: [helm, terraform]
+alien_files: [alien.yaml, chart/Chart.yaml, chart/values.yaml]

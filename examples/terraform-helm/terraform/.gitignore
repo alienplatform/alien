@@ -1,0 +1,5 @@
+# State holds the chart pull credential.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars

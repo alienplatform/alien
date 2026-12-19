@@ -1,0 +1,64 @@
+name: Example terraform-helm
+
+# The terraform-helm example's own checks: the api's type check and its tests against Postgres in
+# Docker, the chart's lint and render checks, and its Terraform's format and validation. Runs only
+# when the example or this file changes.
+# Node is the lowest the example's package.json accepts.
+on:
+  pull_request:
+    paths:
+      - 'examples/terraform-helm/**'
+      - '.github/workflows/example-terraform-helm.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: example-terraform-helm-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  example-terraform-helm:
+    name: Example terraform-helm
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: examples/terraform-helm
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.18.0
+          cache: npm
+          cache-dependency-path: examples/terraform-helm/api/package-lock.json
+
+      - uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+
+      - name: Install the api's dependencies
+        run: npm ci
+        working-directory: examples/terraform-helm/api
+
+      - name: Type check
+        run: npm run typecheck
+        working-directory: examples/terraform-helm/api
+
+      - name: API tests against Postgres
+        run: npm test
+        working-directory: examples/terraform-helm/api
+
+      - name: Chart checks
+        run: ./test-chart.sh
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.11.4
+          terraform_wrapper: false
+
+      - name: Terraform checks
+        run: terraform fmt -check && terraform init -backend=false && terraform validate
+        working-directory: examples/terraform-helm/terraform
