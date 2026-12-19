@@ -65,6 +65,8 @@ resource "helm_release" "acme" {
   ]
   set_wo_revision = 1
 
+  values = [yamlencode({ "${var.chart}-operator" = { identityProof = { enabled = var.identity_proof } } })]
+
   lifecycle {
     ignore_changes = [version]
   }

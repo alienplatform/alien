@@ -71,7 +71,8 @@ alien links create --group Acme
 
 Send the printed link to the customer. Their setup page offers the Terraform files and the
 enrollment code, and no Helm command. The page writes `install.auto.tfvars.json` with the inputs it
-knows: `registry`, `chart` and `namespace`. Terraform asks the customer for what only they know:
+knows: `registry`, `chart` and `namespace`, and `identity_proof = true` for a link made with
+`--runtime eks`, `gke` or `aks`. Terraform asks the customer for what only they know:
 the kubeconfig, and the enrollment code at the page's hidden prompt.
 [terraform/README.md](terraform/README.md) walks them through it.
 

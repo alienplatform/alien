@@ -37,3 +37,9 @@ variable "ca_bundle" {
   type        = string
   default     = null
 }
+
+variable "identity_proof" {
+  description = "Whether the operator proves its cloud identity when it registers. The setup page's install.auto.tfvars.json sets it to true for a link made with --runtime eks, gke or aks."
+  type        = bool
+  default     = false
+}
