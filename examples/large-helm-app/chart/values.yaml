@@ -44,8 +44,6 @@ images:
     tag: v2.46.0
     digest: sha256:933fcd3f523338c847b88ef84a7145fb2fcb7b9917f08418612afeaaa2001777
 
-logLevel: info
-
 # Resources of Acme's five services. Small, so the whole product fits a kind or k3s cluster.
 resources:
   requests:

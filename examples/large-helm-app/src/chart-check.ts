@@ -163,6 +163,14 @@ test("the release leaves shared settings to the installer", () => {
   assert.deepEqual(values.global, {})
 })
 
+// Kubernetes prefers a container's own env to envFrom, so a LOG_LEVEL here would hide a log_level
+// setting the vendor connects with envFrom; the services default to info when it is unset.
+test("no container sets LOG_LEVEL itself, so a connected setting reaches the app", () => {
+  for (const w of workloads(render(...BASE)))
+    for (const c of containers(w))
+      assert.ok(!(c.env ?? []).some((e: K8s) => e.name === "LOG_LEVEL"), `${w.metadata.name}/${c.name}`)
+})
+
 test("global settings reach every workload and every container", () => {
   const ca = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
   const objects = render(
