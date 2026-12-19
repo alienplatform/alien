@@ -59,6 +59,9 @@ and signs in with it, so the code is not asked for again. The kubeconfig's user 
 read that Secret. If the operator is down for over an hour, the pull token expires and plans fail
 until the operator renews it.
 
+When `<namespace>-acme-operator` is longer than 63 characters, the chart shortens it and ends it with
+a short hash. `kubectl get namespaces` shows the name in use.
+
 State holds the one-hour, pull-only token. Protect state, backups and access to Kubernetes Secrets,
 and keep them out of Git.
 
@@ -88,7 +91,8 @@ terraform destroy
 This removes the Helm release: the API, Postgres and the operator, and the operator's identity,
 state and pull Secrets, so a new install needs a new setup link. These stay:
 
-- the namespace and the operator's namespace, `<namespace>-acme-operator`
+- the namespace and the operator's namespace, `<namespace>-acme-operator` or its shortened form (see
+  [Later plans](#later-plans))
 - Postgres's volume claim and its volume, and the Secret `acme-postgres` with its password
 - the operator's ServiceAccount
 - the ConfigMap `acme-live-settings` in the namespace
