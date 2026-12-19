@@ -361,8 +361,6 @@ spec:
           env:
             - name: PORT
               value: "8080"
-            - name: LOG_LEVEL
-              value: {{ $ctx.Values.logLevel | quote }}
             {{- include "acme.globalEnv" $ctx | nindent 12 }}
             {{- .env | nindent 12 }}
           readinessProbe:
