@@ -81,9 +81,9 @@ terraform destroy
 unset TF_VAR_setup_code
 ```
 
-This removes the Helm release, including the API, Postgres and operator workloads.
-Both namespaces remain. The release namespace keeps the Postgres volume claim,
-its data and password Secret, and the pull Secret. The operator namespace keeps
-its service account, identity, state, launch and pull Secrets. Completed launcher
-Jobs and their pods may still be present. Keep the database password with the
+This removes the Helm release, including the API, Postgres and operator workloads, the
+pull Secret, the operator's identity, state, launch and pull Secrets and its launcher
+Jobs. Both namespaces remain. The release namespace keeps the Postgres volume claim and
+its password Secret, and the operator namespace keeps its service account.
+Keep the database password with the
 volume if you plan to use the data again.
