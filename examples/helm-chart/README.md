@@ -191,9 +191,9 @@ diff -u <(echo "$before") <(echo "$after")
 ```
 
 Remove the install. Helm can stop the operator before the API pod exits.
-The database claim, password and pull Secret remain in the app namespace.
-Helm also keeps the operator namespace with its ServiceAccount, identity, state, launch and
-pull Secrets so a reinstall can reuse the identity.
+The database claim and password Secret remain in the app namespace, and the operator
+namespace remains with its ServiceAccount. The operator's identity, state and pull Secrets
+are removed, so a new install needs a new setup link.
 
 <!-- verify -->
 ```sh
@@ -207,9 +207,9 @@ Only do this after uninstall if both namespaces belong exclusively to this examp
 the namespace names first. With the default install in `$NAMESPACE` (`acme-production`), the
 operator runs in `$NAMESPACE-acme-operator`. Adjust the first line below if your operator
 namespace differs.
-Deleting these namespaces removes the remaining Secrets, ServiceAccounts and claims and
-forgets the operator identity. The storage class determines whether the underlying volumes
-are deleted. Back up any data you need first. A fresh install after erasure needs a new setup link.
+Deleting these namespaces removes the remaining Secrets, ServiceAccounts and claims. The
+storage class determines whether the underlying volumes are deleted. Back up any data you
+need first.
 
 <!-- verify -->
 ```sh
@@ -225,8 +225,6 @@ After confirming the contents, delete the app namespace first.
 kubectl delete namespace "$NAMESPACE"
 kubectl delete namespace "$OPERATOR_NAMESPACE"
 ```
-
-Have a setup link? [Install the release with Terraform](terraform/README.md).
 
 ## Argo CD and other renderers
 
