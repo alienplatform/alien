@@ -1,5 +1,0 @@
-# State holds the setup code and the chart pull credential.
-.terraform/
-*.tfstate
-*.tfstate.*
-*.tfvars

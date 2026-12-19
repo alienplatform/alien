@@ -242,8 +242,6 @@ kubectl delete validatingadmissionpolicybinding "$policy"
 kubectl delete validatingadmissionpolicy "$policy"
 ```
 
-Have a setup link? [Install the release with Terraform](terraform/README.md).
-
 ## Argo CD and other renderers
 
 The chart generates Postgres's password once and reads it back from the cluster on every
