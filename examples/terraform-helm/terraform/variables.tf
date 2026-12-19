@@ -43,3 +43,9 @@ variable "identity_proof" {
   type        = bool
   default     = false
 }
+
+variable "customer_settings" {
+  description = "The customer's settings by setting id. The setup page's install.auto.tfvars.json fills it when the release has settings the customer gives at install."
+  type        = any
+  default     = {}
+}
