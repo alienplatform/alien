@@ -543,15 +543,19 @@ pub fn registered_subnet_refs(prefix: &str, kind: &str) -> CfExpression {
 
 /// Per-AZ availability-zone names for the setup registration, chosen whole by zone count.
 pub fn availability_zone_names(ctx: &EmitContext<'_>) -> CfExpression {
-    let zones = if super::eks_availability_zones::required(ctx) {
-        super::eks_availability_zones::zones("ZoneNames")
-    } else {
-        get_azs()
-    };
+    let eks = super::eks_availability_zones::required(ctx);
     complete_lists_by_zone_count(
         CONDITION_NETWORK_AZ3,
         CONDITION_NETWORK_AZ2,
-        (0..3).map(|index| select(index, zones.clone())).collect(),
+        (0..3)
+            .map(|index| {
+                if eks {
+                    select(index, super::eks_availability_zones::zones("ZoneNames"))
+                } else {
+                    super::machine_availability_zones::zone(ctx, index)
+                }
+            })
+            .collect(),
     )
 }
 

@@ -1,9 +1,12 @@
 use crate::{
     dependencies::validate_acyclic,
     emitters::{
-        aws::helpers::{
-            list_parameter_value, CONDITION_HAS_MANAGEMENT_EXTERNAL_ID,
-            PARAM_MANAGEMENT_EXTERNAL_ID,
+        aws::{
+            helpers::{
+                list_parameter_value, CONDITION_HAS_MANAGEMENT_EXTERNAL_ID,
+                PARAM_MANAGEMENT_EXTERNAL_ID,
+            },
+            machine_availability_zones,
         },
         enabled,
     },
@@ -1979,6 +1982,24 @@ fn add_standard_parameters(
     );
 
     add_network_parameters(template, stack, settings.network.as_ref(), target);
+    if selects_zones_for_machines(stack, settings, target) {
+        template.parameters.insert(
+            machine_availability_zones::PARAMETER.to_string(),
+            string_parameter(
+                "Only used with create-new. true: the new VPC takes only zones that offer the \
+                 machines selected when it first takes each zone; a machine changed later is not \
+                 checked against zones already taken. \
+                 Set it when the stack is created and never change it: a later change can make \
+                 CloudFormation replace the stack's subnets in other zones, which fails.",
+                Some("false".to_string()),
+                Some(vec![
+                    CfExpression::from("false"),
+                    CfExpression::from("true"),
+                ]),
+                false,
+            ),
+        );
+    }
     if !target.is_kubernetes()
         && alien_core::sandbox_egress::stack_declares_image_connections(stack)
     {
@@ -3061,6 +3082,15 @@ fn add_standard_conditions(
                 condition_ref(CONDITION_NETWORK_AZ3),
             ]),
         );
+        if selects_zones_for_machines(stack, settings, target) {
+            template.conditions.insert(
+                machine_availability_zones::CONDITION.to_string(),
+                CfExpression::and([
+                    equals_ref(PARAM_NETWORK_MODE, "create-new"),
+                    equals_ref(machine_availability_zones::PARAMETER, "true"),
+                ]),
+            );
+        }
     }
     if has_dynamic_aws_network_settings(settings.network.as_ref()) || has_created_network {
         template.conditions.insert(
@@ -3083,6 +3113,16 @@ fn add_standard_conditions(
             }
         }
     }
+}
+
+/// Whether setup creates the network and the template offers `SelectZonesForMachines`.
+fn selects_zones_for_machines(
+    stack: &Stack,
+    settings: &StackSettings,
+    target: CloudFormationTarget,
+) -> bool {
+    machine_availability_zones::required(stack, target.is_kubernetes())
+        && stack_has_created_network(stack, settings.setup_management, target)
 }
 
 fn stack_has_created_network(
@@ -3121,7 +3161,13 @@ fn add_console_interface_metadata(
     uses_custom_registration: bool,
     profile: alien_core::SetupConfigurationProfile,
 ) {
-    let network_parameters = network_parameter_names(settings.network.as_ref());
+    let mut network_parameters = network_parameter_names(settings.network.as_ref());
+    if template
+        .parameters
+        .contains_key(machine_availability_zones::PARAMETER)
+    {
+        network_parameters.push(machine_availability_zones::PARAMETER);
+    }
     let compute_parameters = compute_parameter_names(stack, settings.compute.as_ref());
     let registration_parameters = if uses_custom_registration {
         vec![PARAM_TOKEN, PARAM_MANAGING_ROLE_ARN]
@@ -3200,7 +3246,7 @@ fn add_console_interface_metadata(
             "Image account ID",
         );
     }
-    for parameter in network_parameter_names(settings.network.as_ref()) {
+    for &parameter in &network_parameters {
         let label = match parameter {
             PARAM_VPC_CIDR => "VPC CIDR",
             PARAM_AVAILABILITY_ZONES => "Availability zones",
@@ -3209,6 +3255,7 @@ fn add_console_interface_metadata(
             PARAM_PRIVATE_SUBNET_IDS => "Private subnet IDs",
             PARAM_SECURITY_GROUP_IDS => "Security group IDs",
             PARAM_NETWORK_MODE => "Network",
+            machine_availability_zones::PARAMETER => "Zones that offer the machines",
             _ => continue,
         };
         insert_parameter_label(&mut parameter_labels, parameter, label);
@@ -3463,7 +3510,7 @@ fn compute_data_disk_parameter_name(pool_id: &str) -> String {
     format!("Compute{}DataDiskGib", pascal_identifier(pool_id))
 }
 
-fn compute_machine_parameter_name(pool_id: &str) -> String {
+pub(crate) fn compute_machine_parameter_name(pool_id: &str) -> String {
     format!("Compute{}Machine", pascal_identifier(pool_id))
 }
 

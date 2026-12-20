@@ -11,10 +11,9 @@
 use crate::{
     emitter::CfEmitter,
     emitters::aws::helpers::{
-        availability_zone_names, az_condition, existing_security_group_id, get_azs,
-        list_parameter_value, registered_subnet_refs, required_logical_id, resource_config, select,
-        tags, CONDITION_HAS_VPC_CIDR, PARAM_PRIVATE_SUBNET_IDS, PARAM_PUBLIC_SUBNET_IDS,
-        PARAM_VPC_CIDR,
+        availability_zone_names, az_condition, existing_security_group_id, list_parameter_value,
+        registered_subnet_refs, required_logical_id, resource_config, select, tags,
+        CONDITION_HAS_VPC_CIDR, PARAM_PRIVATE_SUBNET_IDS, PARAM_PUBLIC_SUBNET_IDS, PARAM_VPC_CIDR,
     },
     template::{CfExpression, CfResource},
 };
@@ -223,10 +222,12 @@ impl CfEmitter for AwsNetworkEmitter {
 fn created_network_resources(ctx: &EmitContext<'_>) -> Result<Vec<CfResource>> {
     let prefix = required_logical_id(ctx)?;
     let eks = super::eks_availability_zones::required(ctx);
-    let zones = if eks {
-        super::eks_availability_zones::zones("ZoneIds")
-    } else {
-        get_azs()
+    let zone = |index: usize| {
+        if eks {
+            select(index, super::eks_availability_zones::zones("ZoneIds"))
+        } else {
+            super::machine_availability_zones::zone(ctx, index)
+        }
     };
     let zone_property = if eks {
         "AvailabilityZoneId"
@@ -236,7 +237,7 @@ fn created_network_resources(ctx: &EmitContext<'_>) -> Result<Vec<CfResource>> {
     let mut resources = if eks {
         super::eks_availability_zones::resources(ctx, CfExpression::ref_("AvailabilityZones"))
     } else {
-        Vec::new()
+        super::machine_availability_zones::resources(ctx)
     };
 
     let vpc_id = network_id(prefix, "Vpc");
@@ -287,7 +288,7 @@ fn created_network_resources(ctx: &EmitContext<'_>) -> Result<Vec<CfResource>> {
             .insert("VpcId".to_string(), CfExpression::ref_(&vpc_id));
         public_subnet
             .properties
-            .insert(zone_property.to_string(), select(index, zones.clone()));
+            .insert(zone_property.to_string(), zone(index));
         public_subnet.properties.insert(
             "CidrBlock".to_string(),
             select(index, cidr_blocks(&vpc_id, 6)),
@@ -310,7 +311,7 @@ fn created_network_resources(ctx: &EmitContext<'_>) -> Result<Vec<CfResource>> {
             .insert("VpcId".to_string(), CfExpression::ref_(&vpc_id));
         private_subnet
             .properties
-            .insert(zone_property.to_string(), select(index, zones.clone()));
+            .insert(zone_property.to_string(), zone(index));
         private_subnet.properties.insert(
             "CidrBlock".to_string(),
             select(index + 3, cidr_blocks(&vpc_id, 6)),
@@ -488,7 +489,7 @@ fn created_network_resources(ctx: &EmitContext<'_>) -> Result<Vec<CfResource>> {
                     .insert("VpcId".to_string(), CfExpression::ref_(&vpc_id));
                 subnet
                     .properties
-                    .insert(zone_property.to_string(), select(index, zones.clone()));
+                    .insert(zone_property.to_string(), zone(index));
                 subnet.properties.insert(
                     "CidrBlock".to_string(),
                     select(index + offset, cidr_blocks(&vpc_id, 12)),
