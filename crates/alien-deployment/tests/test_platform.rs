@@ -1627,7 +1627,8 @@ async fn running_deployment_with_setup_target(
         .and_then(|metadata| metadata.prepared_stack.as_ref())
         .expect("running deployment has prepared stack")
         .setup_update_digest();
-    let with_storage = create_test_stack_with_storage("test-stack", "setup-storage", "test-function");
+    let with_storage =
+        create_test_stack_with_storage("test-stack", "setup-storage", "test-function");
     let target = run_to_completion(create_initial_state(with_storage.clone()), config.clone())
         .await
         .runtime_metadata
@@ -1681,7 +1682,10 @@ async fn a_running_deployment_drops_an_authorization_issued_for_another_release(
         codes.push(inner.code.clone());
         source = inner.source.as_deref();
     }
-    assert!(codes.iter().any(|c| c == "DEPLOYMENT_SETUP_REQUIRED"), "{codes:?}");
+    assert!(
+        codes.iter().any(|c| c == "DEPLOYMENT_SETUP_REQUIRED"),
+        "{codes:?}"
+    );
 }
 
 #[tokio::test]
@@ -2497,8 +2501,73 @@ async fn denied_delete_leaves_the_deployment_delete_failed_with_the_resource_nam
     );
     let headline = alien_deployment::deployment_headline_error_from_state(&state)
         .expect("a DeleteFailed deployment has a headline error");
+    assert_eq!(headline.code, "DELETE_ACCESS_LOST", "{headline:?}");
+    assert!(!headline.retryable);
+    for expected in [
+        "the management role was denied deleting 'denied-fn'",
+        "these resources may be left in the cloud account: 'denied-fn' (worker)",
+        "`alien deployments delete <deployment-id> --force test deployment`",
+    ] {
+        assert!(
+            headline.message.contains(expected),
+            "{expected:?} missing from {:?}",
+            headline.message
+        );
+    }
+    let summary = headline
+        .source
+        .as_deref()
+        .expect("the resource errors stay under the explanation");
+    assert_eq!(summary.code, "DEPLOYMENT_FAILED");
     assert!(
-        format!("{headline:?}").contains("denied-fn"),
+        format!("{summary:?}").contains("REMOTE_ACCESS_DENIED"),
+        "the denial stays in the chain: {summary:?}"
+    );
+}
+
+/// A delete that fails for any reason other than a denial keeps the resource error summary:
+/// only a denial means the management role lost access.
+#[tokio::test]
+async fn a_delete_that_fails_without_a_denial_keeps_the_resource_errors() {
+    let _vault = test_vault_env().await;
+
+    let mut stack = create_test_stack("test-stack", "failing-fn");
+    let mut worker = stack.resources["failing-fn"]
+        .config
+        .downcast_ref::<Worker>()
+        .expect("a worker")
+        .clone();
+    worker.environment.insert(
+        "SIMULATE_DELETE_FAILURE_COUNT".to_string(),
+        "1000".to_string(),
+    );
+    stack
+        .resources
+        .get_mut("failing-fn")
+        .expect("the worker entry")
+        .config = alien_core::Resource::new(worker);
+    let config = create_test_config("hash_v1", false);
+    let mut state = run_to_completion(create_initial_state(stack), config.clone()).await;
+    assert_eq!(state.status, DeploymentStatus::Running);
+
+    start_delete(&mut state);
+    let state = run_until_status(
+        state,
+        config,
+        &[
+            DeploymentStatus::TeardownRequired,
+            DeploymentStatus::DeleteFailed,
+            DeploymentStatus::Deleted,
+        ],
+    )
+    .await;
+
+    assert_eq!(state.status, DeploymentStatus::DeleteFailed);
+    let headline = alien_deployment::deployment_headline_error_from_state(&state)
+        .expect("a DeleteFailed deployment has a headline error");
+    assert_eq!(headline.code, "DEPLOYMENT_FAILED", "{headline:?}");
+    assert!(
+        format!("{headline:?}").contains("failing-fn"),
         "the headline error names the resource left behind: {headline:?}"
     );
 }

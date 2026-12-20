@@ -1407,7 +1407,7 @@ fn runtime_credential_names() -> [&'static str; 3] {
 }
 
 /// Whether an error, or any error it wraps, is the cloud refusing access.
-fn is_access_denied<T>(error: &AlienError<T>) -> bool
+pub(crate) fn is_access_denied<T>(error: &AlienError<T>) -> bool
 where
     T: alien_error::AlienErrorData + Clone + std::fmt::Debug + serde::Serialize,
 {

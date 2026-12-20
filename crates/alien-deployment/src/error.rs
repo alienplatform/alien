@@ -366,6 +366,25 @@ pub enum ErrorData {
         /// Each waiting resource with its error.
         summary: String,
     },
+
+    /// A delete cannot finish because the cloud account no longer lets the management role do
+    /// it: the role cannot be assumed, or it is denied the deletes. A retry fails the same way
+    /// until setup grants that access again.
+    #[error(
+        code = "DELETE_ACCESS_LOST",
+        message = "Cannot finish deleting the deployment: {reason}. This usually means the installation's setup was removed before the delete finished. If the setup is still installed, rerun it and retry the delete. Otherwise these resources may be left in the cloud account: {leftovers}. Delete them there, then run `{force_delete_command}` to remove the deployment's record",
+        retryable = "false",
+        internal = "false",
+        http_status_code = 403
+    )]
+    DeleteAccessLost {
+        /// What the management role could not do.
+        reason: String,
+        /// The resources runtime cleanup has not deleted yet, with their types.
+        leftovers: String,
+        /// The CLI command that removes the deployment's record without touching the cloud.
+        force_delete_command: String,
+    },
 }
 
 /// Information about a failed resource

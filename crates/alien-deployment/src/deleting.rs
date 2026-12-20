@@ -5,7 +5,7 @@ use alien_core::{
     ownership_policy_for_resource_type, CustomResource, DeletionPolicy, InitialSetupAuthority,
     Platform, ResourceLifecycle, ResourceStatus, SetupManagement, Stack, StackState, StackStatus,
 };
-use alien_error::{AlienError, Context, IntoAlienError};
+use alien_error::{AlienError, Context, ContextError, IntoAlienError};
 use alien_infra::{PlatformServiceProvider, ResourceRegistry, StackExecutor};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -249,8 +249,8 @@ pub async fn handle_deleting(
 
         let mut next = current_cloned;
         next.status = DeploymentStatus::DeleteFailed;
+        next.error = denied_cleanup_error(&step_result.next_state, management, &config);
         next.stack_state = Some(step_result.next_state);
-        next.error = None;
 
         DeploymentStepResult {
             state: next,
@@ -875,6 +875,101 @@ fn is_runtime_cleanup_resource(
         management,
         platform,
     ))
+}
+
+/// The error a delete reports when the management role can no longer do it: `reason`, the
+/// resources runtime cleanup has not deleted, and the command that removes the deployment's
+/// record without touching the cloud.
+pub fn delete_access_lost(
+    reason: String,
+    stack_state: &StackState,
+    management: SetupManagement,
+    deployment_id: Option<&str>,
+    deployment_name: Option<&str>,
+) -> ErrorData {
+    let mut leftovers: Vec<String> = stack_state
+        .resources
+        .iter()
+        .filter(|(_, resource)| resource.status != ResourceStatus::Deleted)
+        // A resource without a lifecycle may be left too, so it is listed.
+        .filter(|(_, resource)| {
+            resource.lifecycle.is_none_or(|lifecycle| {
+                alien_core::removed_by_runtime_cleanup(
+                    resource.config.resource_type().as_ref(),
+                    lifecycle,
+                    management,
+                    stack_state.platform,
+                )
+            })
+        })
+        .map(|(id, resource)| format!("'{id}' ({})", resource.resource_type))
+        .collect();
+    leftovers.sort();
+    let mut leftovers = if leftovers.is_empty() {
+        "none recorded".to_string()
+    } else {
+        leftovers.join(", ")
+    };
+    if !stack_state.resource_prefix.is_empty() {
+        leftovers.push_str(&format!(
+            " (look for cloud objects named with the prefix '{}')",
+            stack_state.resource_prefix
+        ));
+    }
+    ErrorData::DeleteAccessLost {
+        reason,
+        leftovers,
+        force_delete_command: format!(
+            "alien deployments delete {} --force {}",
+            deployment_id.unwrap_or("<deployment-id>"),
+            deployment_name.unwrap_or("<deployment-name>")
+        ),
+    }
+}
+
+/// When every resource whose delete failed was denied by the cloud, the delete says the
+/// management role lost access, wrapping the resource errors. Other failures keep the plain
+/// resource error summary.
+fn denied_cleanup_error(
+    stack_state: &StackState,
+    management: SetupManagement,
+    config: &DeploymentConfig,
+) -> Option<AlienError> {
+    let mut denied = Vec::new();
+    for (resource_id, resource) in &stack_state.resources {
+        let Some(error) = resource
+            .error
+            .as_ref()
+            .filter(|error| error.code != "DEPLOYMENT_INTERRUPTED")
+        else {
+            continue;
+        };
+        if resource.status != ResourceStatus::DeleteFailed
+            || !crate::helpers::is_access_denied(error)
+        {
+            return None;
+        }
+        denied.push(format!("'{resource_id}'"));
+    }
+    if denied.is_empty() {
+        return None;
+    }
+    denied.sort();
+    let summary = crate::helpers::create_aggregated_error_from_stack_state(stack_state)?;
+    Some(
+        summary
+            .context(delete_access_lost(
+                format!(
+                    "the management role was denied deleting {}",
+                    denied.join(", ")
+                ),
+                stack_state,
+                management,
+                config.deployment_id.as_deref(),
+                config.deployment_name.as_deref(),
+            ))
+            .into_generic(),
+    )
 }
 
 /// Whether setup teardown still has work: a resource runtime cleanup leaves to it, or one it
@@ -2047,7 +2142,10 @@ mod tests {
             "nat-gateway",
             "elastic-ip",
         ] {
-            assert!(last(dependent) < first("vpc"), "{dependent} after vpc: {calls:?}");
+            assert!(
+                last(dependent) < first("vpc"),
+                "{dependent} after vpc: {calls:?}"
+            );
         }
     }
 
