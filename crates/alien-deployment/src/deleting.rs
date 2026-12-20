@@ -958,10 +958,7 @@ fn denied_cleanup_error(
     Some(
         summary
             .context(delete_access_lost(
-                format!(
-                    "the management role was denied deleting {}",
-                    denied.join(", ")
-                ),
+                format!("the cloud account denied deleting {}", denied.join(", ")),
                 stack_state,
                 management,
                 config.deployment_id.as_deref(),

@@ -5678,7 +5678,8 @@ mod tests {
                     when.method(httpmock::Method::POST);
                     then.status(status).body(format!(
                         "<ErrorResponse><Error><Type>Sender</Type><Code>{code}</Code>\
-                         <Message>synthetic {code}</Message></Error></ErrorResponse>"
+                         <Message>User: arn:aws:sts::111111111111:assumed-role/manager/session \
+                         is not authorized ({code})</Message></Error></ErrorResponse>"
                     ));
                 })
                 .await;
@@ -5723,6 +5724,14 @@ mod tests {
             for transient in [&unavailable, &throttled] {
                 assert!(transient.retryable, "{transient:?}");
             }
+            // Permanent, but not the account refusing the role: a malformed request, and STS
+            // rejecting the manager's own credentials.
+            let invalid = management_role_assumption_failure(&stack, 400, "ValidationError").await;
+            let own_credentials =
+                management_role_assumption_failure(&stack, 403, "InvalidClientTokenId").await;
+            for permanent in [&invalid, &own_credentials] {
+                assert!(!permanent.retryable, "{permanent:?}");
+            }
             for (error, status, retry_requested, failed_status, code) in [
                 (
                     &denied,
@@ -5759,6 +5768,20 @@ mod tests {
                     "delete-failed",
                     "REMOTE_CREDENTIAL_HANDOFF_FAILED",
                 ),
+                (
+                    &invalid,
+                    DeploymentStatus::DeleteFailed,
+                    true,
+                    "delete-failed",
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                ),
+                (
+                    &own_credentials,
+                    DeploymentStatus::DeletePending,
+                    false,
+                    "delete-failed",
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                ),
             ] {
                 let fixture = Fixture::new_for_platform(status, error.clone(), Platform::Aws).await;
                 let encoded = serde_json::to_string(&stack).unwrap().replace('\'', "''");
@@ -5776,8 +5799,14 @@ mod tests {
                 let record = fixture.record().await;
                 assert_eq!(record.status, failed_status, "{status:?}");
                 assert!(!record.retry_requested, "{status:?}");
-                let saved: AlienError = serde_json::from_value(record.error.expect("saved error"))
-                    .expect("saved error decodes");
+                let saved = record.error.expect("saved error");
+                // A refusal keeps STS's category, not its raw answer, which names the manager's
+                // own principal.
+                assert!(
+                    code != "DELETE_ACCESS_LOST" || !saved.to_string().contains("assumed-role"),
+                    "{saved}"
+                );
+                let saved: AlienError = serde_json::from_value(saved).expect("saved error decodes");
                 assert_eq!(saved.code, code, "{status:?}: {saved:?}");
                 if code != "DELETE_ACCESS_LOST" {
                     continue;

@@ -2500,7 +2500,7 @@ async fn denied_delete_leaves_the_deployment_delete_failed_with_the_resource_nam
     assert_eq!(headline.code, "DELETE_ACCESS_LOST", "{headline:?}");
     assert!(!headline.retryable);
     for expected in [
-        "the management role was denied deleting 'denied-fn'",
+        "the cloud account denied deleting 'denied-fn'",
         "these resources may be left in the cloud account: 'denied-fn' (worker)",
         "`alien deployments delete <deployment-id> --force <deployment-name>`",
     ] {
