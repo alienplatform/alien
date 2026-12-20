@@ -354,6 +354,34 @@ describe("config", () => {
     }
   })
 
+  test("DEFAULT_LOG_LEVEL applies when LOG_LEVEL is unset, and LOG_LEVEL wins over it", async () => {
+    const fallback = await startApi({
+      DATABASE_URL: apiUrl.toString(),
+      DEFAULT_LOG_LEVEL: "error",
+    })
+    try {
+      const res = await fetch(`${fallback.url}/healthz`)
+      assert.equal(res.status, 200)
+      await new Promise(resolve => setTimeout(resolve, 200))
+      assert.deepEqual(fallback.lines, [])
+    } finally {
+      await stopApi(fallback)
+    }
+
+    const override = await startApi({
+      DATABASE_URL: apiUrl.toString(),
+      DEFAULT_LOG_LEVEL: "error",
+      LOG_LEVEL: "info",
+    })
+    try {
+      const res = await fetch(`${override.url}/items`)
+      assert.equal(res.status, 200)
+      await logLine(override, /^method=GET path=\/items status=200 duration_ms=\d+$/)
+    } finally {
+      await stopApi(override)
+    }
+  })
+
   test("a missing DATABASE_URL or an unknown LOG_LEVEL stops the api at start", async () => {
     for (const env of [{}, { DATABASE_URL: apiUrl.toString(), LOG_LEVEL: "loud" }]) {
       const child = spawn(process.execPath, ["server.ts"], { env, stdio: "ignore" })

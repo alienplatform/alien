@@ -1,0 +1,3 @@
+Reach the API:
+  kubectl -n {{ .Release.Namespace }} port-forward service/{{ .Release.Name }}-api 8080:80
+  curl localhost:8080/healthz

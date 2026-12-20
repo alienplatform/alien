@@ -38,8 +38,14 @@ spec:
           env:
             - name: PORT
               value: "8080"
-            - name: LOG_LEVEL
+            - name: DEFAULT_LOG_LEVEL
               value: {{ .Values.api.logLevel | quote }}
+            - name: LOG_LEVEL
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Release.Name }}-live-settings
+                  key: LOG_LEVEL
+                  optional: true
             - name: DATABASE_URL
               value: postgres://acme@{{ include "acme.postgresName" . }}:5432/acme
             # Not in DATABASE_URL: a password with URL characters (@ / # %) would break it.
