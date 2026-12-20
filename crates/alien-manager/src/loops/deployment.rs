@@ -3516,7 +3516,7 @@ mod tests {
             })
             .await;
         let registry = server.address().to_string();
-        let refusal = "Release 'rel_new' can't run on this manager because the image of 'api' is not in its registry. Since v3.3.81, `alien release` pushes a release's images to every manager of the project. Upgrade an older CLI with `alien upgrade` and run `alien release` again.";
+        let refusal = "Release 'rel_new' can't run on this manager because the image of 'api' is not in its registry. The alien CLI pushes a release's images to every manager of the project from v3.3.81 on. Upgrade it to v3.3.81 or later with `alien upgrade` and run `alien release` again.";
 
         // A provisioning deployment whose images were found is remembered, until it moves on.
         let held = || release_of_worker("manager.test/artifacts-prj_a:held");
