@@ -637,7 +637,7 @@ pub enum ErrorData {
     /// A deployment's release has an image this manager's registry does not hold.
     #[error(
         code = "RELEASE_IMAGE_NOT_IN_REGISTRY",
-        message = "Release '{release_id}' can't run on this manager because the image of '{resource_id}' is not in its registry. The alien CLI pushes a release's images to every manager of the project from v3.3.81 on. Upgrade it to v3.3.81 or later with `alien upgrade` and run `alien release` again.",
+        message = "Release '{release_id}' can't run on this manager because the image of '{resource_id}' is not in its registry. Run `alien release` again with alien CLI v3.3.81 or later (`alien upgrade`), which pushes a release's images to every manager of the project and warns about any it can't reach.",
         retryable = "false",
         internal = "false",
         http_status_code = 409
