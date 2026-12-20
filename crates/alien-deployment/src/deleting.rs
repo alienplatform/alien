@@ -903,13 +903,13 @@ pub fn delete_access_lost(
         &mut stack_state
             .resources
             .iter()
-            // A resource adopted from a binding belongs to whoever supplied it: the delete
-            // only releases it.
+            // A resource adopted from a binding, so with no controller of its own, belongs to
+            // whoever supplied it: the delete only releases it.
             .filter(|(id, resource)| {
                 resource.status != ResourceStatus::Deleted
                     && !kept.contains(*id)
-                    && !resource.external_binding
-                    && !external_bindings.has(id)
+                    && !(resource.internal_state.is_none()
+                        && (resource.external_binding || external_bindings.has(id)))
             })
             // A resource without a lifecycle may be left too, so it is listed.
             .filter(|(_, resource)| {
@@ -2913,7 +2913,8 @@ mod tests {
     /// A delete that lost access tells the user what to remove by hand, and what the deletion
     /// policy keeps: under Retain the storage is kept, under Erase it is left with the rest. An
     /// identity only granted access to the storage is not kept with it, as the delete releases it.
-    /// Storage adopted from a binding is never listed: whoever supplied it keeps it.
+    /// A resource adopted from a binding is never listed: whoever supplied it keeps it. One named
+    /// in the bindings but with its own controller is deleted like any other, so it is listed.
     #[test]
     fn a_lost_delete_lists_what_the_deletion_policy_keeps_apart() {
         let mut stack_state = StackState::with_resource_prefix(Platform::Aws, "app".to_string());
@@ -2942,6 +2943,39 @@ mod tests {
         );
         cache.external_binding = true;
         stack_state.resources.insert("cache".to_string(), cache);
+        let worker = |id: &str| {
+            Resource::new(
+                Worker::new(id.to_string())
+                    .code(WorkerCode::Image {
+                        image: "api:1".to_string(),
+                    })
+                    .permissions("execution".to_string())
+                    .build(),
+            )
+        };
+        // Named in the bindings: released when it has no controller, deleted when it has one.
+        stack_state.resources.insert(
+            "imported".to_string(),
+            resource_state(
+                worker("imported"),
+                ResourceLifecycle::Live,
+                ResourceStatus::Running,
+            ),
+        );
+        let mut jobs = resource_state(
+            worker("jobs"),
+            ResourceLifecycle::Live,
+            ResourceStatus::Running,
+        );
+        jobs.internal_state = Some(serde_json::json!({ "type": "TestWorkerController" }));
+        stack_state.resources.insert("jobs".to_string(), jobs);
+        let mut bindings = ExternalBindings::new();
+        for id in ["imported", "jobs"] {
+            bindings.insert(
+                id,
+                alien_core::ExternalBinding::Storage(alien_core::StorageBinding::s3("supplied")),
+            );
+        }
         stack_state.resources.insert(
             "api".to_string(),
             resource_state(
@@ -2979,7 +3013,7 @@ mod tests {
                     &current,
                     &stack_state,
                     SetupManagement::Automatic,
-                    &ExternalBindings::default(),
+                    &bindings,
                     Some("dep_1"),
                 )
                 .expect("what the delete keeps is known"),
@@ -2991,10 +3025,10 @@ mod tests {
         assert!(
             retained.ends_with(
                 "may be left in the cloud account: 'api' (worker), 'execution-sa' \
-                 (service-account) (look for cloud objects named with the prefix 'app'). Leave in \
-                 place what the deletion policy keeps: 'data' (storage). Delete the rest there, \
-                 then run `alien deployments delete dep_1 --force <deployment-name>` to remove \
-                 the deployment's record"
+                 (service-account), 'jobs' (worker) (look for cloud objects named with the prefix \
+                 'app'). Leave in place what the deletion policy keeps: 'data' (storage). Delete \
+                 the rest there, then run `alien deployments delete dep_1 --force \
+                 <deployment-name>` to remove the deployment's record"
             ),
             "{retained}"
         );
@@ -3002,8 +3036,8 @@ mod tests {
         assert!(
             erased.contains(
                 "may be left in the cloud account: 'api' (worker), 'data' (storage), \
-                 'execution-sa' (service-account) (look for cloud objects named with the prefix \
-                 'app')."
+                 'execution-sa' (service-account), 'jobs' (worker) (look for cloud objects named \
+                 with the prefix 'app')."
             ),
             "{erased}"
         );
