@@ -1006,8 +1006,6 @@ Resources:
   MachineAvailabilityZonesLogs:
     Type: AWS::Logs::LogGroup
     Properties:
-      LogGroupName:
-        Fn::Sub: /aws/lambda/${AWS::StackName}-zones
       RetentionInDays: 365
       Tags:
       - Key: managed-by
@@ -1062,8 +1060,9 @@ Resources:
   MachineAvailabilityZonesFunction:
     Type: AWS::Lambda::Function
     Properties:
-      FunctionName:
-        Fn::Sub: ${AWS::StackName}-zones
+      LoggingConfig:
+        LogGroup:
+          Ref: MachineAvailabilityZonesLogs
       Role:
         Fn::GetAtt:
         - MachineAvailabilityZonesRole

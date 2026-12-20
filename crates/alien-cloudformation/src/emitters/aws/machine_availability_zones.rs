@@ -64,10 +64,6 @@ pub(crate) fn resources(ctx: &EmitContext<'_>) -> Vec<CfResource> {
         "AWS::Logs::LogGroup".to_string(),
     );
     logs.properties.insert(
-        "LogGroupName".to_string(),
-        CfExpression::sub("/aws/lambda/${AWS::StackName}-zones"),
-    );
-    logs.properties.insert(
         "RetentionInDays".to_string(),
         CfExpression::Integer(AWS_LOG_RETENTION_DAYS.into()),
     );
@@ -122,9 +118,11 @@ pub(crate) fn resources(ctx: &EmitContext<'_>) -> Vec<CfResource> {
         format!("{LOOKUP_ID}Function"),
         "AWS::Lambda::Function".to_string(),
     );
+    // No FunctionName: a generated one fits Lambda's 64-character limit for any stack name. The
+    // function then logs to the declared group, which carries the retention.
     function.properties.insert(
-        "FunctionName".to_string(),
-        CfExpression::sub("${AWS::StackName}-zones"),
+        "LoggingConfig".to_string(),
+        CfExpression::object([("LogGroup", CfExpression::ref_(format!("{LOOKUP_ID}Logs")))]),
     );
     function.properties.insert(
         "Role".to_string(),
