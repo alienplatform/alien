@@ -116,8 +116,8 @@ impl StsClient {
                     if let Some(mapped) =
                         Self::map_sts_error(status, text, operation_name, resource_name)
                     {
-                        // The mapped error carries STS's answer; its raw body names the
-                        // caller's own principal and stays out of the chain callers keep.
+                        // For the codes mapped by category, the raw body, which names the
+                        // caller's own principal, is dropped from the cause.
                         let mut e = e;
                         if let Some(context) = e
                             .context
@@ -177,9 +177,7 @@ impl StsClient {
             | "TokenRefreshRequired"
             | "InvalidClientTokenId"
             | "MissingAuthenticationToken" => ErrorData::AuthenticationError {
-                message: format!(
-                    "STS rejected the caller's credentials ({error_code}): {error_message}"
-                ),
+                message: format!("STS rejected the caller's credentials ({error_code})"),
             },
 
             // Rate limiting / throttling

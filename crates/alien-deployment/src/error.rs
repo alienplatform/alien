@@ -378,7 +378,7 @@ pub enum ErrorData {
         http_status_code = 403
     )]
     DeleteAccessLost {
-        /// What the management role could not do.
+        /// What could not be done, naming the role or the refused deletes.
         reason: String,
         /// The resources runtime cleanup has not deleted yet, with their types.
         leftovers: String,

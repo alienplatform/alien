@@ -2779,8 +2779,8 @@ fn has_remote_stack_management_outputs(stack_state: &alien_core::StackState) -> 
 
 /// An AWS delete whose management role the cloud refuses to let Alien assume says so: no step
 /// can run, so every retry fails the same way until setup grants the role again or the record
-/// is force-deleted. Any other credential failure, including one a retry may get past, is
-/// returned unchanged.
+/// is force-deleted. Any other credential failure is returned unchanged. A refusal is never
+/// retryable: `classify_credential_error` makes it permanent.
 fn explain_lost_management_role(deployment: &DeploymentRecord, error: AlienError) -> AlienError {
     let (Some(stack_state), Some(stack_settings)) = (
         deployment.stack_state.as_ref(),
@@ -2798,7 +2798,7 @@ fn explain_lost_management_role(deployment: &DeploymentRecord, error: AlienError
     }) else {
         return error;
     };
-    if error.retryable || !assuming_role_was_refused(&error, &role) {
+    if !assuming_role_was_refused(&error, &role) {
         return error;
     }
     let lost = alien_deployment::delete_access_lost(
@@ -5664,6 +5664,23 @@ mod tests {
             stack
         }
 
+        /// `error` with `key` set to `value` in the context of each layer whose code is `code`.
+        fn rewritten(mut error: AlienError, code: &str, key: &str, value: &str) -> AlienError {
+            let mut layer = Some(&mut error);
+            while let Some(current) = layer {
+                if current.code == code {
+                    current
+                        .context
+                        .as_mut()
+                        .and_then(serde_json::Value::as_object_mut)
+                        .expect("the layer has a context")
+                        .insert(key.to_string(), value.into());
+                }
+                layer = current.source.as_deref_mut();
+            }
+            error
+        }
+
         /// The error the manager's credential resolution returns when STS answers AssumeRole on
         /// the deployment's management role with `status` and the AWS error `code`, through the
         /// resolver the manager uses.
@@ -5711,8 +5728,8 @@ mod tests {
 
         /// A delete that AWS no longer lets assume the management role, as when the setup was
         /// removed before the delete finished, fails saying so: the role, what may be left and
-        /// the command that removes the record. Other phases, and a refusal a retry may get
-        /// past, keep the credential error.
+        /// the command that removes the record. Other phases, transient answers, and failures
+        /// that are not the account refusing this role keep the credential error.
         #[tokio::test]
         async fn a_delete_refused_the_management_role_says_what_is_left() {
             let stack = stack_left_by_a_failed_delete();
@@ -5732,13 +5749,23 @@ mod tests {
             for permanent in [&invalid, &own_credentials] {
                 assert!(!permanent.retryable, "{permanent:?}");
             }
-            for (error, status, retry_requested, failed_status, code) in [
+            // A refusal of another role, and a refusal that is not the role assumption.
+            let other_role = rewritten(
+                denied.clone(),
+                "REMOTE_ACCESS_DENIED",
+                "resource_name",
+                "arn:aws:iam::123456789012:role/other",
+            );
+            let not_assuming =
+                rewritten(denied.clone(), "AUTHENTICATION_FAILED", "method", "other");
+            for (error, status, retry_requested, failed_status, code, keeps_raw_answer) in [
                 (
                     &denied,
                     DeploymentStatus::DeletePending,
                     false,
                     "delete-failed",
                     "DELETE_ACCESS_LOST",
+                    false,
                 ),
                 (
                     &denied,
@@ -5746,6 +5773,7 @@ mod tests {
                     true,
                     "delete-failed",
                     "DELETE_ACCESS_LOST",
+                    false,
                 ),
                 (
                     &denied,
@@ -5753,6 +5781,7 @@ mod tests {
                     false,
                     "update-failed",
                     "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    false,
                 ),
                 (
                     &unavailable,
@@ -5760,6 +5789,7 @@ mod tests {
                     true,
                     "delete-failed",
                     "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    false,
                 ),
                 (
                     &throttled,
@@ -5767,13 +5797,17 @@ mod tests {
                     true,
                     "delete-failed",
                     "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    false,
                 ),
+                // An unrecognized STS code keeps STS's answer in an internal layer, for
+                // diagnosis.
                 (
                     &invalid,
                     DeploymentStatus::DeleteFailed,
                     true,
                     "delete-failed",
                     "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    true,
                 ),
                 (
                     &own_credentials,
@@ -5781,6 +5815,23 @@ mod tests {
                     false,
                     "delete-failed",
                     "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    false,
+                ),
+                (
+                    &other_role,
+                    DeploymentStatus::DeletePending,
+                    false,
+                    "delete-failed",
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    false,
+                ),
+                (
+                    &not_assuming,
+                    DeploymentStatus::DeletePending,
+                    false,
+                    "delete-failed",
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    false,
                 ),
             ] {
                 let fixture = Fixture::new_for_platform(status, error.clone(), Platform::Aws).await;
@@ -5800,11 +5851,11 @@ mod tests {
                 assert_eq!(record.status, failed_status, "{status:?}");
                 assert!(!record.retry_requested, "{status:?}");
                 let saved = record.error.expect("saved error");
-                // A refusal keeps STS's category, not its raw answer, which names the manager's
-                // own principal.
-                assert!(
-                    code != "DELETE_ACCESS_LOST" || !saved.to_string().contains("assumed-role"),
-                    "{saved}"
+                // STS's raw answer names the manager's own principal.
+                assert_eq!(
+                    saved.to_string().contains("assumed-role"),
+                    keeps_raw_answer,
+                    "{status:?}: {saved}"
                 );
                 let saved: AlienError = serde_json::from_value(saved).expect("saved error decodes");
                 assert_eq!(saved.code, code, "{status:?}: {saved:?}");

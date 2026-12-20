@@ -926,8 +926,8 @@ pub fn delete_access_lost(
     }
 }
 
-/// When every resource whose delete failed was denied by the cloud, the delete says the
-/// management role lost access, wrapping the resource errors. Other failures keep the plain
+/// When every resource whose delete failed was denied by the cloud, the delete says the cloud
+/// account refuses the deletes, wrapping the resource errors. Other failures keep the plain
 /// resource error summary.
 fn denied_cleanup_error(
     stack_state: &StackState,
