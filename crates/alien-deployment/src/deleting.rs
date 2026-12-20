@@ -5,7 +5,7 @@ use alien_core::{
     ownership_policy_for_resource_type, CustomResource, DeletionPolicy, InitialSetupAuthority,
     Platform, ResourceLifecycle, ResourceStatus, SetupManagement, Stack, StackState, StackStatus,
 };
-use alien_error::{AlienError, Context, IntoAlienError};
+use alien_error::{AlienError, Context, ContextError, IntoAlienError};
 use alien_infra::{PlatformServiceProvider, ResourceRegistry, StackExecutor};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -249,8 +249,8 @@ pub async fn handle_deleting(
 
         let mut next = current_cloned;
         next.status = DeploymentStatus::DeleteFailed;
+        next.error = denied_cleanup_error(&next, &step_result.next_state, management, &config);
         next.stack_state = Some(step_result.next_state);
-        next.error = None;
 
         DeploymentStepResult {
             state: next,
@@ -877,6 +877,126 @@ fn is_runtime_cleanup_resource(
     ))
 }
 
+/// The error a delete reports when the management role can no longer do it: `reason`, the
+/// resources runtime cleanup has not deleted, the ones the deletion policy keeps, and the
+/// command that removes the deployment's record without touching the cloud. `None` when what
+/// the delete keeps cannot be worked out, so nothing kept is ever listed for removal.
+pub fn delete_access_lost(
+    reason: String,
+    current: &DeploymentState,
+    stack_state: &StackState,
+    management: SetupManagement,
+    external_bindings: &alien_core::ExternalBindings,
+    deployment_id: Option<&str>,
+) -> Option<ErrorData> {
+    let kept =
+        StackExecutor::preserved_closure(stack_state, retained_resource_ids(current, stack_state))
+            .ok()?;
+    let describe = |ids: &mut dyn Iterator<Item = (&String, &alien_core::StackResourceState)>| {
+        let mut described: Vec<String> = ids
+            .map(|(id, resource)| format!("'{id}' ({})", resource.resource_type))
+            .collect();
+        described.sort();
+        described.join(", ")
+    };
+    let mut leftovers = describe(
+        &mut stack_state
+            .resources
+            .iter()
+            // A bound resource with no controller of its own belongs to whoever supplied it:
+            // the delete only releases it. One with a controller is deleted by it.
+            .filter(|(id, resource)| {
+                resource.status != ResourceStatus::Deleted
+                    && !kept.contains(*id)
+                    && !(resource.internal_state.is_none()
+                        && (resource.external_binding || external_bindings.has(id)))
+            })
+            // A resource without a lifecycle may be left too, so it is listed.
+            .filter(|(_, resource)| {
+                resource.lifecycle.is_none_or(|lifecycle| {
+                    alien_core::removed_by_runtime_cleanup(
+                        resource.config.resource_type().as_ref(),
+                        lifecycle,
+                        management,
+                        stack_state.platform,
+                    )
+                })
+            }),
+    );
+    if leftovers.is_empty() {
+        leftovers = "none recorded".to_string();
+    }
+    if !stack_state.resource_prefix.is_empty() {
+        leftovers.push_str(&format!(
+            " (look for cloud objects named with the prefix '{}')",
+            stack_state.resource_prefix
+        ));
+    }
+    let mut kept_described = describe(
+        &mut stack_state
+            .resources
+            .iter()
+            .filter(|(id, _)| kept.contains(*id)),
+    );
+    if kept_described.is_empty() {
+        kept_described = "nothing".to_string();
+    }
+    Some(ErrorData::DeleteAccessLost {
+        reason,
+        leftovers,
+        kept: kept_described,
+        // The user types the name: `--force` takes it as the confirmation.
+        force_delete_command: format!(
+            "alien deployments delete {} --force <deployment-name>",
+            deployment_id.unwrap_or("<deployment-id>")
+        ),
+    })
+}
+
+/// When every resource whose delete failed was denied by the cloud, the delete says the cloud
+/// account refuses the deletes, wrapping the resource errors. Other failures keep the plain
+/// resource error summary.
+fn denied_cleanup_error(
+    current: &DeploymentState,
+    stack_state: &StackState,
+    management: SetupManagement,
+    config: &DeploymentConfig,
+) -> Option<AlienError> {
+    let mut denied = Vec::new();
+    for (resource_id, resource) in &stack_state.resources {
+        let Some(error) = resource
+            .error
+            .as_ref()
+            .filter(|error| error.code != "DEPLOYMENT_INTERRUPTED")
+        else {
+            continue;
+        };
+        if resource.status != ResourceStatus::DeleteFailed
+            || !crate::helpers::is_access_denied(error)
+        {
+            return None;
+        }
+        denied.push(format!("'{resource_id}'"));
+    }
+    if denied.is_empty() {
+        return None;
+    }
+    denied.sort();
+    let summary = crate::helpers::create_aggregated_error_from_stack_state(stack_state)?;
+    Some(
+        summary
+            .context(delete_access_lost(
+                format!("the cloud account denied deleting {}", denied.join(", ")),
+                current,
+                stack_state,
+                management,
+                &config.external_bindings,
+                config.deployment_id.as_deref(),
+            )?)
+            .into_generic(),
+    )
+}
+
 /// Whether setup teardown still has work: a resource runtime cleanup leaves to it, or one it
 /// only half removed (TeardownRequired).
 fn has_remaining_setup_resources(stack_state: &StackState, management: SetupManagement) -> bool {
@@ -903,8 +1023,9 @@ mod tests {
         DeploymentStatus, EnvironmentVariablesSnapshot, ExternalBindings, InitialSetupAuthority,
         Platform, Resource, ResourceLifecycle, ResourceRef, ResourceStatus, RuntimeMetadata,
         ServiceAccount, SetupManagement, Stack, StackResourceState, StackSettings, StackState,
-        StackStatus, Storage, Vault,
+        StackStatus, Storage, Vault, Worker, WorkerCode,
     };
+    use alien_error::AlienError;
     use alien_infra::{
         state_utils::{StackResourceStateExt, StackStateExt},
         AwsRemoteStackManagementController, AwsServiceAccountController,
@@ -2786,6 +2907,143 @@ mod tests {
         assert_eq!(
             super::installed_durable_resource_ids(&state, &[]),
             vec!["database".to_string()]
+        );
+    }
+
+    /// A delete that lost access tells the user what to remove by hand, and what the deletion
+    /// policy keeps: under Retain the storage is kept, under Erase it is left with the rest. An
+    /// identity only granted access to the storage is not kept with it, as the delete releases it.
+    /// A resource adopted from a binding is never listed: whoever supplied it keeps it. One named
+    /// in the bindings but with its own controller is deleted like any other, so it is listed.
+    #[test]
+    fn a_lost_delete_lists_what_the_deletion_policy_keeps_apart() {
+        let mut stack_state = StackState::with_resource_prefix(Platform::Aws, "app".to_string());
+        let mut data = resource_state(
+            Resource::new(Storage::new("data".to_string()).build()),
+            ResourceLifecycle::Live,
+            ResourceStatus::Running,
+        );
+        data.dependencies = vec![ResourceRef::new(
+            ServiceAccount::RESOURCE_TYPE,
+            "execution-sa",
+        )];
+        stack_state.resources.insert("data".to_string(), data);
+        stack_state.resources.insert(
+            "execution-sa".to_string(),
+            resource_state(
+                Resource::new(ServiceAccount::new("execution-sa".to_string()).build()),
+                ResourceLifecycle::Frozen,
+                ResourceStatus::Running,
+            ),
+        );
+        let mut cache = resource_state(
+            Resource::new(Storage::new("cache".to_string()).build()),
+            ResourceLifecycle::Live,
+            ResourceStatus::Running,
+        );
+        cache.external_binding = true;
+        stack_state.resources.insert("cache".to_string(), cache);
+        let worker = |id: &str| {
+            Resource::new(
+                Worker::new(id.to_string())
+                    .code(WorkerCode::Image {
+                        image: "api:1".to_string(),
+                    })
+                    .permissions("execution".to_string())
+                    .build(),
+            )
+        };
+        // Named in the bindings: released when it has no controller, deleted when it has one.
+        stack_state.resources.insert(
+            "imported".to_string(),
+            resource_state(
+                worker("imported"),
+                ResourceLifecycle::Live,
+                ResourceStatus::Running,
+            ),
+        );
+        let mut jobs = resource_state(
+            worker("jobs"),
+            ResourceLifecycle::Live,
+            ResourceStatus::Running,
+        );
+        jobs.internal_state = Some(serde_json::json!({ "type": "TestWorkerController" }));
+        stack_state.resources.insert("jobs".to_string(), jobs);
+        let mut bindings = ExternalBindings::new();
+        for id in ["imported", "jobs"] {
+            bindings.insert(
+                id,
+                alien_core::ExternalBinding::Storage(alien_core::StorageBinding::s3("supplied")),
+            );
+        }
+        stack_state.resources.insert(
+            "api".to_string(),
+            resource_state(
+                Resource::new(
+                    Worker::new("api".to_string())
+                        .code(WorkerCode::Image {
+                            image: "api:1".to_string(),
+                        })
+                        .permissions("execution".to_string())
+                        .build(),
+                ),
+                ResourceLifecycle::Live,
+                ResourceStatus::DeleteFailed,
+            ),
+        );
+        let message = |policy| {
+            let current = DeploymentState {
+                status: DeploymentStatus::DeleteFailed,
+                platform: Platform::Aws,
+                current_release: None,
+                target_release: None,
+                stack_state: Some(stack_state.clone()),
+                error: None,
+                environment_info: None,
+                runtime_metadata: Some(RuntimeMetadata {
+                    deletion_policy: policy,
+                    ..Default::default()
+                }),
+                retry_requested: false,
+                protocol_version: alien_core::CURRENT_DEPLOYMENT_PROTOCOL_VERSION,
+            };
+            AlienError::new(
+                super::delete_access_lost(
+                    "the cloud account denied deleting 'api'".to_string(),
+                    &current,
+                    &stack_state,
+                    SetupManagement::Automatic,
+                    &bindings,
+                    Some("dep_1"),
+                )
+                .expect("what the delete keeps is known"),
+            )
+            .message
+        };
+
+        let retained = message(alien_core::DeletionPolicy::Retain);
+        assert!(
+            retained.ends_with(
+                "may be left in the cloud account: 'api' (worker), 'execution-sa' \
+                 (service-account), 'jobs' (worker) (look for cloud objects named with the prefix \
+                 'app'). Leave in place what the deletion policy keeps: 'data' (storage). Delete \
+                 the rest there, then run `alien deployments delete dep_1 --force \
+                 <deployment-name>` to remove the deployment's record"
+            ),
+            "{retained}"
+        );
+        let erased = message(alien_core::DeletionPolicy::Erase);
+        assert!(
+            erased.contains(
+                "may be left in the cloud account: 'api' (worker), 'data' (storage), \
+                 'execution-sa' (service-account), 'jobs' (worker) (look for cloud objects named \
+                 with the prefix 'app')."
+            ),
+            "{erased}"
+        );
+        assert!(
+            erased.contains("Leave in place what the deletion policy keeps: nothing."),
+            "{erased}"
         );
     }
 

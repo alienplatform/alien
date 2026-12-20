@@ -1255,6 +1255,18 @@ impl DeploymentLoop {
                     error = %e,
                     "Credential resolution failed for manager-owned phase"
                 );
+                let error = if deleting {
+                    let mut current = state_from_record(
+                        &deployment,
+                        status,
+                        deployment_stack.as_ref(),
+                        target_release_id,
+                    );
+                    current.current_release = current_release.clone();
+                    explain_lost_management_role(&deployment, &current, e.into_generic())
+                } else {
+                    e.into_generic()
+                };
                 return self
                     .checkpoint_phase_failure(PhaseFailure {
                         deployment: &deployment,
@@ -1263,7 +1275,7 @@ impl DeploymentLoop {
                         target_release_id,
                         current_release,
                         had_credential_retry,
-                        error: e.into_generic(),
+                        error,
                         session,
                         execution_claim,
                     })
@@ -2769,6 +2781,68 @@ fn has_remote_stack_management_outputs(stack_state: &alien_core::StackState) -> 
     stack_state.resources.values().any(|resource_state| {
         resource_state.resource_type == "remote-stack-management"
             && resource_state.outputs.as_ref().is_some()
+    })
+}
+
+/// An AWS delete whose management role the cloud refuses to let Alien assume says so: no step
+/// can run, so every retry fails the same way until setup grants the role again or the record
+/// is force-deleted. Any other credential failure is returned unchanged. A refusal is never
+/// retryable: `classify_credential_error` makes it permanent.
+fn explain_lost_management_role(
+    deployment: &DeploymentRecord,
+    current: &DeploymentState,
+    error: AlienError,
+) -> AlienError {
+    let (Some(stack_state), Some(stack_settings)) = (
+        deployment.stack_state.as_ref(),
+        deployment.stack_settings.as_ref(),
+    ) else {
+        return error;
+    };
+    // Role assumption uses the access configuration these outputs record.
+    let Some(role) = stack_state.resources.values().find_map(|resource| {
+        resource
+            .outputs
+            .as_ref()?
+            .downcast_ref::<alien_core::RemoteStackManagementOutputs>()
+            .map(|outputs| outputs.access_configuration.clone())
+    }) else {
+        return error;
+    };
+    if !assuming_role_was_refused(&error, &role) {
+        return error;
+    }
+    let Some(lost) = alien_deployment::delete_access_lost(
+        format!("the cloud account refuses to let Alien assume the management role '{role}'"),
+        current,
+        stack_state,
+        stack_settings.setup_management,
+        &stack_settings.external_bindings.clone().unwrap_or_default(),
+        Some(&deployment.id),
+    ) else {
+        return error;
+    };
+    alien_error::ContextError::context(error, lost).into_generic()
+}
+
+/// Whether `error` is AssumeRole on `role` refused by AWS: an access denial naming the role,
+/// beneath the role assumption that failed.
+fn assuming_role_was_refused(error: &AlienError, role: &str) -> bool {
+    let field = |error: &AlienError, key: &str| {
+        error
+            .context
+            .as_ref()
+            .and_then(|context| context.get(key))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let mut assuming = false;
+    std::iter::successors(Some(error), |error| error.source.as_deref()).any(|error| {
+        assuming |= error.code == "AUTHENTICATION_FAILED"
+            && field(error, "method").as_deref() == Some("role_assumption");
+        assuming
+            && error.code == "REMOTE_ACCESS_DENIED"
+            && field(error, "resource_name").as_deref() == Some(role)
     })
 }
 
@@ -4516,6 +4590,7 @@ mod tests {
     mod credential_retry_tests {
         use super::*;
         use alien_core::Storage;
+        use alien_error::Context;
         use alien_infra::{state_utils::StackResourceStateExt, LocalStorageController};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -5566,6 +5641,274 @@ mod tests {
                 0,
                 "unsupported heartbeat stores retain direct acquisition"
             );
+        }
+
+        /// The management role of `stack_state_with_remote_management_outputs`, with a worker
+        /// whose delete failed and one already deleted.
+        fn stack_left_by_a_failed_delete() -> StackState {
+            let mut stack = stack_state_with_remote_management_outputs(true);
+            stack
+                .resources
+                .get_mut("remote-stack-management")
+                .expect("the management resource")
+                .lifecycle = Some(ResourceLifecycle::Frozen);
+            for (id, status) in [
+                ("api", ResourceStatus::DeleteFailed),
+                ("gone", ResourceStatus::Deleted),
+            ] {
+                let worker = Worker::new(id.to_string())
+                    .code(WorkerCode::Image {
+                        image: "api:1".to_string(),
+                    })
+                    .permissions("execution".to_string())
+                    .build();
+                stack.resources.insert(
+                    id.to_string(),
+                    StackResourceState::builder()
+                        .resource_type("worker".to_string())
+                        .status(status)
+                        .lifecycle(ResourceLifecycle::Live)
+                        .config(Resource::new(worker))
+                        .dependencies(Vec::new())
+                        .build(),
+                );
+            }
+            stack
+        }
+
+        /// STS text that names the manager's own principal.
+        const PRINCIPAL: &str =
+            "User: arn:aws:sts::111111111111:assumed-role/manager/session is not authorized";
+
+        /// `error` with `key` set to `value` in the context of each layer whose code is `code`.
+        fn rewritten(mut error: AlienError, code: &str, key: &str, value: &str) -> AlienError {
+            let mut layer = Some(&mut error);
+            while let Some(current) = layer {
+                if current.code == code {
+                    current
+                        .context
+                        .as_mut()
+                        .and_then(serde_json::Value::as_object_mut)
+                        .expect("the layer has a context")
+                        .insert(key.to_string(), value.into());
+                }
+                layer = current.source.as_deref_mut();
+            }
+            error
+        }
+
+        /// The error the manager's credential resolution returns when STS answers AssumeRole on
+        /// the deployment's management role with `status`, the AWS error `code` and `message`,
+        /// through the resolver the manager uses.
+        async fn management_role_assumption_failure(
+            stack: &StackState,
+            status: u16,
+            code: &str,
+            message: &str,
+        ) -> AlienError {
+            let server = httpmock::MockServer::start_async().await;
+            let sts = server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::POST);
+                    then.status(status).body(format!(
+                        "<ErrorResponse><Error><Type>Sender</Type><Code>{code}</Code>\
+                         <Message>{message}</Message></Error></ErrorResponse>"
+                    ));
+                })
+                .await;
+            let base = alien_core::ClientConfig::Aws(Box::new(alien_core::AwsClientConfig {
+                account_id: "111111111111".to_string(),
+                region: "us-east-1".to_string(),
+                credentials: alien_core::AwsCredentials::AccessKeys {
+                    access_key_id: "AKIDEXAMPLE".to_string(),
+                    secret_access_key: "secret".to_string(),
+                    session_token: None,
+                },
+                service_overrides: Some(alien_core::AwsServiceOverrides {
+                    endpoints: HashMap::from([("sts".to_string(), server.base_url())]),
+                }),
+            }));
+            let error = alien_infra::RemoteAccessResolver::new(HashMap::new())
+                .resolve(base, stack, None, None)
+                .await
+                .context(ErrorData::RemoteCredentialHandoffFailed {
+                    deployment_id: "dep_test".to_string(),
+                    platform: Platform::Aws,
+                })
+                .unwrap_err()
+                .into_generic();
+            // The AWS client retries a transient answer itself before giving up.
+            assert!(sts.hits_async().await > 0, "STS was asked");
+            crate::providers::credential_errors::classify_credential_error(error)
+        }
+
+        /// A delete that AWS no longer lets assume the management role, as when the setup was
+        /// removed before the delete finished, fails saying so: the role, what may be left and
+        /// the command that removes the record. Other phases, transient answers, and failures
+        /// that are not the account refusing this role keep the credential error.
+        #[tokio::test]
+        async fn a_delete_refused_the_management_role_says_what_is_left() {
+            let stack = stack_left_by_a_failed_delete();
+            let denied =
+                management_role_assumption_failure(&stack, 403, "AccessDenied", PRINCIPAL).await;
+            assert!(!denied.retryable, "a denied AssumeRole is permanent");
+            let unavailable = management_role_assumption_failure(
+                &stack,
+                503,
+                "ServiceUnavailable",
+                "Service unavailable",
+            )
+            .await;
+            let throttled =
+                management_role_assumption_failure(&stack, 400, "Throttling", "Rate exceeded")
+                    .await;
+            for transient in [&unavailable, &throttled] {
+                assert!(transient.retryable, "{transient:?}");
+            }
+            // Permanent, but not the account refusing the role: a malformed request, and STS
+            // rejecting the manager's own credentials.
+            let invalid =
+                management_role_assumption_failure(&stack, 400, "ValidationError", PRINCIPAL).await;
+            let own_credentials =
+                management_role_assumption_failure(&stack, 403, "InvalidClientTokenId", PRINCIPAL)
+                    .await;
+            for permanent in [&invalid, &own_credentials] {
+                assert!(!permanent.retryable, "{permanent:?}");
+            }
+            // A refusal of another role, and a refusal that is not the role assumption.
+            let other_role = rewritten(
+                denied.clone(),
+                "REMOTE_ACCESS_DENIED",
+                "resource_name",
+                "arn:aws:iam::123456789012:role/other",
+            );
+            let not_assuming =
+                rewritten(denied.clone(), "AUTHENTICATION_FAILED", "method", "other");
+            for (error, status, retry_requested, failed_status, code, keeps_raw_answer) in [
+                (
+                    &denied,
+                    DeploymentStatus::DeletePending,
+                    false,
+                    "delete-failed",
+                    "DELETE_ACCESS_LOST",
+                    false,
+                ),
+                (
+                    &denied,
+                    DeploymentStatus::DeleteFailed,
+                    true,
+                    "delete-failed",
+                    "DELETE_ACCESS_LOST",
+                    false,
+                ),
+                (
+                    &denied,
+                    DeploymentStatus::UpdatePending,
+                    false,
+                    "update-failed",
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    false,
+                ),
+                (
+                    &unavailable,
+                    DeploymentStatus::DeleteFailed,
+                    true,
+                    "delete-failed",
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    false,
+                ),
+                (
+                    &throttled,
+                    DeploymentStatus::DeleteFailed,
+                    true,
+                    "delete-failed",
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    false,
+                ),
+                // An unrecognized STS code keeps STS's message and body, for diagnosis.
+                (
+                    &invalid,
+                    DeploymentStatus::DeleteFailed,
+                    true,
+                    "delete-failed",
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    true,
+                ),
+                (
+                    &own_credentials,
+                    DeploymentStatus::DeletePending,
+                    false,
+                    "delete-failed",
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    false,
+                ),
+                (
+                    &other_role,
+                    DeploymentStatus::DeletePending,
+                    false,
+                    "delete-failed",
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    false,
+                ),
+                (
+                    &not_assuming,
+                    DeploymentStatus::DeletePending,
+                    false,
+                    "delete-failed",
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    false,
+                ),
+            ] {
+                let fixture = Fixture::new_for_platform(status, error.clone(), Platform::Aws).await;
+                let encoded = serde_json::to_string(&stack).unwrap().replace('\'', "''");
+                fixture
+                    .db
+                    .execute(&format!(
+                        "UPDATE deployments SET stack_state = '{encoded}', retry_requested = {}",
+                        i32::from(retry_requested)
+                    ))
+                    .await
+                    .unwrap();
+
+                fixture.process(&fixture.runner()).await;
+
+                let record = fixture.record().await;
+                assert_eq!(record.status, failed_status, "{status:?}");
+                assert!(!record.retry_requested, "{status:?}");
+                let saved = record.error.expect("saved error");
+                // STS's raw answer names the manager's own principal.
+                assert_eq!(
+                    saved.to_string().contains("assumed-role"),
+                    keeps_raw_answer,
+                    "{status:?}: {saved}"
+                );
+                let saved: AlienError = serde_json::from_value(saved).expect("saved error decodes");
+                assert_eq!(saved.code, code, "{status:?}: {saved:?}");
+                if code != "DELETE_ACCESS_LOST" {
+                    continue;
+                }
+                assert!(!saved.retryable);
+                assert_eq!(
+                    saved.message,
+                    format!(
+                        "Cannot finish deleting the deployment: the cloud account refuses to let \
+                         Alien assume the management role \
+                         'arn:aws:iam::123456789012:role/test-management'. This usually means \
+                         the installation's setup was removed before the delete finished. If \
+                         the setup is still installed, rerun it and retry the delete. Otherwise \
+                         these resources may be left in the cloud account: 'api' (worker) (look \
+                         for cloud objects named with the prefix 'test'). Leave in place what \
+                         the deletion policy keeps: nothing. Delete the rest there, then run \
+                         `alien deployments delete {} --force <deployment-name>` to remove the \
+                         deployment's record",
+                        fixture.id
+                    )
+                );
+                assert_eq!(
+                    saved.source.expect("the credential error is kept").code,
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED"
+                );
+            }
         }
 
         #[tokio::test]

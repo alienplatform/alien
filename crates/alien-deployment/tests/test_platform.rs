@@ -2497,10 +2497,92 @@ async fn denied_delete_leaves_the_deployment_delete_failed_with_the_resource_nam
     );
     let headline = alien_deployment::deployment_headline_error_from_state(&state)
         .expect("a DeleteFailed deployment has a headline error");
+    assert_eq!(headline.code, "DELETE_ACCESS_LOST", "{headline:?}");
+    assert!(!headline.retryable);
+    for expected in [
+        "the cloud account denied deleting 'denied-fn'",
+        "these resources may be left in the cloud account: 'denied-fn' (worker)",
+        "`alien deployments delete <deployment-id> --force <deployment-name>`",
+    ] {
+        assert!(
+            headline.message.contains(expected),
+            "{expected:?} missing from {:?}",
+            headline.message
+        );
+    }
+    let summary = headline
+        .source
+        .as_deref()
+        .expect("the resource errors stay under the explanation");
+    assert_eq!(summary.code, "DEPLOYMENT_FAILED");
     assert!(
-        format!("{headline:?}").contains("denied-fn"),
-        "the headline error names the resource left behind: {headline:?}"
+        format!("{summary:?}").contains("REMOTE_ACCESS_DENIED"),
+        "the denial stays in the chain: {summary:?}"
     );
+}
+
+/// A delete where any resource fails for a reason other than a denial keeps the resource error
+/// summary: only when every failure is a denial has the management role lost access.
+#[tokio::test]
+async fn a_delete_that_fails_without_a_denial_keeps_the_resource_errors() {
+    let _vault = test_vault_env().await;
+
+    let mut stack = create_test_stack("test-stack", "denied-fn");
+    let denied = stack.resources["denied-fn"].clone();
+    for (id, simulation, value) in [
+        ("denied-fn", "SIMULATE_DELETE_ACCESS_DENIED", "true"),
+        ("failing-fn", "SIMULATE_DELETE_POLL_FAILURE_COUNT", "1000"),
+    ] {
+        let mut worker = denied
+            .config
+            .downcast_ref::<Worker>()
+            .expect("a worker")
+            .clone();
+        worker.id = id.to_string();
+        worker
+            .environment
+            .insert(simulation.to_string(), value.to_string());
+        let mut entry = denied.clone();
+        entry.config = alien_core::Resource::new(worker);
+        stack.resources.insert(id.to_string(), entry);
+    }
+    let config = create_test_config("hash_v1", false);
+    let mut state = run_to_completion(create_initial_state(stack), config.clone()).await;
+    assert_eq!(state.status, DeploymentStatus::Running);
+
+    start_delete(&mut state);
+    let state = run_until_status(
+        state,
+        config,
+        &[
+            DeploymentStatus::TeardownRequired,
+            DeploymentStatus::DeleteFailed,
+            DeploymentStatus::Deleted,
+        ],
+    )
+    .await;
+
+    assert_eq!(state.status, DeploymentStatus::DeleteFailed);
+    // Both fail at the same delete step, so both deletes have failed when the deployment has.
+    let resources = &state
+        .stack_state
+        .as_ref()
+        .expect("stack state is kept")
+        .resources;
+    for id in ["denied-fn", "failing-fn"] {
+        assert_eq!(
+            resources[id].status,
+            alien_core::ResourceStatus::DeleteFailed,
+            "{id}"
+        );
+    }
+    let headline = alien_deployment::deployment_headline_error_from_state(&state)
+        .expect("a DeleteFailed deployment has a headline error");
+    assert_eq!(headline.code, "DEPLOYMENT_FAILED", "{headline:?}");
+    let described = format!("{headline:?}");
+    for id in ["denied-fn", "failing-fn"] {
+        assert!(described.contains(id), "{id} missing from {headline:?}");
+    }
 }
 
 /// F) Interrupt-on-failure behavior

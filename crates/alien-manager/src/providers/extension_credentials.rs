@@ -96,8 +96,6 @@ async fn mint_aws(
             "the managing credentials are not AWS's".to_string(),
         ));
     };
-    // AWS's own impersonation, not `ClientConfig`'s, which flattens STS's answer into a message
-    // and so would hide its error code from the retry decision.
     let minted = cloud_call(
         format!(
             "Cannot assume the identity of extension '{}' ({})",

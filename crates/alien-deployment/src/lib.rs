@@ -6,7 +6,7 @@
 
 mod ai_access_check;
 mod deleting;
-pub use deleting::{destroy_without_runtime, installed_durable_resource_ids};
+pub use deleting::{delete_access_lost, destroy_without_runtime, installed_durable_resource_ids};
 mod error;
 mod helpers;
 mod initial_setup;
