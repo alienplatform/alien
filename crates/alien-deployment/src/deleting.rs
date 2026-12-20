@@ -896,11 +896,7 @@ pub fn delete_access_lost(
             .map(|(id, resource)| format!("'{id}' ({})", resource.resource_type))
             .collect();
         described.sort();
-        if described.is_empty() {
-            "none recorded".to_string()
-        } else {
-            described.join(", ")
-        }
+        described.join(", ")
     };
     let mut leftovers = describe(
         &mut stack_state
@@ -921,6 +917,9 @@ pub fn delete_access_lost(
                 })
             }),
     );
+    if leftovers.is_empty() {
+        leftovers = "none recorded".to_string();
+    }
     if !stack_state.resource_prefix.is_empty() {
         leftovers.push_str(&format!(
             " (look for cloud objects named with the prefix '{}')",
@@ -930,12 +929,14 @@ pub fn delete_access_lost(
     Some(ErrorData::DeleteAccessLost {
         reason,
         leftovers,
-        kept: describe(
+        kept: Some(describe(
             &mut stack_state
                 .resources
                 .iter()
                 .filter(|(id, _)| kept.contains(*id)),
-        ),
+        ))
+        .filter(|kept| !kept.is_empty())
+        .unwrap_or_else(|| "nothing".to_string()),
         // The user types the name: `--force` takes it as the confirmation.
         force_delete_command: format!(
             "alien deployments delete {} --force <deployment-name>",
@@ -2972,10 +2973,10 @@ mod tests {
         assert!(
             retained.ends_with(
                 "may be left in the cloud account: 'api' (worker), 'execution-sa' \
-                 (service-account) (look for cloud objects named with the prefix 'app'). Delete \
-                 them there, then run `alien deployments delete dep_1 --force <deployment-name>` \
-                 to remove the deployment's record. Leave in place what the deletion policy \
-                 keeps: 'data' (storage)"
+                 (service-account) (look for cloud objects named with the prefix 'app'). Leave in \
+                 place what the deletion policy keeps: 'data' (storage). Delete the rest there, \
+                 then run `alien deployments delete dep_1 --force <deployment-name>` to remove \
+                 the deployment's record"
             ),
             "{retained}"
         );
@@ -2989,7 +2990,7 @@ mod tests {
             "{erased}"
         );
         assert!(
-            erased.ends_with("Leave in place what the deletion policy keeps: none recorded"),
+            erased.contains("Leave in place what the deletion policy keeps: nothing."),
             "{erased}"
         );
     }

@@ -372,7 +372,7 @@ pub enum ErrorData {
     /// until setup grants that access again.
     #[error(
         code = "DELETE_ACCESS_LOST",
-        message = "Cannot finish deleting the deployment: {reason}. This usually means the installation's setup was removed before the delete finished. If the setup is still installed, rerun it and retry the delete. Otherwise these resources may be left in the cloud account: {leftovers}. Delete them there, then run `{force_delete_command}` to remove the deployment's record. Leave in place what the deletion policy keeps: {kept}",
+        message = "Cannot finish deleting the deployment: {reason}. This usually means the installation's setup was removed before the delete finished. If the setup is still installed, rerun it and retry the delete. Otherwise these resources may be left in the cloud account: {leftovers}. Leave in place what the deletion policy keeps: {kept}. Delete the rest there, then run `{force_delete_command}` to remove the deployment's record",
         retryable = "false",
         internal = "false",
         http_status_code = 403

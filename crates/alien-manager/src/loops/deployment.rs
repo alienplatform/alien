@@ -5899,10 +5899,10 @@ mod tests {
                          the installation's setup was removed before the delete finished. If \
                          the setup is still installed, rerun it and retry the delete. Otherwise \
                          these resources may be left in the cloud account: 'api' (worker) (look \
-                         for cloud objects named with the prefix 'test'). Delete them there, \
-                         then run `alien deployments delete {} --force <deployment-name>` to \
-                         remove the deployment's record. Leave in place what the deletion \
-                         policy keeps: none recorded",
+                         for cloud objects named with the prefix 'test'). Leave in place what \
+                         the deletion policy keeps: nothing. Delete the rest there, then run \
+                         `alien deployments delete {} --force <deployment-name>` to remove the \
+                         deployment's record",
                         fixture.id
                     )
                 );
