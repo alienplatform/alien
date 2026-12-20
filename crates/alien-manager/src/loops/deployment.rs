@@ -5703,7 +5703,8 @@ mod tests {
                 })
                 .unwrap_err()
                 .into_generic();
-            sts.assert_async().await;
+            // The AWS client retries a transient answer itself before giving up.
+            assert!(sts.hits_async().await > 0, "STS was asked");
             crate::providers::credential_errors::classify_credential_error(error)
         }
 
