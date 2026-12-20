@@ -885,7 +885,6 @@ pub fn delete_access_lost(
     stack_state: &StackState,
     management: SetupManagement,
     deployment_id: Option<&str>,
-    deployment_name: Option<&str>,
 ) -> ErrorData {
     let mut leftovers: Vec<String> = stack_state
         .resources
@@ -919,10 +918,11 @@ pub fn delete_access_lost(
     ErrorData::DeleteAccessLost {
         reason,
         leftovers,
+        // The name stays for the user to type: `--force` takes it as the confirmation, and
+        // a name copied into a command line could carry shell syntax.
         force_delete_command: format!(
-            "alien deployments delete {} --force {}",
-            deployment_id.unwrap_or("<deployment-id>"),
-            deployment_name.unwrap_or("<deployment-name>")
+            "alien deployments delete {} --force <deployment-name>",
+            deployment_id.unwrap_or("<deployment-id>")
         ),
     }
 }
@@ -966,7 +966,6 @@ fn denied_cleanup_error(
                 stack_state,
                 management,
                 config.deployment_id.as_deref(),
-                config.deployment_name.as_deref(),
             ))
             .into_generic(),
     )
@@ -2142,10 +2141,7 @@ mod tests {
             "nat-gateway",
             "elastic-ip",
         ] {
-            assert!(
-                last(dependent) < first("vpc"),
-                "{dependent} after vpc: {calls:?}"
-            );
+            assert!(last(dependent) < first("vpc"), "{dependent} after vpc: {calls:?}");
         }
     }
 

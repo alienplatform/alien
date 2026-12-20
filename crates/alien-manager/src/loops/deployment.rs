@@ -2777,9 +2777,10 @@ fn has_remote_stack_management_outputs(stack_state: &alien_core::StackState) -> 
     })
 }
 
-/// A delete that cannot assume its management role says so: no step can run, so every retry
-/// fails the same way until setup grants the role again or the record is force-deleted. Any
-/// other credential failure is returned unchanged.
+/// An AWS delete that can no longer assume its management role says so: no step can run, so
+/// every retry fails the same way until setup grants the role again or the record is
+/// force-deleted. A failure a retry may get past, and any other credential failure, is
+/// returned unchanged.
 fn explain_lost_management_role(deployment: &DeploymentRecord, error: AlienError) -> AlienError {
     let (Some(stack_state), Some(stack_settings)) = (
         deployment.stack_state.as_ref(),
@@ -2787,7 +2788,7 @@ fn explain_lost_management_role(deployment: &DeploymentRecord, error: AlienError
     ) else {
         return error;
     };
-    if !role_assumption_failed(&error) {
+    if error.retryable || !role_assumption_failed(&error) {
         return error;
     }
     // Role assumption uses the access configuration these outputs record.
@@ -2805,12 +2806,11 @@ fn explain_lost_management_role(deployment: &DeploymentRecord, error: AlienError
         stack_state,
         stack_settings.setup_management,
         Some(&deployment.id),
-        Some(&deployment.name),
     );
     alien_error::ContextError::context(error, lost).into_generic()
 }
 
-/// Whether `error` is the failure to assume the target's management role.
+/// Whether `error` is the failure to assume the target's AWS management role.
 fn role_assumption_failed(error: &AlienError) -> bool {
     std::iter::successors(Some(error), |error| error.source.as_deref()).any(|error| {
         error.code == "AUTHENTICATION_FAILED"
@@ -5759,7 +5759,7 @@ mod tests {
                          delete. Otherwise these resources may be left in the cloud account: \
                          'api' (worker) (look for cloud objects named with the prefix 'test'). \
                          Delete them there, then run `alien deployments delete {} --force \
-                         credential-retry` to remove the deployment's record",
+                         <deployment-name>` to remove the deployment's record",
                         fixture.id
                     )
                 );
