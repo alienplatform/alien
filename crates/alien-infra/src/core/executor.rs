@@ -1019,9 +1019,21 @@ impl StackExecutor {
                 resource_id: None,
             }));
         }
+        self.preserved_resources
+            .extend(Self::preserved_closure(state, resource_ids)?);
+        Ok(self)
+    }
+
+    /// The resources a deletion keeps to preserve `resource_ids`: those resources and their
+    /// structural dependencies, as [`Self::preserving_resources`] describes.
+    pub fn preserved_closure(
+        state: &StackState,
+        resource_ids: impl IntoIterator<Item = String>,
+    ) -> Result<HashSet<String>> {
+        let mut preserved = HashSet::new();
         let mut pending: Vec<_> = resource_ids.into_iter().collect();
         while let Some(id) = pending.pop() {
-            if !self.preserved_resources.insert(id.clone()) {
+            if !preserved.insert(id.clone()) {
                 continue;
             }
             let resource = state.resources.get(&id).ok_or_else(|| {
@@ -1056,7 +1068,7 @@ impl StackExecutor {
                 );
             }
         }
-        Ok(self)
+        Ok(preserved)
     }
 
     /// Whether an edge from a resource of this type to that dependency carries permission

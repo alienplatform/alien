@@ -2812,13 +2812,15 @@ fn explain_lost_management_role(
     if !assuming_role_was_refused(&error, &role) {
         return error;
     }
-    let lost = alien_deployment::delete_access_lost(
+    let Some(lost) = alien_deployment::delete_access_lost(
         format!("the cloud account refuses to let Alien assume the management role '{role}'"),
         current,
         stack_state,
         stack_settings.setup_management,
         Some(&deployment.id),
-    );
+    ) else {
+        return error;
+    };
     alien_error::ContextError::context(error, lost).into_generic()
 }
 
@@ -5899,7 +5901,8 @@ mod tests {
                          these resources may be left in the cloud account: 'api' (worker) (look \
                          for cloud objects named with the prefix 'test'). Delete them there, \
                          then run `alien deployments delete {} --force <deployment-name>` to \
-                         remove the deployment's record",
+                         remove the deployment's record. Leave in place what the deletion \
+                         policy keeps: none recorded",
                         fixture.id
                     )
                 );
