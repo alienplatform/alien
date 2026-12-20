@@ -3487,8 +3487,8 @@ mod tests {
     }
 
     /// A release whose image is not in this manager's registry is refused before anything is
-    /// rolled out, and the error says a new release is needed. An image the registry holds, one
-    /// from elsewhere and one the registry can't answer for are not refused.
+    /// rolled out, and the error names the CLI version that pushes to every manager. An image the
+    /// registry holds, one from elsewhere and one the registry can't answer for are not refused.
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn a_release_is_refused_when_its_image_is_not_in_the_registry() {
@@ -3516,7 +3516,7 @@ mod tests {
             })
             .await;
         let registry = server.address().to_string();
-        let refusal = "Release 'rel_new' can't run on this instance: the image of 'api' is not in its registry. Create a new release";
+        let refusal = "Release 'rel_new' can't run on this manager because the image of 'api' is not in this manager's registry. Create a new release with `alien release` from alien CLI v3.3.81 or later (`alien upgrade`), which pushes the images to every manager of the project. If it warns that the images did not reach a manager, fix that and release again.";
 
         // A provisioning deployment whose images were found is remembered, until it moves on.
         let held = || release_of_worker("manager.test/artifacts-prj_a:held");
@@ -3555,10 +3555,7 @@ mod tests {
             "other.test/artifacts-prj_a:gone",
         ] {
             let (_, error) = tick_with_image(&registry, "update-pending", image).await;
-            assert!(
-                !error.contains("is not in its registry"),
-                "{image}: {error}"
-            );
+            assert!(!error.contains(refusal), "{image}: {error}");
         }
         assert_eq!(another_project.hits_async().await, 0);
 
@@ -3664,7 +3661,7 @@ mod tests {
                 })
                 .await;
             assert_eq!(
-                error.contains("the image of 'box' is not in its registry"),
+                error.contains("the image of 'box' is not in this manager's registry"),
                 refused,
                 "{lifecycle:?}: {error}"
             );
