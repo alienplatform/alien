@@ -903,8 +903,8 @@ pub fn delete_access_lost(
         &mut stack_state
             .resources
             .iter()
-            // A resource adopted from a binding, so with no controller of its own, belongs to
-            // whoever supplied it: the delete only releases it.
+            // A bound resource with no controller of its own belongs to whoever supplied it:
+            // the delete only releases it. One with a controller is deleted by it.
             .filter(|(id, resource)| {
                 resource.status != ResourceStatus::Deleted
                     && !kept.contains(*id)
