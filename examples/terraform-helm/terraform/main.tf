@@ -19,12 +19,14 @@ provider "kubernetes" {
 
 locals {
   host = split("/", var.registry)[0]
+  # The operator is named from alien.yaml's name. var.chart is Chart.yaml's name: the same only while the two agree.
+  product = "acme"
   # The operator's namespace as the chart names it: past 63 characters it is cut and ends with a
   # short hash of the full name.
   operator_namespace = (
-    length("${var.namespace}-${var.chart}-operator") > 63
-    ? "${substr("${var.namespace}-${var.chart}-operator", 0, 56)}-${substr(sha256("${var.namespace}-${var.chart}-operator"), 0, 6)}"
-    : "${var.namespace}-${var.chart}-operator"
+    length("${var.namespace}-${local.product}-operator") > 63
+    ? "${substr("${var.namespace}-${local.product}-operator", 0, 56)}-${substr(sha256("${var.namespace}-${local.product}-operator"), 0, 6)}"
+    : "${var.namespace}-${local.product}-operator"
   )
   pull = try(jsondecode(data.kubernetes_secret_v1.pull.data[".dockerconfigjson"]).auths[local.host], null)
 }
@@ -32,7 +34,7 @@ locals {
 # The operator keeps the chart's pull token here and renews it.
 data "kubernetes_secret_v1" "pull" {
   metadata {
-    name      = "${var.chart}-pull"
+    name      = "${local.product}-pull"
     namespace = local.operator_namespace
   }
 }
@@ -61,11 +63,11 @@ resource "helm_release" "acme" {
   )
   # Write-only: sent only when the revision changes, so only the first apply sends the code.
   set_wo = [
-    { name = "${var.chart}-operator.enrollment.code", value = var.enrollment_code == null ? "" : var.enrollment_code },
+    { name = "${local.product}-operator.enrollment.code", value = var.enrollment_code == null ? "" : var.enrollment_code },
   ]
   set_wo_revision = 1
 
-  values = [yamlencode({ "${var.chart}-operator" = { customerSettings = var.customer_settings, identityProof = { enabled = var.identity_proof } } })]
+  values = [yamlencode({ "${local.product}-operator" = { customerSettings = var.customer_settings, identityProof = { enabled = var.identity_proof } } })]
 
   lifecycle {
     ignore_changes = [version]
