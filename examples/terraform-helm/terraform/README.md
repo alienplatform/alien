@@ -39,6 +39,9 @@ Review the plan before approving. Terraform reports
 `Value for undeclared variable` for `images`, `release_digest` and `enrollment_id`: the page
 writes them for every Terraform install, and this folder does not use them.
 
+For a link made with `--runtime eks`, `gke` or `aks`, the page's file also sets `identity_proof = true`.
+The chart passes it to the operator, which proves its cloud identity when it registers.
+
 The code is needed only on this first apply, and only until it expires. The variable is
 ephemeral and the code is sent as a write-only value, so neither the state nor a saved plan holds
 it. Helm's release history in the cluster keeps it, already used. Check that the pods are ready

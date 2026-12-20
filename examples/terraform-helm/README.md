@@ -71,7 +71,9 @@ alien links create --group Acme
 
 Send the printed link to the customer. Their setup page offers the Terraform files and the
 enrollment code, and no Helm command. The page writes `install.auto.tfvars.json` with the inputs it
-knows: `registry`, `chart` and `namespace`. Terraform asks the customer for what only they know:
+knows: `registry`, `chart` and `namespace`; `customer_settings` when the release has settings the
+customer gives at install; and `identity_proof = true` for a link made with `--runtime eks`, `gke`
+or `aks`. Terraform asks the customer for what only they know:
 the kubeconfig, and the enrollment code at the page's hidden prompt.
 [terraform/README.md](terraform/README.md) walks them through it.
 
@@ -87,6 +89,8 @@ The setup page writes these names. Keep them if you change `terraform/`:
 | `registry` | The chart's registry host and workspace path, as in `oci://<registry>/charts/<chart>` |
 | `chart` | The chart's name, `acme` |
 | `namespace` | The namespace the customer's environment installs into |
+| `customer_settings` | The customer's settings by setting id, `type = any`, default `{}`. Passed to the chart as `customerSettings` beside `identityProof` in one `values` |
+| `identity_proof` | `true` for a link made with `--runtime eks`, `gke` or `aks`, so the operator proves its cloud identity when it registers. Default `false` |
 | `enrollment_code` | The enrollment code. Sensitive and ephemeral, default `null`, sent through `set_wo` with `set_wo_revision`, so it is in neither state nor a saved plan |
 
 The page also writes `images`, `release_digest` and `enrollment_id`, which this Terraform does not
