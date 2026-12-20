@@ -5664,6 +5664,10 @@ mod tests {
             stack
         }
 
+        /// STS text that names the manager's own principal.
+        const PRINCIPAL: &str =
+            "User: arn:aws:sts::111111111111:assumed-role/manager/session is not authorized";
+
         /// `error` with `key` set to `value` in the context of each layer whose code is `code`.
         fn rewritten(mut error: AlienError, code: &str, key: &str, value: &str) -> AlienError {
             let mut layer = Some(&mut error);
@@ -5682,12 +5686,13 @@ mod tests {
         }
 
         /// The error the manager's credential resolution returns when STS answers AssumeRole on
-        /// the deployment's management role with `status` and the AWS error `code`, through the
-        /// resolver the manager uses.
+        /// the deployment's management role with `status`, the AWS error `code` and `message`,
+        /// through the resolver the manager uses.
         async fn management_role_assumption_failure(
             stack: &StackState,
             status: u16,
             code: &str,
+            message: &str,
         ) -> AlienError {
             let server = httpmock::MockServer::start_async().await;
             let sts = server
@@ -5695,8 +5700,7 @@ mod tests {
                     when.method(httpmock::Method::POST);
                     then.status(status).body(format!(
                         "<ErrorResponse><Error><Type>Sender</Type><Code>{code}</Code>\
-                         <Message>User: arn:aws:sts::111111111111:assumed-role/manager/session \
-                         is not authorized ({code})</Message></Error></ErrorResponse>"
+                         <Message>{message}</Message></Error></ErrorResponse>"
                     ));
                 })
                 .await;
@@ -5733,19 +5737,29 @@ mod tests {
         #[tokio::test]
         async fn a_delete_refused_the_management_role_says_what_is_left() {
             let stack = stack_left_by_a_failed_delete();
-            let denied = management_role_assumption_failure(&stack, 403, "AccessDenied").await;
+            let denied =
+                management_role_assumption_failure(&stack, 403, "AccessDenied", PRINCIPAL).await;
             assert!(!denied.retryable, "a denied AssumeRole is permanent");
-            let unavailable =
-                management_role_assumption_failure(&stack, 503, "ServiceUnavailable").await;
-            let throttled = management_role_assumption_failure(&stack, 400, "Throttling").await;
+            let unavailable = management_role_assumption_failure(
+                &stack,
+                503,
+                "ServiceUnavailable",
+                "Service unavailable",
+            )
+            .await;
+            let throttled =
+                management_role_assumption_failure(&stack, 400, "Throttling", "Rate exceeded")
+                    .await;
             for transient in [&unavailable, &throttled] {
                 assert!(transient.retryable, "{transient:?}");
             }
             // Permanent, but not the account refusing the role: a malformed request, and STS
             // rejecting the manager's own credentials.
-            let invalid = management_role_assumption_failure(&stack, 400, "ValidationError").await;
+            let invalid =
+                management_role_assumption_failure(&stack, 400, "ValidationError", PRINCIPAL).await;
             let own_credentials =
-                management_role_assumption_failure(&stack, 403, "InvalidClientTokenId").await;
+                management_role_assumption_failure(&stack, 403, "InvalidClientTokenId", PRINCIPAL)
+                    .await;
             for permanent in [&invalid, &own_credentials] {
                 assert!(!permanent.retryable, "{permanent:?}");
             }
