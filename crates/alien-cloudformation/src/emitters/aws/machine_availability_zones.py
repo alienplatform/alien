@@ -50,8 +50,8 @@ def handler(event, context):
 def new_zones(properties, chosen, count):
     """Zones not yet chosen that offer every machine type, in name order, enough for `count`."""
     machines = sorted({machine for machine in properties.get("InstanceTypes", []) if machine})
-    # One short attempt per call: 10s per EC2 call (a few machine types fit one offerings page)
-    # plus the 20s response stay under the function's 60s, or CloudFormation waits an hour.
+    # One attempt per call (3s connect, 7s read): two calls (a few machine types fit one offerings
+    # page) and the 20s response fit the function's 60s timeout, or CloudFormation waits an hour.
     ec2 = boto3.client("ec2", config=Config(
         connect_timeout=3, read_timeout=7,
         retries={"mode": "standard", "total_max_attempts": 1},

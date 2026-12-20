@@ -76,7 +76,8 @@ class LookupTests(unittest.TestCase):
         self.event["ResourceProperties"]["RequestedCount"] = "1"
         response = self.invoke()
         self.assertEqual(response["Data"], {"ZoneNames": "eu-north-1a"})
-        # The ID records only zones that get subnets, so raising the count later checks the rest.
+        # A create records only the zones it chose, not every usable one, so raising the count
+        # later checks the rest.
         self.assertEqual(response["PhysicalResourceId"], "eu-north-1a")
 
     def test_machines_chosen_at_registration_take_the_region_zones(self):
@@ -106,7 +107,8 @@ class LookupTests(unittest.TestCase):
             for previous, count, zones in [
                 ("eu-north-1b,eu-north-1c", "2", "eu-north-1b,eu-north-1c"),
                 ("eu-north-1a,eu-north-1c,eu-north-1b", "1", "eu-north-1a"),
-                # Rolling back a lowered count: the ID still lists the third zone.
+                # Rolling back a lowered count, or raising it back after a machine change: the same
+                # event, so the zone it had is reused unchecked.
                 ("eu-north-1a,eu-north-1c,eu-north-1b", "3", "eu-north-1a,eu-north-1c,eu-north-1b"),
             ]:
                 with self.subTest(previous=previous, count=count):
@@ -127,15 +129,6 @@ class LookupTests(unittest.TestCase):
         self.assertEqual(response["Status"], "SUCCESS", response["Reason"])
         self.assertEqual(response["PhysicalResourceId"], "eu-north-1b,eu-north-1c,eu-north-1a")
         self.assertEqual(response["Data"], {"ZoneNames": "eu-north-1b,eu-north-1c,eu-north-1a"})
-
-    def test_raising_the_count_back_reuses_a_zone_it_had_without_reading_aws(self):
-        # Lowered from 2 to 1, then the machine changed to one zone b lacks: the rollback of a
-        # lowered count sends this same event, so it must not read AWS or fail.
-        self.event.update(RequestType="Update", PhysicalResourceId="eu-north-1a,eu-north-1b")
-        self.event["ResourceProperties"]["InstanceTypes"] = ["m8id.2xlarge"]
-        response = self.invoke()
-        self.assertEqual(response["Data"], {"ZoneNames": "eu-north-1a,eu-north-1b"})
-        boto3.client.assert_not_called()
 
     def test_update_after_a_failed_create_chooses_zones_again(self):
         self.event.update(RequestType="Update", PhysicalResourceId="stack:Lookup")

@@ -1986,8 +1986,9 @@ fn add_standard_parameters(
         template.parameters.insert(
             machine_availability_zones::PARAMETER.to_string(),
             string_parameter(
-                "Only used with create-new. true: the new VPC uses only zones that offer the \
-                 selected machines, checked when the VPC first uses each zone. \
+                "Only used with create-new. true: the new VPC takes only zones that offer the \
+                 machines selected when it first takes each zone; a machine changed later is not \
+                 checked against zones already taken. \
                  Set it when the stack is created and never change it: a later change can make \
                  CloudFormation replace the stack's subnets in other zones, which fails.",
                 Some("false".to_string()),
