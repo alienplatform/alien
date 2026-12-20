@@ -5813,8 +5813,7 @@ mod tests {
                     "REMOTE_CREDENTIAL_HANDOFF_FAILED",
                     false,
                 ),
-                // An unrecognized STS code keeps STS's answer in an internal layer, for
-                // diagnosis.
+                // An unrecognized STS code keeps STS's message and body, for diagnosis.
                 (
                     &invalid,
                     DeploymentStatus::DeleteFailed,

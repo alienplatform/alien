@@ -116,8 +116,8 @@ impl StsClient {
                     if let Some(mapped) =
                         Self::map_sts_error(status, text, operation_name, resource_name)
                     {
-                        // For the codes mapped by category, the raw body, which names the
-                        // caller's own principal, is dropped from the cause.
+                        // The raw body can name the caller's own principal, so it leaves the
+                        // cause; only the catch-all for an unrecognized code keeps it.
                         let mut e = e;
                         if let Some(context) = e
                             .context
