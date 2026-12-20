@@ -1146,10 +1146,11 @@ fn declared_kind(current: &Value, id: &str) -> Result<StackInputKind> {
 /// `--input`; the platform converts the answers it stores, but the CLI writes
 /// the ones the manager holds, and a stored answer must be the JSON of its
 /// declared kind. Text is read as the platform reads it, except that an
-/// integer must be whole-number text ("3.0" and "1e3" are refused); string and
-/// secret text is kept byte for byte. Only the type is checked here, not the input's
-/// validation rules. A value that isn't a valid `kind` is refused without
-/// echoing it, since it may be a secret.
+/// integer must be whole-number text ("3.0" and "1e3" are refused) and list
+/// items are trimmed with empty ones dropped, as `alien onboard` reads them.
+/// String and secret text is kept byte for byte. Only the type is checked
+/// here, not the input's validation rules. A value that isn't a valid `kind`
+/// is refused without echoing it, since it may be a secret.
 fn typed_input_value(id: &str, kind: &StackInputKind, value: &Value) -> Result<Value> {
     let typed = match (kind, value) {
         (StackInputKind::StringList, Value::Array(_)) => Some(value.clone()),
@@ -1166,8 +1167,13 @@ fn typed_input_value(id: &str, kind: &StackInputKind, value: &Value) -> Result<V
                     .and_then(serde_json::Number::from_f64)
                     .map(Value::Number)
             }),
-            StackInputKind::StringList if text.is_empty() => Some(Value::Array(Vec::new())),
-            StackInputKind::StringList => Some(text.split(',').collect::<Vec<_>>().into()),
+            StackInputKind::StringList => Some(
+                text.split(',')
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
         },
         _ => None,
     };

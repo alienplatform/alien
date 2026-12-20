@@ -755,7 +755,7 @@ async fn held_typed_inputs_are_stored_as_their_declared_kind() {
                 "debugMode=true".to_string(),
                 "ratio=2.5".to_string(),
                 "weight=3".to_string(),
-                "zones=eu-west-1a,eu-west-1b".to_string(),
+                "zones=eu-west-1a, eu-west-1b,".to_string(),
             ],
             ..Default::default()
         },
