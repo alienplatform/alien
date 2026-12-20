@@ -24,7 +24,7 @@ function readConfig() {
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error(`PORT must be a port number, got '${process.env.PORT}'`)
   }
-  const logLevel = (process.env.LOG_LEVEL ?? "info") as Level
+  const logLevel = (process.env.LOG_LEVEL ?? process.env.DEFAULT_LOG_LEVEL ?? "info") as Level
   if (!LEVELS.includes(logLevel)) {
     throw new Error(`LOG_LEVEL must be one of ${LEVELS.join(", ")}, got '${logLevel}'`)
   }

@@ -21,8 +21,11 @@ grep -q 'image: postgres:16-alpine$' <<<"$generated" || fail "Postgres does not 
 pinned=$(helm template acme chart --set images.api=acme/api:1 --set images.postgres=mirror/postgres@sha256:0)
 grep -q 'image: mirror/postgres@sha256:0$' <<<"$pinned" || fail "Postgres does not run images.postgres"
 
-# LOG_LEVEL reads from <release>-live-settings with optional: true so standalone installs still start.
-demo_api=$(helm template demo chart --namespace demo-ns --set images.api=acme/api:1 --show-only templates/api-deployment.yaml)
+# DEFAULT_LOG_LEVEL carries api.logLevel for standalone installs; LOG_LEVEL overrides it from
+# <release>-live-settings (optional: true so installs without that ConfigMap still start).
+demo_api=$(helm template demo chart --namespace demo-ns --set images.api=acme/api:1 --set api.logLevel=error --show-only templates/api-deployment.yaml)
+default_log_level=$(grep -A1 -- '- name: DEFAULT_LOG_LEVEL$' <<<"$demo_api") || fail "api-deployment does not set DEFAULT_LOG_LEVEL"
+grep -q 'value: "error"$' <<<"$default_log_level" || fail "DEFAULT_LOG_LEVEL does not render api.logLevel"
 log_level=$(grep -A5 -- '- name: LOG_LEVEL$' <<<"$demo_api") || fail "api-deployment does not set LOG_LEVEL"
 grep -q 'configMapKeyRef:' <<<"$log_level" || fail "LOG_LEVEL does not use configMapKeyRef"
 grep -q 'name: demo-live-settings$' <<<"$log_level" || fail "LOG_LEVEL does not read <release>-live-settings"
