@@ -1256,7 +1256,14 @@ impl DeploymentLoop {
                     "Credential resolution failed for manager-owned phase"
                 );
                 let error = if deleting {
-                    explain_lost_management_role(&deployment, e.into_generic())
+                    let mut current = state_from_record(
+                        &deployment,
+                        status,
+                        deployment_stack.as_ref(),
+                        target_release_id,
+                    );
+                    current.current_release = current_release.clone();
+                    explain_lost_management_role(&deployment, &current, e.into_generic())
                 } else {
                     e.into_generic()
                 };
@@ -2781,7 +2788,11 @@ fn has_remote_stack_management_outputs(stack_state: &alien_core::StackState) -> 
 /// can run, so every retry fails the same way until setup grants the role again or the record
 /// is force-deleted. Any other credential failure is returned unchanged. A refusal is never
 /// retryable: `classify_credential_error` makes it permanent.
-fn explain_lost_management_role(deployment: &DeploymentRecord, error: AlienError) -> AlienError {
+fn explain_lost_management_role(
+    deployment: &DeploymentRecord,
+    current: &DeploymentState,
+    error: AlienError,
+) -> AlienError {
     let (Some(stack_state), Some(stack_settings)) = (
         deployment.stack_state.as_ref(),
         deployment.stack_settings.as_ref(),
@@ -2803,6 +2814,7 @@ fn explain_lost_management_role(deployment: &DeploymentRecord, error: AlienError
     }
     let lost = alien_deployment::delete_access_lost(
         format!("the cloud account refuses to let Alien assume the management role '{role}'"),
+        current,
         stack_state,
         stack_settings.setup_management,
         Some(&deployment.id),
