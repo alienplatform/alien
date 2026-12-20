@@ -3555,10 +3555,7 @@ mod tests {
             "other.test/artifacts-prj_a:gone",
         ] {
             let (_, error) = tick_with_image(&registry, "update-pending", image).await;
-            assert!(
-                !error.contains(refusal),
-                "{image}: {error}"
-            );
+            assert!(!error.contains(refusal), "{image}: {error}");
         }
         assert_eq!(another_project.hits_async().await, 0);
 
