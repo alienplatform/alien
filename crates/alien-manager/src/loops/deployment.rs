@@ -3516,7 +3516,7 @@ mod tests {
             })
             .await;
         let registry = server.address().to_string();
-        let refusal = "Release 'rel_new' can't run on this manager because the image of 'api' is not in its registry. Run `alien release` again with alien CLI v3.3.81 or later (`alien upgrade`), which pushes a release's images to every manager of the project and warns about any it can't reach.";
+        let refusal = "Release 'rel_new' can't run on this manager because the image of 'api' is not in this manager's registry. Run `alien release` again with alien CLI v3.3.81 or later (`alien upgrade`). That CLI pushes a release's images to every manager of the project and warns about any manager it can't reach, which must be fixed first.";
 
         // A provisioning deployment whose images were found is remembered, until it moves on.
         let held = || release_of_worker("manager.test/artifacts-prj_a:held");
@@ -3556,7 +3556,7 @@ mod tests {
         ] {
             let (_, error) = tick_with_image(&registry, "update-pending", image).await;
             assert!(
-                !error.contains("is not in its registry"),
+                !error.contains("is not in this manager's registry"),
                 "{image}: {error}"
             );
         }
@@ -3664,7 +3664,7 @@ mod tests {
                 })
                 .await;
             assert_eq!(
-                error.contains("the image of 'box' is not in its registry"),
+                error.contains("the image of 'box' is not in this manager's registry"),
                 refused,
                 "{lifecycle:?}: {error}"
             );
