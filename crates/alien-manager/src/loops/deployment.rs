@@ -2817,6 +2817,7 @@ fn explain_lost_management_role(
         current,
         stack_state,
         stack_settings.setup_management,
+        &stack_settings.external_bindings.clone().unwrap_or_default(),
         Some(&deployment.id),
     ) else {
         return error;

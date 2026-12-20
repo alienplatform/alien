@@ -886,6 +886,7 @@ pub fn delete_access_lost(
     current: &DeploymentState,
     stack_state: &StackState,
     management: SetupManagement,
+    external_bindings: &alien_core::ExternalBindings,
     deployment_id: Option<&str>,
 ) -> Option<ErrorData> {
     let kept =
@@ -902,8 +903,13 @@ pub fn delete_access_lost(
         &mut stack_state
             .resources
             .iter()
+            // A resource adopted from a binding belongs to whoever supplied it: the delete
+            // only releases it.
             .filter(|(id, resource)| {
-                resource.status != ResourceStatus::Deleted && !kept.contains(*id)
+                resource.status != ResourceStatus::Deleted
+                    && !kept.contains(*id)
+                    && !resource.external_binding
+                    && !external_bindings.has(id)
             })
             // A resource without a lifecycle may be left too, so it is listed.
             .filter(|(_, resource)| {
@@ -984,6 +990,7 @@ fn denied_cleanup_error(
                 current,
                 stack_state,
                 management,
+                &config.external_bindings,
                 config.deployment_id.as_deref(),
             )?)
             .into_generic(),
@@ -2906,6 +2913,7 @@ mod tests {
     /// A delete that lost access tells the user what to remove by hand, and what the deletion
     /// policy keeps: under Retain the storage is kept, under Erase it is left with the rest. An
     /// identity only granted access to the storage is not kept with it, as the delete releases it.
+    /// Storage adopted from a binding is never listed: whoever supplied it keeps it.
     #[test]
     fn a_lost_delete_lists_what_the_deletion_policy_keeps_apart() {
         let mut stack_state = StackState::with_resource_prefix(Platform::Aws, "app".to_string());
@@ -2927,6 +2935,13 @@ mod tests {
                 ResourceStatus::Running,
             ),
         );
+        let mut cache = resource_state(
+            Resource::new(Storage::new("cache".to_string()).build()),
+            ResourceLifecycle::Live,
+            ResourceStatus::Running,
+        );
+        cache.external_binding = true;
+        stack_state.resources.insert("cache".to_string(), cache);
         stack_state.resources.insert(
             "api".to_string(),
             resource_state(
@@ -2964,6 +2979,7 @@ mod tests {
                     &current,
                     &stack_state,
                     SetupManagement::Automatic,
+                    &ExternalBindings::default(),
                     Some("dep_1"),
                 )
                 .expect("what the delete keeps is known"),
