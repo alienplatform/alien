@@ -63,7 +63,7 @@ class LookupTests(unittest.TestCase):
         self.assertEqual(response["Status"], "SUCCESS", response["Reason"])
         self.assertEqual(response["Data"], {"ZoneNames": "eu-north-1a,eu-north-1c"})
         self.assertEqual(response["PhysicalResourceId"], "eu-north-1a,eu-north-1c")
-        lookup.Config.assert_called_once_with(connect_timeout=5, read_timeout=10,
+        lookup.Config.assert_called_once_with(connect_timeout=3, read_timeout=7,
                                              retries={"mode": "standard", "total_max_attempts": 1})
         boto3.client.return_value.describe_availability_zones.assert_called_once_with(
             Filters=[{"Name": "state", "Values": ["available"]},
@@ -95,21 +95,31 @@ class LookupTests(unittest.TestCase):
         )
         self.assertEqual(response["PhysicalResourceId"], "stack:Lookup")
 
-    def test_update_keeps_the_chosen_zones_while_enough_zones_offer_the_machines(self):
-        # Zone b was chosen when the machine was offered there; its subnets stay.
-        self.event.update(RequestType="Update", PhysicalResourceId="eu-north-1b,eu-north-1c")
-        response = self.invoke()
-        self.assertEqual(response["Status"], "SUCCESS", response["Reason"])
-        self.assertEqual(response["PhysicalResourceId"], "eu-north-1b,eu-north-1c")
-        self.assertEqual(response["Data"], {"ZoneNames": "eu-north-1b,eu-north-1c"})
+    def test_update_that_keeps_the_count_keeps_the_zones_and_never_reads_aws(self):
+        # Zone b no longer offers the machine; its subnets stay. A rollback sends this same
+        # update, so an AWS error must not fail it.
+        boto3.client.return_value.describe_availability_zones.side_effect = RuntimeError("Throttling")
+        try:
+            for previous, count in [("eu-north-1b,eu-north-1c", "2"), ("eu-north-1a,eu-north-1c", "1")]:
+                with self.subTest(previous=previous, count=count):
+                    self.event.update(RequestType="Update", PhysicalResourceId=previous)
+                    self.event["ResourceProperties"]["RequestedCount"] = count
+                    response = self.invoke()
+                    self.assertEqual(response["Status"], "SUCCESS", response["Reason"])
+                    kept = ",".join(previous.split(",")[:int(count)])
+                    self.assertEqual(response["PhysicalResourceId"], kept)
+                    self.assertEqual(response["Data"], {"ZoneNames": kept})
+        finally:
+            boto3.client.return_value.describe_availability_zones.side_effect = None
+        boto3.client.assert_not_called()
 
-    def test_update_to_a_machine_too_few_zones_offer_fails_and_keeps_the_resource(self):
-        self.event.update(RequestType="Update", PhysicalResourceId="eu-north-1a,eu-north-1b,eu-north-1c")
-        self.event["ResourceProperties"].update(RequestedCount="3", InstanceTypes=["m8id.2xlarge"])
+    def test_growing_past_the_zones_that_offer_the_machine_fails_and_keeps_the_resource(self):
+        self.event.update(RequestType="Update", PhysicalResourceId="eu-north-1b,eu-north-1c")
+        self.event["ResourceProperties"]["RequestedCount"] = "3"
         response = self.invoke()
         self.assertEqual(response["Status"], "FAILED")
         self.assertIn("m8id.2xlarge is offered in [eu-north-1a, eu-north-1c]", response["Reason"])
-        self.assertEqual(response["PhysicalResourceId"], "eu-north-1a,eu-north-1b,eu-north-1c")
+        self.assertEqual(response["PhysicalResourceId"], "eu-north-1b,eu-north-1c")
 
     def test_update_after_a_failed_create_chooses_zones_again(self):
         self.event.update(RequestType="Update", PhysicalResourceId="stack:Lookup")
@@ -128,11 +138,6 @@ class LookupTests(unittest.TestCase):
         self.assertEqual(response["Status"], "FAILED")
         self.assertIn("m8id.2xlarge is offered in [eu-north-1a, eu-north-1c]", response["Reason"])
         self.assertEqual(response["PhysicalResourceId"], "eu-north-1a,eu-north-1c")
-
-    def test_fewer_zones_keep_the_first_chosen(self):
-        self.event.update(RequestType="Update", PhysicalResourceId="eu-north-1a,eu-north-1c")
-        self.event["ResourceProperties"]["RequestedCount"] = "1"
-        self.assertEqual(self.invoke()["Data"], {"ZoneNames": "eu-north-1a"})
 
     def test_delete_never_queries_aws(self):
         self.event.update(RequestType="Delete", PhysicalResourceId="eu-north-1a,eu-north-1c")

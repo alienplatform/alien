@@ -14,7 +14,7 @@ use alien_cloudformation::{
 use alien_core::{
     import::EmitContext, CapacityGroup, CapacityGroupScalePolicy, ComputeChoiceRange,
     ComputeCluster, ComputePoolSelection, ComputeSettings, Network, NetworkSettings, Platform,
-    ResourceLifecycle, Result, Stack, StackSettings,
+    ResourceLifecycle, Result, SetupManagement, Stack, StackSettings,
 };
 use std::collections::HashMap;
 
@@ -105,7 +105,12 @@ fn settings() -> StackSettings {
     }
 }
 
-fn render(stack: &Stack, target: CloudFormationTarget, setup_target: &str) -> (CfTemplate, String) {
+fn render(
+    stack: &Stack,
+    target: CloudFormationTarget,
+    setup_target: &str,
+    settings: StackSettings,
+) -> (CfTemplate, String) {
     let mut registry = CfRegistry::built_in();
     registry.register(
         ComputeCluster::RESOURCE_TYPE,
@@ -119,7 +124,7 @@ fn render(stack: &Stack, target: CloudFormationTarget, setup_target: &str) -> (C
             registry: &registry,
             source_stack: stack,
             target,
-            stack_settings: settings(),
+            stack_settings: settings,
             setup_target: setup_target.to_string(),
             setup_fingerprint: "test".to_string(),
             setup_fingerprint_version: 1,
@@ -154,7 +159,7 @@ fn json(expression: &CfExpression) -> serde_json::Value {
 
 #[test]
 fn an_installed_stack_keeps_its_zones_and_a_new_install_takes_the_lookups() {
-    let (template, yaml) = render(&stack(true), CloudFormationTarget::Aws, "aws");
+    let (template, yaml) = render(&stack(true), CloudFormationTarget::Aws, "aws", settings());
     insta::assert_snapshot!("aws_network_create_select_zones", yaml);
 
     let parameter = serde_json::to_value(&template.parameters["SelectZonesForMachines"])
@@ -234,15 +239,28 @@ fn an_installed_stack_keeps_its_zones_and_a_new_install_takes_the_lookups() {
 }
 
 #[test]
-fn a_network_without_machines_or_on_kubernetes_offers_no_selection() {
+fn a_network_without_machines_on_kubernetes_or_not_created_by_setup_offers_no_selection() {
     for (template, case) in [
         (
-            render(&stack(false), CloudFormationTarget::Aws, "aws").0,
+            render(&stack(false), CloudFormationTarget::Aws, "aws", settings()).0,
             "no compute",
         ),
         (
-            render(&stack(true), CloudFormationTarget::Eks, "eks").0,
+            render(&stack(true), CloudFormationTarget::Eks, "eks", settings()).0,
             "kubernetes",
+        ),
+        (
+            render(
+                &stack(true),
+                CloudFormationTarget::Aws,
+                "aws",
+                StackSettings {
+                    setup_management: SetupManagement::Automatic,
+                    ..settings()
+                },
+            )
+            .0,
+            "a network setup does not create",
         ),
     ] {
         assert!(

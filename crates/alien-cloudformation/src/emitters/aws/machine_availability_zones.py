@@ -17,13 +17,16 @@ def handler(event, context):
             count = int(properties["RequestedCount"])
             if count < 1 or count > 3:
                 raise ValueError("AvailabilityZones must be 1, 2 or 3")
-            # The physical ID holds the zones chosen before (a failed create's is the stack's
-            # ARN). Subnets already run in them, so an update keeps them and adds zones after.
+            # On update the physical ID holds the zones chosen before; after a failed create it is
+            # "<stack ARN>:<logical ID>", which no zone list contains. Subnets already run in the
+            # chosen zones, so an update keeps them. It reads AWS only to add zones: an update that
+            # keeps the count is also how CloudFormation rolls a failed update back, and that must
+            # not fail.
             chosen = []
             if event["RequestType"] == "Update" and ":" not in physical_id:
                 chosen = physical_id.split(",")
-            usable = usable_zones(properties, count)
-            chosen += [zone for zone in usable if zone not in chosen][:max(count - len(chosen), 0)]
+            if count > len(chosen):
+                chosen += [z for z in usable_zones(properties, count) if z not in chosen]
             physical_id = ",".join(chosen[:count])
             data = {"ZoneNames": physical_id}
     except Exception as error:
@@ -46,10 +49,10 @@ def handler(event, context):
 def usable_zones(properties, count):
     """The region's zones, in name order, that offer every machine type; at least `count`."""
     machines = sorted({machine for machine in properties.get("InstanceTypes", []) if machine})
-    # One attempt per call: the calls and the response must finish within the function's 60
-    # seconds, or CloudFormation waits an hour for an answer.
+    # One short attempt per call: these calls and the 20-second response must finish within the
+    # function's 60 seconds, or CloudFormation waits an hour for an answer.
     ec2 = boto3.client("ec2", config=Config(
-        connect_timeout=5, read_timeout=10,
+        connect_timeout=3, read_timeout=7,
         retries={"mode": "standard", "total_max_attempts": 1},
     ))
     zones = sorted(

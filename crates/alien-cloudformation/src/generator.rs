@@ -1988,7 +1988,7 @@ fn add_standard_parameters(
             string_parameter(
                 "Only used with create-new. true: the new VPC uses only zones that offer the \
                  selected machines. Set it when the stack is created and keep that value; \
-                 changing it later can move the stack's subnets to other zones.",
+                 changing it later can replace the stack's subnets.",
                 Some("false".to_string()),
                 Some(vec![
                     CfExpression::from("false"),
