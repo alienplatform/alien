@@ -1,0 +1,146 @@
+"""Exercise the embedded handler's AWS and CloudFormation response contract."""
+import importlib.util
+import json
+import sys
+import unittest
+from unittest.mock import MagicMock, patch
+
+sys.dont_write_bytecode = True
+boto3 = MagicMock()
+sys.modules["boto3"] = boto3
+sys.modules["botocore"] = MagicMock()
+sys.modules["botocore.config"] = MagicMock()
+spec = importlib.util.spec_from_file_location("lookup", sys.argv.pop(1))
+lookup = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(lookup)
+
+# eu-north-1 on 2026-12-15: m8id.2xlarge is not offered in zone b.
+ZONES = ["eu-north-1b", "eu-north-1c", "eu-north-1a"]
+OFFERINGS = {
+    "m8id.2xlarge": ["eu-north-1a", "eu-north-1c"],
+    "c8id.2xlarge": ["eu-north-1a", "eu-north-1b", "eu-north-1c"],
+}
+
+
+class LookupTests(unittest.TestCase):
+    def setUp(self):
+        boto3.reset_mock()
+        ec2 = boto3.client.return_value
+        ec2.describe_availability_zones.return_value = {
+            "AvailabilityZones": [{"ZoneName": zone} for zone in ZONES]
+        }
+
+        def pages(LocationType, Filters):
+            self.assertEqual(LocationType, "availability-zone")
+            [instance_types] = [f["Values"] for f in Filters if f["Name"] == "instance-type"]
+            offerings = [
+                {"InstanceType": machine, "Location": zone}
+                for machine in instance_types
+                for zone in OFFERINGS.get(machine, [])
+            ]
+            # Two pages, so a handler that reads only the first misses zones.
+            return [{"InstanceTypeOfferings": offerings[:1]}, {"InstanceTypeOfferings": offerings[1:]}]
+
+        ec2.get_paginator.return_value.paginate.side_effect = pages
+        self.event = {
+            "RequestType": "Create", "StackId": "stack", "LogicalResourceId": "Lookup",
+            "RequestId": "request", "ResponseURL": "https://response.example.test",
+            "ResourceProperties": {"RequestedCount": "2", "InstanceTypes": ["m8id.2xlarge", ""]},
+        }
+
+    def invoke(self):
+        with patch.object(lookup.urllib.request, "urlopen") as http:
+            lookup.handler(self.event, None)
+            request = http.call_args.args[0]
+            self.assertEqual(request.get_method(), "PUT")
+            self.assertEqual(request.full_url, self.event["ResponseURL"])
+            self.assertEqual(int(request.get_header("Content-length")), len(request.data))
+            return json.loads(request.data)
+
+    def test_create_skips_zones_that_lack_a_machine(self):
+        response = self.invoke()
+        self.assertEqual(response["Status"], "SUCCESS", response["Reason"])
+        self.assertEqual(response["Data"], {"ZoneNames": "eu-north-1a,eu-north-1c"})
+        self.assertEqual(response["PhysicalResourceId"], "eu-north-1a,eu-north-1c")
+        boto3.client.return_value.describe_availability_zones.assert_called_once_with(
+            Filters=[{"Name": "state", "Values": ["available"]},
+                     {"Name": "zone-type", "Values": ["availability-zone"]}],
+            AllAvailabilityZones=False,
+        )
+
+    def test_every_machine_must_be_offered(self):
+        self.event["ResourceProperties"]["InstanceTypes"] = ["c8id.2xlarge", "m8id.2xlarge"]
+        self.event["ResourceProperties"]["RequestedCount"] = "1"
+        self.assertEqual(self.invoke()["Data"], {"ZoneNames": "eu-north-1a"})
+
+    def test_machines_chosen_at_registration_take_the_region_zones(self):
+        self.event["ResourceProperties"]["InstanceTypes"] = [""]
+        self.event["ResourceProperties"]["RequestedCount"] = "3"
+        self.assertEqual(self.invoke()["Data"],
+                         {"ZoneNames": "eu-north-1a,eu-north-1b,eu-north-1c"})
+        boto3.client.return_value.get_paginator.assert_not_called()
+
+    def test_too_few_zones_fail_naming_the_machine_and_its_zones(self):
+        self.event["ResourceProperties"]["RequestedCount"] = "3"
+        response = self.invoke()
+        self.assertEqual(response["Status"], "FAILED")
+        self.assertEqual(
+            response["Reason"],
+            "AvailabilityZones is 3, but only 2 zones offer every selected machine type: "
+            "[eu-north-1a, eu-north-1c]. m8id.2xlarge is offered in [eu-north-1a, eu-north-1c]. "
+            "Lower AvailabilityZones, or choose a machine type offered in more zones.",
+        )
+        self.assertEqual(response["PhysicalResourceId"], "stack:Lookup")
+
+    def test_update_keeps_the_chosen_zones_whatever_the_offerings(self):
+        # Zone b was chosen when the machine was offered there; its subnets stay.
+        self.event.update(RequestType="Update", PhysicalResourceId="eu-north-1b,eu-north-1c")
+        response = self.invoke()
+        self.assertEqual(response["Status"], "SUCCESS", response["Reason"])
+        self.assertEqual(response["PhysicalResourceId"], "eu-north-1b,eu-north-1c")
+        self.assertEqual(response["Data"], {"ZoneNames": "eu-north-1b,eu-north-1c"})
+        boto3.client.assert_not_called()
+
+    def test_update_adds_a_zone_after_the_chosen_ones(self):
+        self.event.update(RequestType="Update", PhysicalResourceId="eu-north-1c,eu-north-1b")
+        self.event["ResourceProperties"].update(RequestedCount="3", InstanceTypes=["c8id.2xlarge"])
+        self.assertEqual(self.invoke()["Data"],
+                         {"ZoneNames": "eu-north-1c,eu-north-1b,eu-north-1a"})
+
+    def test_update_that_cannot_add_a_zone_fails_and_keeps_the_resource(self):
+        self.event.update(RequestType="Update", PhysicalResourceId="eu-north-1a,eu-north-1c")
+        self.event["ResourceProperties"]["RequestedCount"] = "3"
+        response = self.invoke()
+        self.assertEqual(response["Status"], "FAILED")
+        self.assertIn("m8id.2xlarge is offered in [eu-north-1a, eu-north-1c]", response["Reason"])
+        self.assertEqual(response["PhysicalResourceId"], "eu-north-1a,eu-north-1c")
+
+    def test_fewer_zones_keep_the_first_chosen(self):
+        self.event.update(RequestType="Update", PhysicalResourceId="eu-north-1a,eu-north-1c")
+        self.event["ResourceProperties"]["RequestedCount"] = "1"
+        self.assertEqual(self.invoke()["Data"], {"ZoneNames": "eu-north-1a"})
+
+    def test_delete_never_queries_aws(self):
+        self.event.update(RequestType="Delete", PhysicalResourceId="eu-north-1a,eu-north-1c")
+        self.event.pop("ResourceProperties")
+        response = self.invoke()
+        self.assertEqual(response["Status"], "SUCCESS")
+        self.assertEqual(response["Data"], {})
+        boto3.client.assert_not_called()
+
+    def test_aws_failure_still_responds(self):
+        boto3.client.return_value.describe_availability_zones.side_effect = RuntimeError("access denied")
+        try:
+            response = self.invoke()
+        finally:
+            boto3.client.return_value.describe_availability_zones.side_effect = None
+        self.assertEqual(response["Status"], "FAILED")
+        self.assertIn("access denied", response["Reason"])
+
+    def test_response_failure_is_not_swallowed(self):
+        with patch.object(lookup.urllib.request, "urlopen", side_effect=TimeoutError("response timeout")):
+            with self.assertRaises(TimeoutError):
+                lookup.handler(self.event, None)
+
+
+unittest.main()
