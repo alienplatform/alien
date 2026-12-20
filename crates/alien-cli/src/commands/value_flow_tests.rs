@@ -32,6 +32,7 @@ use crate::commands::deployments::create_deployment_with_values;
 use std::collections::HashMap;
 
 const CANARY: &str = "canary-3b9e61d0-not-a-real-secret";
+const PEM: &str = "-----BEGIN PRIVATE KEY-----\nnot-a-real-key\n-----END PRIVATE KEY-----\n";
 const WORKSPACE: &str = "acme";
 
 struct Manager {
@@ -704,6 +705,205 @@ async fn held_inputs_go_to_the_manager_as_json_and_the_platform_gets_a_reference
     assert_eq!(stored["slots"][0]["slot"], "input:api_key");
     assert_eq!(stored["slots"][0]["digest"], reference["digest"]);
     assert!(!stored.to_string().contains(CANARY));
+}
+
+fn typed_held_inputs() -> Value {
+    json!({
+        "inputs": [
+            {"id": "debugMode", "kind": "boolean", "required": false},
+            {"id": "ratio", "kind": "number", "required": false},
+            {"id": "weight", "kind": "number", "required": false},
+            {"id": "replicas", "kind": "integer", "required": false},
+            {"id": "regions", "kind": "stringList", "required": false},
+            {"id": "zones", "kind": "stringList", "required": false},
+            {"id": "region", "kind": "string", "required": false},
+            {"id": "tlsKey", "kind": "secret", "required": false},
+            {"id": "timeout", "kind": "duration", "required": false},
+        ],
+        "providedInputIds": [],
+        "heldInputIds": [
+            "debugMode", "ratio", "weight", "replicas", "regions", "zones", "region", "tlsKey",
+            "timeout",
+        ],
+        "values": {},
+    })
+}
+
+#[tokio::test]
+async fn held_typed_inputs_are_stored_as_their_declared_kind() {
+    let manager = start_manager().await;
+    let platform = start_platform(
+        Access::Grant {
+            manager_url: manager.url.clone(),
+            token: manager.admin.clone(),
+        },
+        typed_held_inputs(),
+    )
+    .await;
+
+    set_inputs_task(
+        &platform.client,
+        WORKSPACE,
+        &manager.deployment_id,
+        InputChanges {
+            inputs: vec![
+                r#"regions=["eu-west-1","us-east-1"]"#.to_string(),
+                "replicas=3".to_string(),
+                "region=true".to_string(),
+            ],
+            secret_inputs: vec![
+                "debugMode=true".to_string(),
+                "ratio=2.5".to_string(),
+                "weight=3".to_string(),
+                "zones=eu-west-1a,eu-west-1b".to_string(),
+            ],
+            ..Default::default()
+        },
+        true,
+    )
+    .await
+    .expect("inputs are saved");
+
+    let stored: HashMap<String, Value> = manager.slots().await["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|slot| {
+            (
+                slot["slot"].as_str().unwrap().to_string(),
+                serde_json::from_str(slot["value"].as_str().unwrap()).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        stored,
+        HashMap::from([
+            ("input:debugMode".to_string(), json!(true)),
+            ("input:ratio".to_string(), json!(2.5)),
+            ("input:weight".to_string(), json!(3)),
+            ("input:replicas".to_string(), json!(3)),
+            (
+                "input:regions".to_string(),
+                json!(["eu-west-1", "us-east-1"])
+            ),
+            (
+                "input:zones".to_string(),
+                json!(["eu-west-1a", "eu-west-1b"])
+            ),
+            ("input:region".to_string(), json!("true")),
+        ])
+    );
+    let patch = platform.body_of("PATCH", "inputs");
+    assert_eq!(patch["inputValues"], json!({}));
+    assert_eq!(patch["inputValueRefs"]["debugMode"]["kind"], "plain");
+}
+
+#[tokio::test]
+async fn a_held_answer_that_is_not_its_kind_is_refused_before_anything_is_written() {
+    let manager = start_manager().await;
+    let platform = start_platform(
+        Access::Grant {
+            manager_url: manager.url.clone(),
+            token: manager.admin.clone(),
+        },
+        typed_held_inputs(),
+    )
+    .await;
+
+    let secret = |args: &[&str]| InputChanges {
+        secret_inputs: args.iter().map(ToString::to_string).collect(),
+        ..Default::default()
+    };
+    let invalid = |message: &str| {
+        (
+            "VALIDATION_ERROR",
+            format!("Validation failed for input: {message}"),
+        )
+    };
+    for (changes, (code, message)) in [
+        (
+            secret(&["debugMode=yes"]),
+            invalid("Input 'debugMode' is a boolean: pass true or false."),
+        ),
+        (
+            secret(&["replicas=2.5"]),
+            invalid("Input 'replicas' is an integer: pass a whole number."),
+        ),
+        (
+            secret(&["ratio=NaN"]),
+            invalid("Input 'ratio' is a number: pass a number such as 3 or 2.5."),
+        ),
+        // The valid answer is converted first; nothing is written for it either.
+        (
+            secret(&["debugMode=true", "replicas=2.5"]),
+            invalid("Input 'replicas' is an integer: pass a whole number."),
+        ),
+        (
+            InputChanges {
+                inputs: vec![r#"debugMode=["true"]"#.to_string()],
+                ..Default::default()
+            },
+            invalid("Input 'debugMode' is a boolean: pass true or false."),
+        ),
+        (
+            InputChanges {
+                inputs: vec![r#"region=["eu-west-1"]"#.to_string()],
+                ..Default::default()
+            },
+            invalid("Input 'region' is text: pass a single value, not a list."),
+        ),
+        (
+            secret(&["timeout=5s"]),
+            (
+                "API_REQUEST_FAILED",
+                "API request failed: the platform returned no kind this CLI knows for input 'timeout'. Run `alien upgrade` if this CLI is older than the platform".to_string(),
+            ),
+        ),
+    ] {
+        let error = set_inputs_task(
+            &platform.client,
+            WORKSPACE,
+            &manager.deployment_id,
+            changes,
+            true,
+        )
+        .await
+        .expect_err("an answer that can't be stored as its kind is refused");
+        assert_eq!(error.code, code, "{error}");
+        assert_eq!(error.message, message);
+    }
+
+    assert_eq!(manager.slots().await["slots"], json!([]));
+    assert!(platform
+        .requests()
+        .iter()
+        .all(|(method, _, _)| method == "GET"));
+}
+
+#[tokio::test]
+async fn a_manager_that_does_not_store_values_gets_held_answers_as_their_declared_kind() {
+    let platform = start_platform(Access::NotServed, typed_held_inputs()).await;
+
+    set_inputs_task(
+        &platform.client,
+        WORKSPACE,
+        "dep_0c0ffee0c0ffee0c0ffee0c0ffee",
+        InputChanges {
+            secret_inputs: vec!["debugMode=false".to_string(), "replicas=3".to_string()],
+            secret_input_files: vec![("tlsKey".to_string(), PEM.to_string())],
+            ..Default::default()
+        },
+        true,
+    )
+    .await
+    .expect("inputs are saved");
+
+    let patch = platform.body_of("PATCH", "inputs");
+    assert_eq!(
+        patch["inputValues"],
+        json!({"debugMode": false, "replicas": 3, "tlsKey": PEM})
+    );
+    assert!(patch.get("inputValueRefs").is_none());
 }
 
 #[tokio::test]
