@@ -3487,8 +3487,8 @@ mod tests {
     }
 
     /// A release whose image is not in this manager's registry is refused before anything is
-    /// rolled out, and the error says a new release is needed. An image the registry holds, one
-    /// from elsewhere and one the registry can't answer for are not refused.
+    /// rolled out, and the error names the CLI version that pushes to every manager. An image the
+    /// registry holds, one from elsewhere and one the registry can't answer for are not refused.
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn a_release_is_refused_when_its_image_is_not_in_the_registry() {
@@ -3516,7 +3516,7 @@ mod tests {
             })
             .await;
         let registry = server.address().to_string();
-        let refusal = "Release 'rel_new' can't run on this instance: the image of 'api' is not in its registry. Create a new release";
+        let refusal = "Release 'rel_new' can't run on this manager because the image of 'api' is not in its registry. Since v3.3.81, `alien release` pushes a release's images to every manager of the project. Upgrade an older CLI with `alien upgrade` and run `alien release` again.";
 
         // A provisioning deployment whose images were found is remembered, until it moves on.
         let held = || release_of_worker("manager.test/artifacts-prj_a:held");
