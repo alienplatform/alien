@@ -7,7 +7,8 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use alien_core::{
-    environment_variable_applies, ComputePoolSelection, ComputeSettings, Platform, StackState,
+    environment_variable_applies, ComputePoolSelection, ComputeSettings, Platform, StackInputKind,
+    StackState,
 };
 use alien_error::{AlienError, Context, IntoAlienError};
 use alien_manager_api::types::ValueKind;
@@ -888,7 +889,7 @@ pub(crate) async fn save_environment_variables(
 pub(crate) struct InputChanges {
     /// `ID=VALUE`, read as `alien deploy --input` reads it.
     pub inputs: Vec<String>,
-    /// `ID=VALUE`, sent as text, as `alien deploy --secret-input` sends it.
+    /// `ID=VALUE`, read as `alien deploy --secret-input` reads it.
     pub secret_inputs: Vec<String>,
     /// Secret values read by [`read_secret_input_files`], as `(ID, contents)`.
     pub secret_input_files: Vec<(String, String)>,
@@ -1103,6 +1104,90 @@ fn split_held_inputs(
     Ok((writes, platform_values))
 }
 
+/// `values`, with each answer for an input the manager holds converted to the
+/// input's declared kind.
+fn typed_held_answers(current: &Value, values: &Map<String, Value>) -> Result<Map<String, Value>> {
+    let held = held_input_ids(current);
+    values
+        .iter()
+        .map(|(id, value)| {
+            let value = if held.contains(&id.as_str()) {
+                typed_input_value(id, &declared_kind(current, id)?, value)?
+            } else {
+                value.clone()
+            };
+            Ok((id.clone(), value))
+        })
+        .collect()
+}
+
+/// The kind `current`, a `GET .../inputs` answer, declares for input `id`.
+fn declared_kind(current: &Value, id: &str) -> Result<StackInputKind> {
+    let kind = current
+        .get("inputs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|input| input.get("id").and_then(Value::as_str) == Some(id))
+        .and_then(|input| input.get("kind"))
+        .cloned()
+        .unwrap_or_default();
+    serde_json::from_value(kind)
+        .into_alien_error()
+        .context(ErrorData::ApiRequestFailed {
+            message: format!(
+                "the platform returned no kind this CLI knows for input '{id}'. Run `alien upgrade` if this CLI is older than the platform"
+            ),
+            url: None,
+        })
+}
+
+/// `value` as `kind`. Answers arrive as text, or a list of strings from
+/// `--input`; the platform converts the answers it stores, but the CLI writes
+/// the ones the manager holds, and a stored answer must be the JSON of its
+/// declared kind. Text is read as the platform reads it, except that an
+/// integer must be whole-number text ("3.0" and "1e3" are refused); string and
+/// secret text is kept byte for byte. Only the type is checked here, not the input's
+/// validation rules. A value that isn't a valid `kind` is refused without
+/// echoing it, since it may be a secret.
+fn typed_input_value(id: &str, kind: &StackInputKind, value: &Value) -> Result<Value> {
+    let typed = match (kind, value) {
+        (StackInputKind::StringList, Value::Array(_)) => Some(value.clone()),
+        (_, Value::String(text)) => match kind {
+            StackInputKind::String | StackInputKind::Secret | StackInputKind::Enum => {
+                Some(value.clone())
+            }
+            StackInputKind::Boolean => text.parse::<bool>().ok().map(Value::Bool),
+            StackInputKind::Integer => text.parse::<i64>().ok().map(Value::from),
+            // A whole number stays a JSON integer: "3" is stored as 3, not 3.0.
+            StackInputKind::Number => text.parse::<i64>().ok().map(Value::from).or_else(|| {
+                text.parse::<f64>()
+                    .ok()
+                    .and_then(serde_json::Number::from_f64)
+                    .map(Value::Number)
+            }),
+            StackInputKind::StringList if text.is_empty() => Some(Value::Array(Vec::new())),
+            StackInputKind::StringList => Some(text.split(',').collect::<Vec<_>>().into()),
+        },
+        _ => None,
+    };
+    typed.ok_or_else(|| {
+        let expected = match kind {
+            StackInputKind::String | StackInputKind::Secret | StackInputKind::Enum => {
+                "text: pass a single value, not a list"
+            }
+            StackInputKind::Boolean => "a boolean: pass true or false",
+            StackInputKind::Integer => "an integer: pass a whole number",
+            StackInputKind::Number => "a number: pass a number such as 3 or 2.5",
+            StackInputKind::StringList => "a list: pass comma-separated items",
+        };
+        AlienError::new(ErrorData::ValidationError {
+            field: "input".to_string(),
+            message: format!("Input '{id}' is {expected}."),
+        })
+    })
+}
+
 fn print_inputs(inputs: &Value) {
     let definitions = inputs
         .get("inputs")
@@ -1177,6 +1262,7 @@ pub(crate) async fn save_inputs(
     values: &Map<String, Value>,
     clear: &[String],
 ) -> Result<Value> {
+    let values = &typed_held_answers(current, values)?;
     let (writes, mut platform_values) = split_held_inputs(current, values)?;
     let mut value_refs = Map::new();
     match store_deployment_values(client, workspace, deployment_id, &writes).await? {
