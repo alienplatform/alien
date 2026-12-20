@@ -926,17 +926,19 @@ pub fn delete_access_lost(
             stack_state.resource_prefix
         ));
     }
+    let mut kept_described = describe(
+        &mut stack_state
+            .resources
+            .iter()
+            .filter(|(id, _)| kept.contains(*id)),
+    );
+    if kept_described.is_empty() {
+        kept_described = "nothing".to_string();
+    }
     Some(ErrorData::DeleteAccessLost {
         reason,
         leftovers,
-        kept: Some(describe(
-            &mut stack_state
-                .resources
-                .iter()
-                .filter(|(id, _)| kept.contains(*id)),
-        ))
-        .filter(|kept| !kept.is_empty())
-        .unwrap_or_else(|| "nothing".to_string()),
+        kept: kept_described,
         // The user types the name: `--force` takes it as the confirmation.
         force_delete_command: format!(
             "alien deployments delete {} --force <deployment-name>",
