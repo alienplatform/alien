@@ -1987,8 +1987,9 @@ fn add_standard_parameters(
             machine_availability_zones::PARAMETER.to_string(),
             string_parameter(
                 "Only used with create-new. true: the new VPC uses only zones that offer the \
-                 selected machines. Set it when the stack is created and keep that value; \
-                 changing it later can replace the stack's subnets.",
+                 selected machines. Set it when the stack is created and never change it: a \
+                 later change makes CloudFormation try to move the stack's subnets to other \
+                 zones.",
                 Some("false".to_string()),
                 Some(vec![
                     CfExpression::from("false"),

@@ -17,18 +17,18 @@ def handler(event, context):
             count = int(properties["RequestedCount"])
             if count < 1 or count > 3:
                 raise ValueError("AvailabilityZones must be 1, 2 or 3")
-            # On update the physical ID holds the zones chosen before; after a failed create it is
-            # "<stack ARN>:<logical ID>", which no zone list contains. Subnets already run in the
-            # chosen zones, so an update keeps them. It reads AWS only to add zones: an update that
-            # keeps the count is also how CloudFormation rolls a failed update back, and that must
-            # not fail.
+            # The physical ID lists every zone chosen so far, in order; zone names have no colon,
+            # and after a failed create it is "<stack ARN>:<logical ID>". Subnets run in the first
+            # `count` of them, so an update keeps those and reads AWS only to choose zones it has
+            # never had. Lowering the count keeps the ID, so rolling either change back reads
+            # nothing and cannot fail.
             chosen = []
             if event["RequestType"] == "Update" and ":" not in physical_id:
                 chosen = physical_id.split(",")
             if count > len(chosen):
-                chosen += [z for z in usable_zones(properties, count) if z not in chosen]
-            physical_id = ",".join(chosen[:count])
-            data = {"ZoneNames": physical_id}
+                chosen += new_zones(properties, chosen, count)
+            physical_id = ",".join(chosen)
+            data = {"ZoneNames": ",".join(chosen[:count])}
     except Exception as error:
         status, reason = "FAILED", str(error)[:1000]
     finally:
@@ -46,11 +46,12 @@ def handler(event, context):
             pass
 
 
-def usable_zones(properties, count):
-    """The region's zones, in name order, that offer every machine type; at least `count`."""
+def new_zones(properties, chosen, count):
+    """Zones not yet chosen that offer every machine type, in name order, enough for `count`."""
     machines = sorted({machine for machine in properties.get("InstanceTypes", []) if machine})
-    # One short attempt per call: these calls and the 20-second response must finish within the
-    # function's 60 seconds, or CloudFormation waits an hour for an answer.
+    # One short attempt per call: these calls (one offerings page for a few machine types) and
+    # the response must finish within the function's 60 seconds, or CloudFormation waits an hour
+    # for an answer.
     ec2 = boto3.client("ec2", config=Config(
         connect_timeout=3, read_timeout=7,
         retries={"mode": "standard", "total_max_attempts": 1},
@@ -75,7 +76,8 @@ def usable_zones(properties, count):
             for offering in page["InstanceTypeOfferings"]:
                 offered[offering["InstanceType"]].add(offering["Location"])
     usable = [zone for zone in zones if all(zone in offered[machine] for machine in machines)]
-    if len(usable) < count:
+    added = [zone for zone in usable if zone not in chosen][:count - len(chosen)]
+    if len(chosen) + len(added) < count:
         raise ValueError(
             f"AvailabilityZones is {count}, but only {len(usable)} zones offer every selected "
             f"machine type: [{', '.join(usable)}]. "
@@ -85,4 +87,4 @@ def usable_zones(properties, count):
             )
             + "Lower AvailabilityZones, or choose a machine type offered in more zones."
         )
-    return usable
+    return added

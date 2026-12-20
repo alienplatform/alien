@@ -95,31 +95,35 @@ class LookupTests(unittest.TestCase):
         )
         self.assertEqual(response["PhysicalResourceId"], "stack:Lookup")
 
-    def test_update_that_keeps_the_count_keeps_the_zones_and_never_reads_aws(self):
-        # Zone b no longer offers the machine; its subnets stay. A rollback sends this same
-        # update, so an AWS error must not fail it.
+    def test_update_that_keeps_or_lowers_the_count_never_reads_aws(self):
+        # A rollback sends these updates too, so an AWS error must not fail them. Zone b no longer
+        # offering the machine does not move its subnets.
         boto3.client.return_value.describe_availability_zones.side_effect = RuntimeError("Throttling")
         try:
-            for previous, count in [("eu-north-1b,eu-north-1c", "2"), ("eu-north-1a,eu-north-1c", "1")]:
+            for previous, count, zones in [
+                ("eu-north-1b,eu-north-1c", "2", "eu-north-1b,eu-north-1c"),
+                ("eu-north-1a,eu-north-1c,eu-north-1b", "1", "eu-north-1a"),
+                # Rolling back a lowered count: the ID still lists the third zone.
+                ("eu-north-1a,eu-north-1c,eu-north-1b", "3", "eu-north-1a,eu-north-1c,eu-north-1b"),
+            ]:
                 with self.subTest(previous=previous, count=count):
                     self.event.update(RequestType="Update", PhysicalResourceId=previous)
                     self.event["ResourceProperties"]["RequestedCount"] = count
                     response = self.invoke()
                     self.assertEqual(response["Status"], "SUCCESS", response["Reason"])
-                    kept = ",".join(previous.split(",")[:int(count)])
-                    self.assertEqual(response["PhysicalResourceId"], kept)
-                    self.assertEqual(response["Data"], {"ZoneNames": kept})
+                    self.assertEqual(response["PhysicalResourceId"], previous)
+                    self.assertEqual(response["Data"], {"ZoneNames": zones})
         finally:
             boto3.client.return_value.describe_availability_zones.side_effect = None
         boto3.client.assert_not_called()
 
-    def test_growing_past_the_zones_that_offer_the_machine_fails_and_keeps_the_resource(self):
+    def test_growing_adds_a_zone_that_offers_the_machine_after_the_kept_ones(self):
         self.event.update(RequestType="Update", PhysicalResourceId="eu-north-1b,eu-north-1c")
         self.event["ResourceProperties"]["RequestedCount"] = "3"
         response = self.invoke()
-        self.assertEqual(response["Status"], "FAILED")
-        self.assertIn("m8id.2xlarge is offered in [eu-north-1a, eu-north-1c]", response["Reason"])
-        self.assertEqual(response["PhysicalResourceId"], "eu-north-1b,eu-north-1c")
+        self.assertEqual(response["Status"], "SUCCESS", response["Reason"])
+        self.assertEqual(response["PhysicalResourceId"], "eu-north-1b,eu-north-1c,eu-north-1a")
+        self.assertEqual(response["Data"], {"ZoneNames": "eu-north-1b,eu-north-1c,eu-north-1a"})
 
     def test_update_after_a_failed_create_chooses_zones_again(self):
         self.event.update(RequestType="Update", PhysicalResourceId="stack:Lookup")
