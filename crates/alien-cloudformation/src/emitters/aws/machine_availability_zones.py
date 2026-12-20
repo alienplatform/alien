@@ -21,7 +21,8 @@ def handler(event, context):
             # and after a failed create it is "<stack ARN>:<logical ID>". Subnets run in the first
             # `count` of them, so an update keeps those and reads AWS only to choose zones it has
             # never had. Lowering the count keeps the ID, so rolling either change back reads
-            # nothing and cannot fail.
+            # nothing and cannot fail. The cost: raising the count back reuses a zone it had
+            # without checking that zone offers machines chosen since.
             chosen = []
             if event["RequestType"] == "Update" and ":" not in physical_id:
                 chosen = physical_id.split(",")
@@ -49,9 +50,8 @@ def handler(event, context):
 def new_zones(properties, chosen, count):
     """Zones not yet chosen that offer every machine type, in name order, enough for `count`."""
     machines = sorted({machine for machine in properties.get("InstanceTypes", []) if machine})
-    # One short attempt per call: these calls (one offerings page for a few machine types) and
-    # the response must finish within the function's 60 seconds, or CloudFormation waits an hour
-    # for an answer.
+    # One short attempt per call: 10s per EC2 call (a few machine types fit one offerings page)
+    # plus the 20s response stay under the function's 60s, or CloudFormation waits an hour.
     ec2 = boto3.client("ec2", config=Config(
         connect_timeout=3, read_timeout=7,
         retries={"mode": "standard", "total_max_attempts": 1},
