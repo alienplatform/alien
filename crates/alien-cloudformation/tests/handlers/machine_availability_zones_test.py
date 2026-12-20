@@ -25,6 +25,7 @@ OFFERINGS = {
 class LookupTests(unittest.TestCase):
     def setUp(self):
         boto3.reset_mock()
+        lookup.Config.reset_mock()
         ec2 = boto3.client.return_value
         ec2.describe_availability_zones.return_value = {
             "AvailabilityZones": [{"ZoneName": zone} for zone in ZONES]
@@ -62,6 +63,8 @@ class LookupTests(unittest.TestCase):
         self.assertEqual(response["Status"], "SUCCESS", response["Reason"])
         self.assertEqual(response["Data"], {"ZoneNames": "eu-north-1a,eu-north-1c"})
         self.assertEqual(response["PhysicalResourceId"], "eu-north-1a,eu-north-1c")
+        lookup.Config.assert_called_once_with(connect_timeout=5, read_timeout=10,
+                                             retries={"mode": "standard", "total_max_attempts": 1})
         boto3.client.return_value.describe_availability_zones.assert_called_once_with(
             Filters=[{"Name": "state", "Values": ["available"]},
                      {"Name": "zone-type", "Values": ["availability-zone"]}],
@@ -92,14 +95,25 @@ class LookupTests(unittest.TestCase):
         )
         self.assertEqual(response["PhysicalResourceId"], "stack:Lookup")
 
-    def test_update_keeps_the_chosen_zones_whatever_the_offerings(self):
+    def test_update_keeps_the_chosen_zones_while_enough_zones_offer_the_machines(self):
         # Zone b was chosen when the machine was offered there; its subnets stay.
         self.event.update(RequestType="Update", PhysicalResourceId="eu-north-1b,eu-north-1c")
         response = self.invoke()
         self.assertEqual(response["Status"], "SUCCESS", response["Reason"])
         self.assertEqual(response["PhysicalResourceId"], "eu-north-1b,eu-north-1c")
         self.assertEqual(response["Data"], {"ZoneNames": "eu-north-1b,eu-north-1c"})
-        boto3.client.assert_not_called()
+
+    def test_update_to_a_machine_too_few_zones_offer_fails_and_keeps_the_resource(self):
+        self.event.update(RequestType="Update", PhysicalResourceId="eu-north-1a,eu-north-1b,eu-north-1c")
+        self.event["ResourceProperties"].update(RequestedCount="3", InstanceTypes=["m8id.2xlarge"])
+        response = self.invoke()
+        self.assertEqual(response["Status"], "FAILED")
+        self.assertIn("m8id.2xlarge is offered in [eu-north-1a, eu-north-1c]", response["Reason"])
+        self.assertEqual(response["PhysicalResourceId"], "eu-north-1a,eu-north-1b,eu-north-1c")
+
+    def test_update_after_a_failed_create_chooses_zones_again(self):
+        self.event.update(RequestType="Update", PhysicalResourceId="stack:Lookup")
+        self.assertEqual(self.invoke()["Data"], {"ZoneNames": "eu-north-1a,eu-north-1c"})
 
     def test_update_adds_a_zone_after_the_chosen_ones(self):
         self.event.update(RequestType="Update", PhysicalResourceId="eu-north-1c,eu-north-1b")

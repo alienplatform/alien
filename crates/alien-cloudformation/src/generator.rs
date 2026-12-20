@@ -1982,6 +1982,22 @@ fn add_standard_parameters(
     );
 
     add_network_parameters(template, stack, settings.network.as_ref(), target);
+    if selects_zones_for_machines(stack, settings, target) {
+        template.parameters.insert(
+            machine_availability_zones::PARAMETER.to_string(),
+            string_parameter(
+                "Only used with create-new. true: the new VPC uses only zones that offer the \
+                 selected machines. Set it when the stack is created and keep that value; \
+                 changing it later can move the stack's subnets to other zones.",
+                Some("false".to_string()),
+                Some(vec![
+                    CfExpression::from("false"),
+                    CfExpression::from("true"),
+                ]),
+                false,
+            ),
+        );
+    }
     if !target.is_kubernetes()
         && alien_core::sandbox_egress::stack_declares_image_connections(stack)
     {
@@ -2502,22 +2518,6 @@ fn add_network_parameters(
                     ),
                 ),
             );
-            if machine_availability_zones::required(stack, target.is_kubernetes()) {
-                template.parameters.insert(
-                    machine_availability_zones::PARAMETER.to_string(),
-                    string_parameter(
-                        "Only used with create-new, when the stack is created. true: the new VPC \
-                         uses only zones that offer the selected machines. Keep an installed \
-                         stack's value: changing it can move the stack's subnets to other zones.",
-                        Some("false".to_string()),
-                        Some(vec![
-                            CfExpression::from("false"),
-                            CfExpression::from("true"),
-                        ]),
-                        false,
-                    ),
-                );
-            }
             template.parameters.insert(
                 PARAM_VPC_ID.to_string(),
                 text_parameter(
@@ -3080,7 +3080,7 @@ fn add_standard_conditions(
                 condition_ref(CONDITION_NETWORK_AZ3),
             ]),
         );
-        if machine_availability_zones::required(stack, target.is_kubernetes()) {
+        if selects_zones_for_machines(stack, settings, target) {
             template.conditions.insert(
                 machine_availability_zones::CONDITION.to_string(),
                 CfExpression::and([
@@ -3111,6 +3111,16 @@ fn add_standard_conditions(
             }
         }
     }
+}
+
+/// Whether setup creates the network and the template offers `SelectZonesForMachines`.
+fn selects_zones_for_machines(
+    stack: &Stack,
+    settings: &StackSettings,
+    target: CloudFormationTarget,
+) -> bool {
+    machine_availability_zones::required(stack, target.is_kubernetes())
+        && stack_has_created_network(stack, settings.setup_management, target)
 }
 
 fn stack_has_created_network(

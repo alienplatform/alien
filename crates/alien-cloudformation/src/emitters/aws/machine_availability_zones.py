@@ -17,11 +17,13 @@ def handler(event, context):
             count = int(properties["RequestedCount"])
             if count < 1 or count > 3:
                 raise ValueError("AvailabilityZones must be 1, 2 or 3")
-            # The physical ID holds the zones chosen before. Subnets already run in them, so an
-            # update keeps them and only looks up zones it adds.
-            chosen = physical_id.split(",") if event["RequestType"] == "Update" else []
-            if count > len(chosen):
-                chosen += zones_to_add(properties, chosen, count)
+            # The physical ID holds the zones chosen before (a failed create's is the stack's
+            # ARN). Subnets already run in them, so an update keeps them and adds zones after.
+            chosen = []
+            if event["RequestType"] == "Update" and ":" not in physical_id:
+                chosen = physical_id.split(",")
+            usable = usable_zones(properties, count)
+            chosen += [zone for zone in usable if zone not in chosen][:max(count - len(chosen), 0)]
             physical_id = ",".join(chosen[:count])
             data = {"ZoneNames": physical_id}
     except Exception as error:
@@ -41,12 +43,14 @@ def handler(event, context):
             pass
 
 
-def zones_to_add(properties, chosen, count):
-    """The region's zones, in name order, that offer every machine type and are not chosen yet."""
+def usable_zones(properties, count):
+    """The region's zones, in name order, that offer every machine type; at least `count`."""
     machines = sorted({machine for machine in properties.get("InstanceTypes", []) if machine})
+    # One attempt per call: the calls and the response must finish within the function's 60
+    # seconds, or CloudFormation waits an hour for an answer.
     ec2 = boto3.client("ec2", config=Config(
         connect_timeout=5, read_timeout=10,
-        retries={"mode": "standard", "total_max_attempts": 3},
+        retries={"mode": "standard", "total_max_attempts": 1},
     ))
     zones = sorted(
         zone["ZoneName"]
@@ -68,8 +72,7 @@ def zones_to_add(properties, chosen, count):
             for offering in page["InstanceTypeOfferings"]:
                 offered[offering["InstanceType"]].add(offering["Location"])
     usable = [zone for zone in zones if all(zone in offered[machine] for machine in machines)]
-    added = [zone for zone in usable if zone not in chosen][:count - len(chosen)]
-    if len(chosen) + len(added) < count:
+    if len(usable) < count:
         raise ValueError(
             f"AvailabilityZones is {count}, but only {len(usable)} zones offer every selected "
             f"machine type: [{', '.join(usable)}]. "
@@ -79,4 +82,4 @@ def zones_to_add(properties, chosen, count):
             )
             + "Lower AvailabilityZones, or choose a machine type offered in more zones."
         )
-    return added
+    return usable

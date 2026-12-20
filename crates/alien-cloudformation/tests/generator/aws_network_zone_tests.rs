@@ -105,7 +105,7 @@ fn settings() -> StackSettings {
     }
 }
 
-fn render(stack: &Stack, target: CloudFormationTarget, setup_target: &str) -> CfTemplate {
+fn render(stack: &Stack, target: CloudFormationTarget, setup_target: &str) -> (CfTemplate, String) {
     let mut registry = CfRegistry::built_in();
     registry.register(
         ComputeCluster::RESOURCE_TYPE,
@@ -131,7 +131,7 @@ fn render(stack: &Stack, target: CloudFormationTarget, setup_target: &str) -> Cf
     .expect("template should render");
     let yaml = to_yaml(&template).expect("template should serialize");
     alien_cloudformation::test_utils::cfn_lint(&yaml).assert_ok("zones");
-    template
+    (template, yaml)
 }
 
 fn subnets(template: &CfTemplate) -> Vec<(&String, &CfResource)> {
@@ -154,7 +154,8 @@ fn json(expression: &CfExpression) -> serde_json::Value {
 
 #[test]
 fn an_installed_stack_keeps_its_zones_and_a_new_install_takes_the_lookups() {
-    let template = render(&stack(true), CloudFormationTarget::Aws, "aws");
+    let (template, yaml) = render(&stack(true), CloudFormationTarget::Aws, "aws");
+    insta::assert_snapshot!("aws_network_create_select_zones", yaml);
 
     let parameter = serde_json::to_value(&template.parameters["SelectZonesForMachines"])
         .expect("parameter serializes");
@@ -236,11 +237,11 @@ fn an_installed_stack_keeps_its_zones_and_a_new_install_takes_the_lookups() {
 fn a_network_without_machines_or_on_kubernetes_offers_no_selection() {
     for (template, case) in [
         (
-            render(&stack(false), CloudFormationTarget::Aws, "aws"),
+            render(&stack(false), CloudFormationTarget::Aws, "aws").0,
             "no compute",
         ),
         (
-            render(&stack(true), CloudFormationTarget::Eks, "eks"),
+            render(&stack(true), CloudFormationTarget::Eks, "eks").0,
             "kubernetes",
         ),
     ] {

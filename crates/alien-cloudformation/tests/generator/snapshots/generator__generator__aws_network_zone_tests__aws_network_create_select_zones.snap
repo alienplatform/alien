@@ -1,0 +1,2096 @@
+---
+source: crates/alien-cloudformation/tests/generator/aws_network_zone_tests.rs
+expression: yaml
+---
+AWSTemplateFormatVersion: 2010-09-09
+Description: zones
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+    - Label:
+        default: Registration
+      Parameters:
+      - ManagingRoleArn
+      - ManagingAccountId
+    - Label:
+        default: Network
+      Parameters:
+      - NetworkMode
+      - VpcCidr
+      - AvailabilityZones
+      - VpcId
+      - PublicSubnetIds
+      - PrivateSubnetIds
+      - SecurityGroupIds
+      - SelectZonesForMachines
+    - Label:
+        default: Runtime compute
+      Parameters:
+      - ComputeGeneralMachine
+      - ComputeGeneralMachines
+    - Label:
+        default: Operations
+      Parameters:
+      - UpdatesMode
+      - TelemetryMode
+      - HeartbeatsMode
+    ParameterLabels:
+      AvailabilityZones:
+        default: Availability zones
+      ComputeGeneralMachine:
+        default: General machine (ComputeGeneralMachine)
+      ComputeGeneralMachines:
+        default: General machines (ComputeGeneralMachines)
+      HeartbeatsMode:
+        default: Heartbeats
+      ManagingAccountId:
+        default: Image account ID
+      ManagingRoleArn:
+        default: Management role ARN
+      NetworkMode:
+        default: Network
+      PrivateSubnetIds:
+        default: Private subnet IDs
+      PublicSubnetIds:
+        default: Public subnet IDs
+      SecurityGroupIds:
+        default: Security group IDs
+      SelectZonesForMachines:
+        default: Zones that offer the machines
+      TelemetryMode:
+        default: Telemetry
+      UpdatesMode:
+        default: Updates
+      VpcCidr:
+        default: VPC CIDR
+      VpcId:
+        default: VPC ID
+Parameters:
+  ManagingRoleArn:
+    Type: String
+    Description: ARN of the management identity allowed to assume setup-created roles.
+    Default: ''
+    AllowedPattern: ^[^"\\\x00-\x1F]*$
+    ConstraintDescription: must not contain double quotes, backslashes or control characters
+  ManagingAccountId:
+    Type: String
+    Description: AWS account ID for the management account that hosts application container images.
+    Default: ''
+  NetworkMode:
+    Type: String
+    Description: Choose create-new for a managed VPC, use-existing for your VPC, or use-default for the account default VPC.
+    Default: create-new
+    AllowedValues:
+    - create-new
+    - use-existing
+    - use-default
+  VpcCidr:
+    Type: String
+    Description: Only used with create-new. CIDR for the new VPC; leave unset for the generated default.
+    Default: ''
+    AllowedPattern: ^[^"\\\x00-\x1F]*$
+    ConstraintDescription: must not contain double quotes, backslashes or control characters
+  AvailabilityZones:
+    Type: Number
+    Description: Only used with create-new. Number of availability zones for the new VPC.
+    Default: 2
+    AllowedValues:
+    - 1
+    - 2
+    - 3
+  VpcId:
+    Type: String
+    Description: Only used with use-existing. Existing VPC ID.
+    Default: ''
+    AllowedPattern: ^[^"\\\x00-\x1F]*$
+    ConstraintDescription: must not contain double quotes, backslashes or control characters
+  PublicSubnetIds:
+    Type: CommaDelimitedList
+    Description: Only used with use-existing. Existing public subnet IDs.
+    Default: ''
+    AllowedPattern: ^[^"\\\x00-\x1F]*$
+    ConstraintDescription: each entry must not contain double quotes, backslashes or control characters
+  PrivateSubnetIds:
+    Type: CommaDelimitedList
+    Description: Only used with use-existing. Existing private subnet IDs.
+    Default: ''
+    AllowedPattern: ^[^"\\\x00-\x1F]*$
+    ConstraintDescription: each entry must not contain double quotes, backslashes or control characters
+  SecurityGroupIds:
+    Type: CommaDelimitedList
+    Description: Only used with use-existing. Existing security group IDs.
+    Default: ''
+    AllowedPattern: ^[^"\\\x00-\x1F]*$
+    ConstraintDescription: each entry must not contain double quotes, backslashes or control characters
+  SelectZonesForMachines:
+    Type: String
+    Description: 'Only used with create-new. true: the new VPC uses only zones that offer the selected machines. Set it when the stack is created and keep that value; changing it later can move the stack''s subnets to other zones.'
+    Default: 'false'
+    AllowedValues:
+    - 'false'
+    - 'true'
+  ComputeGeneralMachine:
+    Type: String
+    Description: Optional machine override for runtime compute pool 'general'. Leave empty for automatic sizing.
+    Default: m8id.2xlarge
+    AllowedValues:
+    - t3a.small
+    - t3a.medium
+    - t3a.large
+    - t3a.xlarge
+    - t3a.2xlarge
+    - t3.xlarge
+    - t3.2xlarge
+    - t8i.small
+    - t8i.medium
+    - m5a.large
+    - m5a.xlarge
+    - m5a.2xlarge
+    - m5a.4xlarge
+    - m5a.8xlarge
+    - m5a.12xlarge
+    - m5a.16xlarge
+    - m5a.24xlarge
+    - m5ad.large
+    - m5ad.xlarge
+    - m5ad.2xlarge
+    - m5ad.4xlarge
+    - m5ad.8xlarge
+    - m5ad.12xlarge
+    - m5ad.16xlarge
+    - m5ad.24xlarge
+    - m6a.large
+    - m6a.xlarge
+    - m6a.2xlarge
+    - m6a.4xlarge
+    - m6a.8xlarge
+    - m6a.12xlarge
+    - m6a.16xlarge
+    - m6a.24xlarge
+    - m6a.32xlarge
+    - m6a.48xlarge
+    - m6a.metal
+    - m7a.medium
+    - m7a.large
+    - m7a.xlarge
+    - m7a.2xlarge
+    - m7a.4xlarge
+    - m7a.8xlarge
+    - m7a.12xlarge
+    - m7a.16xlarge
+    - m7a.24xlarge
+    - m7a.32xlarge
+    - m7a.48xlarge
+    - m7a.metal-48xl
+    - m8a.medium
+    - m8a.large
+    - m8a.xlarge
+    - m8a.2xlarge
+    - m8a.4xlarge
+    - m8a.8xlarge
+    - m8a.12xlarge
+    - m8a.16xlarge
+    - m8a.24xlarge
+    - m8a.48xlarge
+    - m8a.metal-24xl
+    - m8a.metal-48xl
+    - m8azn.medium
+    - m8azn.large
+    - m8azn.xlarge
+    - m8azn.3xlarge
+    - m8azn.6xlarge
+    - m8azn.12xlarge
+    - m8azn.24xlarge
+    - m8azn.metal-12xl
+    - m8azn.metal-24xl
+    - m5.large
+    - m5.xlarge
+    - m5.2xlarge
+    - m5.4xlarge
+    - m5.8xlarge
+    - m5.12xlarge
+    - m5.16xlarge
+    - m5.24xlarge
+    - m5.metal
+    - m5d.large
+    - m5d.xlarge
+    - m5d.2xlarge
+    - m5d.4xlarge
+    - m5d.8xlarge
+    - m5d.12xlarge
+    - m5d.16xlarge
+    - m5d.24xlarge
+    - m5d.metal
+    - m5dn.large
+    - m5dn.xlarge
+    - m5dn.2xlarge
+    - m5dn.4xlarge
+    - m5dn.8xlarge
+    - m5dn.12xlarge
+    - m5dn.16xlarge
+    - m5dn.24xlarge
+    - m5dn.metal
+    - m5n.large
+    - m5n.xlarge
+    - m5n.2xlarge
+    - m5n.4xlarge
+    - m5n.8xlarge
+    - m5n.12xlarge
+    - m5n.16xlarge
+    - m5n.24xlarge
+    - m5n.metal
+    - m5zn.large
+    - m5zn.xlarge
+    - m5zn.2xlarge
+    - m5zn.3xlarge
+    - m5zn.6xlarge
+    - m5zn.12xlarge
+    - m5zn.metal
+    - m6i.large
+    - m6i.xlarge
+    - m6i.2xlarge
+    - m6i.4xlarge
+    - m6i.8xlarge
+    - m6i.12xlarge
+    - m6i.16xlarge
+    - m6i.24xlarge
+    - m6i.32xlarge
+    - m6i.metal
+    - m6id.large
+    - m6id.xlarge
+    - m6id.2xlarge
+    - m6id.4xlarge
+    - m6id.8xlarge
+    - m6id.12xlarge
+    - m6id.16xlarge
+    - m6id.24xlarge
+    - m6id.32xlarge
+    - m6id.metal
+    - m6idn.large
+    - m6idn.xlarge
+    - m6idn.2xlarge
+    - m6idn.4xlarge
+    - m6idn.8xlarge
+    - m6idn.12xlarge
+    - m6idn.16xlarge
+    - m6idn.24xlarge
+    - m6idn.32xlarge
+    - m6idn.metal
+    - m6in.large
+    - m6in.xlarge
+    - m6in.2xlarge
+    - m6in.4xlarge
+    - m6in.8xlarge
+    - m6in.12xlarge
+    - m6in.16xlarge
+    - m6in.24xlarge
+    - m6in.32xlarge
+    - m6in.metal
+    - m7i.large
+    - m7i.xlarge
+    - m7i.2xlarge
+    - m7i.4xlarge
+    - m7i.8xlarge
+    - m7i.12xlarge
+    - m7i.16xlarge
+    - m7i.24xlarge
+    - m7i.48xlarge
+    - m7i.metal-24xl
+    - m7i.metal-48xl
+    - m7i-flex.large
+    - m7i-flex.xlarge
+    - m7i-flex.2xlarge
+    - m7i-flex.4xlarge
+    - m7i-flex.8xlarge
+    - m7i-flex.12xlarge
+    - m7i-flex.16xlarge
+    - m8i.large
+    - m8i.xlarge
+    - m8i.2xlarge
+    - m8i.4xlarge
+    - m8i.8xlarge
+    - m8i.12xlarge
+    - m8i.16xlarge
+    - m8i.24xlarge
+    - m8i.32xlarge
+    - m8i.48xlarge
+    - m8i.96xlarge
+    - m8i.metal-48xl
+    - m8i.metal-96xl
+    - m8i-flex.large
+    - m8i-flex.xlarge
+    - m8i-flex.2xlarge
+    - m8i-flex.4xlarge
+    - m8i-flex.8xlarge
+    - m8i-flex.12xlarge
+    - m8i-flex.16xlarge
+    - m8id.large
+    - m8id.xlarge
+    - m8id.2xlarge
+    - m8id.4xlarge
+    - m8id.8xlarge
+    - m8id.12xlarge
+    - m8id.16xlarge
+    - m8id.24xlarge
+    - m8id.32xlarge
+    - m8id.48xlarge
+    - m8id.96xlarge
+    - m8id.metal-48xl
+    - m8id.metal-96xl
+    - m8ib.large
+    - m8ib.xlarge
+    - m8ib.2xlarge
+    - m8ib.4xlarge
+    - m8ib.8xlarge
+    - m8ib.12xlarge
+    - m8ib.16xlarge
+    - m8ib.24xlarge
+    - m8ib.32xlarge
+    - m8ib.48xlarge
+    - m8ib.96xlarge
+    - m8idb.large
+    - m8idb.xlarge
+    - m8idb.2xlarge
+    - m8idb.4xlarge
+    - m8idb.8xlarge
+    - m8idb.12xlarge
+    - m8idb.16xlarge
+    - m8idb.24xlarge
+    - m8idb.32xlarge
+    - m8idb.48xlarge
+    - m8idb.96xlarge
+    - m8idn.large
+    - m8idn.xlarge
+    - m8idn.2xlarge
+    - m8idn.4xlarge
+    - m8idn.8xlarge
+    - m8idn.12xlarge
+    - m8idn.16xlarge
+    - m8idn.24xlarge
+    - m8idn.32xlarge
+    - m8idn.48xlarge
+    - m8idn.96xlarge
+    - m8idn.metal-48xl
+    - m8idn.metal-96xl
+    - m8in.large
+    - m8in.xlarge
+    - m8in.2xlarge
+    - m8in.4xlarge
+    - m8in.8xlarge
+    - m8in.12xlarge
+    - m8in.16xlarge
+    - m8in.24xlarge
+    - m8in.32xlarge
+    - m8in.48xlarge
+    - m8in.96xlarge
+    - m8ine.large
+    - m8ine.xlarge
+    - m8ine.2xlarge
+    - m8ine.4xlarge
+    - m8ine.8xlarge
+    - m8ine.12xlarge
+    - c5a.large
+    - c5a.xlarge
+    - c5a.2xlarge
+    - c5a.4xlarge
+    - c5a.8xlarge
+    - c5a.12xlarge
+    - c5a.16xlarge
+    - c5a.24xlarge
+    - c5ad.large
+    - c5ad.xlarge
+    - c5ad.2xlarge
+    - c5ad.4xlarge
+    - c5ad.8xlarge
+    - c5ad.12xlarge
+    - c5ad.16xlarge
+    - c5ad.24xlarge
+    - c6a.large
+    - c6a.xlarge
+    - c6a.2xlarge
+    - c6a.4xlarge
+    - c6a.8xlarge
+    - c6a.12xlarge
+    - c6a.16xlarge
+    - c6a.24xlarge
+    - c6a.32xlarge
+    - c6a.48xlarge
+    - c6a.metal
+    - c7a.medium
+    - c7a.large
+    - c7a.xlarge
+    - c7a.2xlarge
+    - c7a.4xlarge
+    - c7a.8xlarge
+    - c7a.12xlarge
+    - c7a.16xlarge
+    - c7a.24xlarge
+    - c7a.32xlarge
+    - c7a.48xlarge
+    - c7a.metal-48xl
+    - c8a.medium
+    - c8a.large
+    - c8a.xlarge
+    - c8a.2xlarge
+    - c8a.4xlarge
+    - c8a.8xlarge
+    - c8a.12xlarge
+    - c8a.16xlarge
+    - c8a.24xlarge
+    - c8a.48xlarge
+    - c8a.metal-24xl
+    - c8a.metal-48xl
+    - c5.large
+    - c5.xlarge
+    - c5.2xlarge
+    - c5.4xlarge
+    - c5.9xlarge
+    - c5.12xlarge
+    - c5.18xlarge
+    - c5.24xlarge
+    - c5.metal
+    - c5d.large
+    - c5d.xlarge
+    - c5d.2xlarge
+    - c5d.4xlarge
+    - c5d.9xlarge
+    - c5d.12xlarge
+    - c5d.18xlarge
+    - c5d.24xlarge
+    - c5d.metal
+    - c5n.large
+    - c5n.xlarge
+    - c5n.2xlarge
+    - c5n.4xlarge
+    - c5n.9xlarge
+    - c5n.18xlarge
+    - c5n.metal
+    - c6i.large
+    - c6i.xlarge
+    - c6i.2xlarge
+    - c6i.4xlarge
+    - c6i.8xlarge
+    - c6i.12xlarge
+    - c6i.16xlarge
+    - c6i.24xlarge
+    - c6i.32xlarge
+    - c6i.metal
+    - c6id.large
+    - c6id.xlarge
+    - c6id.2xlarge
+    - c6id.4xlarge
+    - c6id.8xlarge
+    - c6id.12xlarge
+    - c6id.16xlarge
+    - c6id.24xlarge
+    - c6id.32xlarge
+    - c6id.metal
+    - c6in.large
+    - c6in.xlarge
+    - c6in.2xlarge
+    - c6in.4xlarge
+    - c6in.8xlarge
+    - c6in.12xlarge
+    - c6in.16xlarge
+    - c6in.24xlarge
+    - c6in.32xlarge
+    - c6in.metal
+    - c7i.large
+    - c7i.xlarge
+    - c7i.2xlarge
+    - c7i.4xlarge
+    - c7i.8xlarge
+    - c7i.12xlarge
+    - c7i.16xlarge
+    - c7i.24xlarge
+    - c7i.48xlarge
+    - c7i.metal-24xl
+    - c7i.metal-48xl
+    - c7i-flex.large
+    - c7i-flex.xlarge
+    - c7i-flex.2xlarge
+    - c7i-flex.4xlarge
+    - c7i-flex.8xlarge
+    - c7i-flex.12xlarge
+    - c7i-flex.16xlarge
+    - c8i.large
+    - c8i.xlarge
+    - c8i.2xlarge
+    - c8i.4xlarge
+    - c8i.8xlarge
+    - c8i.12xlarge
+    - c8i.16xlarge
+    - c8i.24xlarge
+    - c8i.32xlarge
+    - c8i.48xlarge
+    - c8i.96xlarge
+    - c8i.metal-48xl
+    - c8i.metal-96xl
+    - c8i-flex.large
+    - c8i-flex.xlarge
+    - c8i-flex.2xlarge
+    - c8i-flex.4xlarge
+    - c8i-flex.8xlarge
+    - c8i-flex.12xlarge
+    - c8i-flex.16xlarge
+    - c8id.large
+    - c8id.xlarge
+    - c8id.2xlarge
+    - c8id.4xlarge
+    - c8id.8xlarge
+    - c8id.12xlarge
+    - c8id.16xlarge
+    - c8id.24xlarge
+    - c8id.32xlarge
+    - c8id.48xlarge
+    - c8id.96xlarge
+    - c8id.metal-48xl
+    - c8id.metal-96xl
+    - c8ib.large
+    - c8ib.xlarge
+    - c8ib.2xlarge
+    - c8ib.4xlarge
+    - c8ib.8xlarge
+    - c8ib.12xlarge
+    - c8ib.16xlarge
+    - c8ib.24xlarge
+    - c8ib.32xlarge
+    - c8ib.48xlarge
+    - c8ib.96xlarge
+    - c8in.large
+    - c8in.xlarge
+    - c8in.2xlarge
+    - c8in.4xlarge
+    - c8in.8xlarge
+    - c8in.12xlarge
+    - c8in.16xlarge
+    - c8in.24xlarge
+    - c8in.32xlarge
+    - c8in.48xlarge
+    - c8in.96xlarge
+    - c8in.metal-48xl
+    - c8in.metal-96xl
+    - c8ine.large
+    - c8ine.xlarge
+    - c8ine.2xlarge
+    - c8ine.4xlarge
+    - c8ine.8xlarge
+    - c8ine.12xlarge
+    - r5a.large
+    - r5a.xlarge
+    - r5a.2xlarge
+    - r5a.4xlarge
+    - r5a.8xlarge
+    - r5a.12xlarge
+    - r5a.16xlarge
+    - r5a.24xlarge
+    - r5ad.large
+    - r5ad.xlarge
+    - r5ad.2xlarge
+    - r5ad.4xlarge
+    - r5ad.8xlarge
+    - r5ad.12xlarge
+    - r5ad.16xlarge
+    - r5ad.24xlarge
+    - r6a.large
+    - r6a.xlarge
+    - r6a.2xlarge
+    - r6a.4xlarge
+    - r6a.8xlarge
+    - r6a.12xlarge
+    - r6a.16xlarge
+    - r6a.24xlarge
+    - r6a.32xlarge
+    - r6a.48xlarge
+    - r6a.metal
+    - r7a.medium
+    - r7a.large
+    - r7a.xlarge
+    - r7a.2xlarge
+    - r7a.4xlarge
+    - r7a.8xlarge
+    - r7a.12xlarge
+    - r7a.16xlarge
+    - r7a.24xlarge
+    - r7a.32xlarge
+    - r7a.48xlarge
+    - r7a.metal-48xl
+    - r8a.medium
+    - r8a.large
+    - r8a.xlarge
+    - r8a.2xlarge
+    - r8a.4xlarge
+    - r8a.8xlarge
+    - r8a.12xlarge
+    - r8a.16xlarge
+    - r8a.24xlarge
+    - r8a.48xlarge
+    - r8a.metal-24xl
+    - r8a.metal-48xl
+    - z1d.large
+    - z1d.xlarge
+    - z1d.2xlarge
+    - z1d.3xlarge
+    - z1d.6xlarge
+    - z1d.12xlarge
+    - z1d.metal
+    - x2idn.16xlarge
+    - x2idn.24xlarge
+    - x2idn.32xlarge
+    - x2idn.metal
+    - x2iedn.xlarge
+    - x2iedn.2xlarge
+    - x2iedn.4xlarge
+    - x2iedn.8xlarge
+    - x2iedn.16xlarge
+    - x2iedn.24xlarge
+    - x2iedn.32xlarge
+    - x2iedn.metal
+    - x2iezn.2xlarge
+    - x2iezn.4xlarge
+    - x2iezn.6xlarge
+    - x2iezn.8xlarge
+    - x2iezn.12xlarge
+    - x2iezn.metal
+    - r5.large
+    - r5.xlarge
+    - r5.2xlarge
+    - r5.4xlarge
+    - r5.8xlarge
+    - r5.12xlarge
+    - r5.16xlarge
+    - r5.24xlarge
+    - r5.metal
+    - r5d.large
+    - r5d.xlarge
+    - r5d.2xlarge
+    - r5d.4xlarge
+    - r5d.8xlarge
+    - r5d.12xlarge
+    - r5d.16xlarge
+    - r5d.24xlarge
+    - r5d.metal
+    - r5b.large
+    - r5b.xlarge
+    - r5b.2xlarge
+    - r5b.4xlarge
+    - r5b.8xlarge
+    - r5b.12xlarge
+    - r5b.16xlarge
+    - r5b.24xlarge
+    - r5b.metal
+    - r5dn.large
+    - r5dn.xlarge
+    - r5dn.2xlarge
+    - r5dn.4xlarge
+    - r5dn.8xlarge
+    - r5dn.12xlarge
+    - r5dn.16xlarge
+    - r5dn.24xlarge
+    - r5dn.metal
+    - r5n.large
+    - r5n.xlarge
+    - r5n.2xlarge
+    - r5n.4xlarge
+    - r5n.8xlarge
+    - r5n.12xlarge
+    - r5n.16xlarge
+    - r5n.24xlarge
+    - r5n.metal
+    - r6i.large
+    - r6i.xlarge
+    - r6i.2xlarge
+    - r6i.4xlarge
+    - r6i.8xlarge
+    - r6i.12xlarge
+    - r6i.16xlarge
+    - r6i.24xlarge
+    - r6i.32xlarge
+    - r6i.metal
+    - r6id.large
+    - r6id.xlarge
+    - r6id.2xlarge
+    - r6id.4xlarge
+    - r6id.8xlarge
+    - r6id.12xlarge
+    - r6id.16xlarge
+    - r6id.24xlarge
+    - r6id.32xlarge
+    - r6id.metal
+    - r6idn.large
+    - r6idn.xlarge
+    - r6idn.2xlarge
+    - r6idn.4xlarge
+    - r6idn.8xlarge
+    - r6idn.12xlarge
+    - r6idn.16xlarge
+    - r6idn.24xlarge
+    - r6idn.32xlarge
+    - r6idn.metal
+    - r6in.large
+    - r6in.xlarge
+    - r6in.2xlarge
+    - r6in.4xlarge
+    - r6in.8xlarge
+    - r6in.12xlarge
+    - r6in.16xlarge
+    - r6in.24xlarge
+    - r6in.32xlarge
+    - r6in.metal
+    - r7i.large
+    - r7i.xlarge
+    - r7i.2xlarge
+    - r7i.4xlarge
+    - r7i.8xlarge
+    - r7i.12xlarge
+    - r7i.16xlarge
+    - r7i.24xlarge
+    - r7i.48xlarge
+    - r7i.metal-24xl
+    - r7i.metal-48xl
+    - r7iz.large
+    - r7iz.xlarge
+    - r7iz.2xlarge
+    - r7iz.4xlarge
+    - r7iz.8xlarge
+    - r7iz.12xlarge
+    - r7iz.16xlarge
+    - r7iz.32xlarge
+    - r7iz.metal-16xl
+    - r7iz.metal-32xl
+    - u7i-12tb.224xlarge
+    - u7i-6tb.112xlarge
+    - u7i-8tb.112xlarge
+    - u7in-16tb.224xlarge
+    - u7in-24tb.224xlarge
+    - u7in-32tb.224xlarge
+    - r8i.large
+    - r8i.xlarge
+    - r8i.2xlarge
+    - r8i.4xlarge
+    - r8i.8xlarge
+    - r8i.12xlarge
+    - r8i.16xlarge
+    - r8i.24xlarge
+    - r8i.32xlarge
+    - r8i.48xlarge
+    - r8i.96xlarge
+    - r8i.metal-48xl
+    - r8i.metal-96xl
+    - x8i.large
+    - x8i.xlarge
+    - x8i.2xlarge
+    - x8i.4xlarge
+    - x8i.8xlarge
+    - x8i.12xlarge
+    - x8i.16xlarge
+    - x8i.24xlarge
+    - x8i.32xlarge
+    - x8i.48xlarge
+    - x8i.64xlarge
+    - x8i.96xlarge
+    - x8i.metal-48xl
+    - x8i.metal-96xl
+    - r8i-flex.large
+    - r8i-flex.xlarge
+    - r8i-flex.2xlarge
+    - r8i-flex.4xlarge
+    - r8i-flex.8xlarge
+    - r8i-flex.12xlarge
+    - r8i-flex.16xlarge
+    - r8id.large
+    - r8id.xlarge
+    - r8id.2xlarge
+    - r8id.4xlarge
+    - r8id.8xlarge
+    - r8id.12xlarge
+    - r8id.16xlarge
+    - r8id.24xlarge
+    - r8id.32xlarge
+    - r8id.48xlarge
+    - r8id.96xlarge
+    - r8id.metal-48xl
+    - r8id.metal-96xl
+    - r8ib.large
+    - r8ib.xlarge
+    - r8ib.2xlarge
+    - r8ib.4xlarge
+    - r8ib.8xlarge
+    - r8ib.12xlarge
+    - r8ib.16xlarge
+    - r8ib.24xlarge
+    - r8ib.32xlarge
+    - r8ib.48xlarge
+    - r8ib.96xlarge
+    - r8idb.large
+    - r8idb.xlarge
+    - r8idb.2xlarge
+    - r8idb.4xlarge
+    - r8idb.8xlarge
+    - r8idb.12xlarge
+    - r8idb.16xlarge
+    - r8idb.24xlarge
+    - r8idb.32xlarge
+    - r8idb.48xlarge
+    - r8idb.96xlarge
+    - r8idn.large
+    - r8idn.xlarge
+    - r8idn.2xlarge
+    - r8idn.4xlarge
+    - r8idn.8xlarge
+    - r8idn.12xlarge
+    - r8idn.16xlarge
+    - r8idn.24xlarge
+    - r8idn.32xlarge
+    - r8idn.48xlarge
+    - r8idn.96xlarge
+    - r8in.large
+    - r8in.xlarge
+    - r8in.2xlarge
+    - r8in.4xlarge
+    - r8in.8xlarge
+    - r8in.12xlarge
+    - r8in.16xlarge
+    - r8in.24xlarge
+    - r8in.32xlarge
+    - r8in.48xlarge
+    - r8in.96xlarge
+    - d3.xlarge
+    - d3.2xlarge
+    - d3.4xlarge
+    - d3.8xlarge
+    - d3en.xlarge
+    - d3en.2xlarge
+    - i3en.large
+    - i3en.xlarge
+    - i3en.2xlarge
+    - i3en.3xlarge
+    - i3en.6xlarge
+    - i3en.12xlarge
+    - i4i.xlarge
+    - i4i.2xlarge
+    - i4i.4xlarge
+    - i4i.8xlarge
+    - i4i.12xlarge
+    - i4i.16xlarge
+    - i4i.24xlarge
+    - i4i.32xlarge
+    - i4i.metal
+    - i7i.large
+    - i7i.xlarge
+    - i7i.2xlarge
+    - i7i.4xlarge
+    - i7i.8xlarge
+    - i7i.12xlarge
+    - i7i.16xlarge
+    - i7i.24xlarge
+    - i7i.48xlarge
+    - i7i.metal-24xl
+    - i7i.metal-48xl
+    - i7ie.large
+    - i7ie.xlarge
+    - i7ie.2xlarge
+    - i7ie.3xlarge
+    - i7ie.6xlarge
+    - i7ie.12xlarge
+    - i7ie.18xlarge
+    - g5.xlarge
+    - g5.2xlarge
+    - g5.4xlarge
+    - g5.8xlarge
+    - g5.12xlarge
+    - g5.16xlarge
+    - g5.24xlarge
+    - g5.48xlarge
+    - p4d.24xlarge
+    - p5.48xlarge
+    - ''
+  ComputeGeneralMachines:
+    Type: Number
+    Description: Fixed machine count for runtime compute pool 'general'.
+    Default: 1
+    MinValue: 1
+    MaxValue: 2
+  EndpointAccess:
+    Type: String
+    Description: Who can reach this deployment's endpoints. Private access requires AWS managed containers and cannot change after setup.
+    Default: internet
+    AllowedValues:
+    - internet
+    - private
+  UpdatesMode:
+    Type: String
+    Description: How updates are applied after setup registration.
+    Default: auto
+    AllowedValues:
+    - auto
+    - approval-required
+  TelemetryMode:
+    Type: String
+    Description: Telemetry collection behavior.
+    Default: auto
+    AllowedValues:
+    - auto
+  HeartbeatsMode:
+    Type: String
+    Description: Heartbeat health-check behavior.
+    Default: "on"
+    AllowedValues:
+    - "off"
+    - "on"
+Conditions:
+  HasPublicSubnetIds:
+    Fn::Not:
+    - Fn::Equals:
+      - Fn::Join:
+        - ''
+        - Ref: PublicSubnetIds
+      - ''
+  HasPrivateSubnetIds:
+    Fn::Not:
+    - Fn::Equals:
+      - Fn::Join:
+        - ''
+        - Ref: PrivateSubnetIds
+      - ''
+  HasSecurityGroupIds:
+    Fn::Not:
+    - Fn::Equals:
+      - Fn::Join:
+        - ''
+        - Ref: SecurityGroupIds
+      - ''
+  NetworkModeCreate:
+    Fn::Equals:
+    - Ref: NetworkMode
+    - create-new
+  NetworkModeUseExisting:
+    Fn::Equals:
+    - Ref: NetworkMode
+    - use-existing
+  NetworkUseAz2:
+    Fn::Not:
+    - Fn::Equals:
+      - Ref: AvailabilityZones
+      - 1
+  NetworkUseAz3:
+    Fn::Equals:
+    - Ref: AvailabilityZones
+    - 3
+  NetworkCreateUseAz2:
+    Fn::And:
+    - Fn::Equals:
+      - Ref: NetworkMode
+      - create-new
+    - Condition: NetworkUseAz2
+  NetworkCreateUseAz3:
+    Fn::And:
+    - Fn::Equals:
+      - Ref: NetworkMode
+      - create-new
+    - Condition: NetworkUseAz3
+  NetworkCreateSelectsZonesForMachines:
+    Fn::And:
+    - Fn::Equals:
+      - Ref: NetworkMode
+      - create-new
+    - Fn::Equals:
+      - Ref: SelectZonesForMachines
+      - 'true'
+  HasVpcCidr:
+    Fn::Not:
+    - Fn::Equals:
+      - Ref: VpcCidr
+      - ''
+Resources:
+  MachineAvailabilityZonesLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName:
+        Fn::Sub: /aws/lambda/${AWS::StackName}-zones
+      RetentionInDays: 365
+      Tags:
+      - Key: managed-by
+        Value: setup
+      - Key: deployment
+        Value:
+          Ref: AWS::StackName
+      - Key: resource
+        Value: default-network
+      - Key: resource-type
+        Value: network
+    Condition: NetworkCreateSelectsZonesForMachines
+  MachineAvailabilityZonesRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: 2012-10-17
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: lambda.amazonaws.com
+          Action: sts:AssumeRole
+      Policies:
+      - PolicyName: availability-zone-lookup
+        PolicyDocument:
+          Version: 2012-10-17
+          Statement:
+          - Effect: Allow
+            Action:
+            - ec2:DescribeAvailabilityZones
+            - ec2:DescribeInstanceTypeOfferings
+            Resource: '*'
+          - Effect: Allow
+            Action:
+            - logs:CreateLogStream
+            - logs:PutLogEvents
+            Resource:
+              Fn::GetAtt:
+              - MachineAvailabilityZonesLogs
+              - Arn
+      Tags:
+      - Key: managed-by
+        Value: setup
+      - Key: deployment
+        Value:
+          Ref: AWS::StackName
+      - Key: resource
+        Value: default-network
+      - Key: resource-type
+        Value: network
+    Condition: NetworkCreateSelectsZonesForMachines
+  MachineAvailabilityZonesFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName:
+        Fn::Sub: ${AWS::StackName}-zones
+      Role:
+        Fn::GetAtt:
+        - MachineAvailabilityZonesRole
+        - Arn
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 60
+      Code:
+        ZipFile: |
+          """Setup-only CloudFormation lookup for zones that offer every selected machine type."""
+          import json
+          import urllib.request
+
+          import boto3
+          from botocore.config import Config
+
+
+          def handler(event, context):
+              physical_id = event.get("PhysicalResourceId") or (
+                  event["StackId"] + ":" + event["LogicalResourceId"]
+              )
+              status, reason, data = "SUCCESS", "Availability Zones selected", {}
+              try:
+                  if event["RequestType"] != "Delete":
+                      properties = event["ResourceProperties"]
+                      count = int(properties["RequestedCount"])
+                      if count < 1 or count > 3:
+                          raise ValueError("AvailabilityZones must be 1, 2 or 3")
+                      # The physical ID holds the zones chosen before (a failed create's is the stack's
+                      # ARN). Subnets already run in them, so an update keeps them and adds zones after.
+                      chosen = []
+                      if event["RequestType"] == "Update" and ":" not in physical_id:
+                          chosen = physical_id.split(",")
+                      usable = usable_zones(properties, count)
+                      chosen += [zone for zone in usable if zone not in chosen][:max(count - len(chosen), 0)]
+                      physical_id = ",".join(chosen[:count])
+                      data = {"ZoneNames": physical_id}
+              except Exception as error:
+                  status, reason = "FAILED", str(error)[:1000]
+              finally:
+                  body = json.dumps({
+                      "Status": status, "Reason": reason, "PhysicalResourceId": physical_id,
+                      "StackId": event["StackId"], "RequestId": event["RequestId"],
+                      "LogicalResourceId": event["LogicalResourceId"], "NoEcho": False, "Data": data,
+                  }).encode("utf-8")
+                  request = urllib.request.Request(
+                      event["ResponseURL"], data=body, method="PUT",
+                      headers={"Content-Type": "", "Content-Length": str(len(body))},
+                  )
+                  # Response transport failures must propagate, otherwise CloudFormation waits for timeout.
+                  with urllib.request.urlopen(request, timeout=20):
+                      pass
+
+
+          def usable_zones(properties, count):
+              """The region's zones, in name order, that offer every machine type; at least `count`."""
+              machines = sorted({machine for machine in properties.get("InstanceTypes", []) if machine})
+              # One attempt per call: the calls and the response must finish within the function's 60
+              # seconds, or CloudFormation waits an hour for an answer.
+              ec2 = boto3.client("ec2", config=Config(
+                  connect_timeout=5, read_timeout=10,
+                  retries={"mode": "standard", "total_max_attempts": 1},
+              ))
+              zones = sorted(
+                  zone["ZoneName"]
+                  for zone in ec2.describe_availability_zones(
+                      Filters=[
+                          {"Name": "state", "Values": ["available"]},
+                          {"Name": "zone-type", "Values": ["availability-zone"]},
+                      ],
+                      AllAvailabilityZones=False,
+                  )["AvailabilityZones"]
+              )
+              offered = {machine: set() for machine in machines}
+              if machines:
+                  pages = ec2.get_paginator("describe_instance_type_offerings").paginate(
+                      LocationType="availability-zone",
+                      Filters=[{"Name": "instance-type", "Values": machines}],
+                  )
+                  for page in pages:
+                      for offering in page["InstanceTypeOfferings"]:
+                          offered[offering["InstanceType"]].add(offering["Location"])
+              usable = [zone for zone in zones if all(zone in offered[machine] for machine in machines)]
+              if len(usable) < count:
+                  raise ValueError(
+                      f"AvailabilityZones is {count}, but only {len(usable)} zones offer every selected "
+                      f"machine type: [{', '.join(usable)}]. "
+                      + "".join(
+                          f"{machine} is offered in [{', '.join(z for z in zones if z in offered[machine])}]. "
+                          for machine in machines
+                      )
+                      + "Lower AvailabilityZones, or choose a machine type offered in more zones."
+                  )
+              return usable
+      Tags:
+      - Key: managed-by
+        Value: setup
+      - Key: deployment
+        Value:
+          Ref: AWS::StackName
+      - Key: resource
+        Value: default-network
+      - Key: resource-type
+        Value: network
+    Condition: NetworkCreateSelectsZonesForMachines
+  MachineAvailabilityZones:
+    Type: Custom::MachineAvailabilityZones
+    Properties:
+      ServiceToken:
+        Fn::GetAtt:
+        - MachineAvailabilityZonesFunction
+        - Arn
+      RequestedCount:
+        Ref: AvailabilityZones
+      InstanceTypes:
+      - Ref: ComputeGeneralMachine
+      - c8id.2xlarge
+    Condition: NetworkCreateSelectsZonesForMachines
+  DefaultNetworkVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock:
+        Fn::If:
+        - HasVpcCidr
+        - Ref: VpcCidr
+        - 10.42.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+      - Key: managed-by
+        Value: setup
+      - Key: deployment
+        Value:
+          Ref: AWS::StackName
+      - Key: resource
+        Value: default-network
+      - Key: resource-type
+        Value: network
+    Condition: NetworkModeCreate
+  DefaultNetworkInternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+      - Key: managed-by
+        Value: setup
+      - Key: deployment
+        Value:
+          Ref: AWS::StackName
+      - Key: resource
+        Value: default-network
+      - Key: resource-type
+        Value: network
+    Condition: NetworkModeCreate
+  DefaultNetworkVpcGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId:
+        Ref: DefaultNetworkVpc
+      InternetGatewayId:
+        Ref: DefaultNetworkInternetGateway
+    Condition: NetworkModeCreate
+  DefaultNetworkPublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: DefaultNetworkVpc
+      AvailabilityZone:
+        Fn::If:
+        - NetworkCreateSelectsZonesForMachines
+        - Fn::Select:
+          - 0
+          - Fn::Split:
+            - ','
+            - Fn::GetAtt:
+              - MachineAvailabilityZones
+              - ZoneNames
+        - Fn::Select:
+          - 0
+          - Fn::GetAZs:
+              Ref: AWS::Region
+      CidrBlock:
+        Fn::Select:
+        - 0
+        - Fn::Cidr:
+          - Fn::GetAtt:
+            - DefaultNetworkVpc
+            - CidrBlock
+          - 6
+          - 8
+      MapPublicIpOnLaunch: true
+      Tags:
+      - Key: managed-by
+        Value: setup
+      - Key: deployment
+        Value:
+          Ref: AWS::StackName
+      - Key: resource
+        Value: default-network
+      - Key: resource-type
+        Value: network
+    Condition: NetworkModeCreate
+  DefaultNetworkPrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: DefaultNetworkVpc
+      AvailabilityZone:
+        Fn::If:
+        - NetworkCreateSelectsZonesForMachines
+        - Fn::Select:
+          - 0
+          - Fn::Split:
+            - ','
+            - Fn::GetAtt:
+              - MachineAvailabilityZones
+              - ZoneNames
+        - Fn::Select:
+          - 0
+          - Fn::GetAZs:
+              Ref: AWS::Region
+      CidrBlock:
+        Fn::Select:
+        - 3
+        - Fn::Cidr:
+          - Fn::GetAtt:
+            - DefaultNetworkVpc
+            - CidrBlock
+          - 6
+          - 8
+      Tags:
+      - Key: managed-by
+        Value: setup
+      - Key: deployment
+        Value:
+          Ref: AWS::StackName
+      - Key: resource
+        Value: default-network
+      - Key: resource-type
+        Value: network
+    Condition: NetworkModeCreate
+  DefaultNetworkPublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: DefaultNetworkVpc
+      AvailabilityZone:
+        Fn::If:
+        - NetworkCreateSelectsZonesForMachines
+        - Fn::Select:
+          - 1
+          - Fn::Split:
+            - ','
+            - Fn::GetAtt:
+              - MachineAvailabilityZones
+              - ZoneNames
+        - Fn::Select:
+          - 1
+          - Fn::GetAZs:
+              Ref: AWS::Region
+      CidrBlock:
+        Fn::Select:
+        - 1
+        - Fn::Cidr:
+          - Fn::GetAtt:
+            - DefaultNetworkVpc
+            - CidrBlock
+          - 6
+          - 8
+      MapPublicIpOnLaunch: true
+      Tags:
+      - Key: managed-by
+        Value: setup
+      - Key: deployment
+        Value:
+          Ref: AWS::StackName
+      - Key: resource
+        Value: default-network
+      - Key: resource-type
+        Value: network
+    Condition: NetworkCreateUseAz2
+  DefaultNetworkPrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: DefaultNetworkVpc
+      AvailabilityZone:
+        Fn::If:
+        - NetworkCreateSelectsZonesForMachines
+        - Fn::Select:
+          - 1
+          - Fn::Split:
+            - ','
+            - Fn::GetAtt:
+              - MachineAvailabilityZones
+              - ZoneNames
+        - Fn::Select:
+          - 1
+          - Fn::GetAZs:
+              Ref: AWS::Region
+      CidrBlock:
+        Fn::Select:
+        - 4
+        - Fn::Cidr:
+          - Fn::GetAtt:
+            - DefaultNetworkVpc
+            - CidrBlock
+          - 6
+          - 8
+      Tags:
+      - Key: managed-by
+        Value: setup
+      - Key: deployment
+        Value:
+          Ref: AWS::StackName
+      - Key: resource
+        Value: default-network
+      - Key: resource-type
+        Value: network
+    Condition: NetworkCreateUseAz2
+  DefaultNetworkPublicSubnet3:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: DefaultNetworkVpc
+      AvailabilityZone:
+        Fn::If:
+        - NetworkCreateSelectsZonesForMachines
+        - Fn::Select:
+          - 2
+          - Fn::Split:
+            - ','
+            - Fn::GetAtt:
+              - MachineAvailabilityZones
+              - ZoneNames
+        - Fn::Select:
+          - 2
+          - Fn::GetAZs:
+              Ref: AWS::Region
+      CidrBlock:
+        Fn::Select:
+        - 2
+        - Fn::Cidr:
+          - Fn::GetAtt:
+            - DefaultNetworkVpc
+            - CidrBlock
+          - 6
+          - 8
+      MapPublicIpOnLaunch: true
+      Tags:
+      - Key: managed-by
+        Value: setup
+      - Key: deployment
+        Value:
+          Ref: AWS::StackName
+      - Key: resource
+        Value: default-network
+      - Key: resource-type
+        Value: network
+    Condition: NetworkCreateUseAz3
+  DefaultNetworkPrivateSubnet3:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: DefaultNetworkVpc
+      AvailabilityZone:
+        Fn::If:
+        - NetworkCreateSelectsZonesForMachines
+        - Fn::Select:
+          - 2
+          - Fn::Split:
+            - ','
+            - Fn::GetAtt:
+              - MachineAvailabilityZones
+              - ZoneNames
+        - Fn::Select:
+          - 2
+          - Fn::GetAZs:
+              Ref: AWS::Region
+      CidrBlock:
+        Fn::Select:
+        - 5
+        - Fn::Cidr:
+          - Fn::GetAtt:
+            - DefaultNetworkVpc
+            - CidrBlock
+          - 6
+          - 8
+      Tags:
+      - Key: managed-by
+        Value: setup
+      - Key: deployment
+        Value:
+          Ref: AWS::StackName
+      - Key: resource
+        Value: default-network
+      - Key: resource-type
+        Value: network
+    Condition: NetworkCreateUseAz3
+  DefaultNetworkPublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId:
+        Ref: DefaultNetworkVpc
+      Tags:
+      - Key: managed-by
+        Value: setup
+      - Key: deployment
+        Value:
+          Ref: AWS::StackName
+      - Key: resource
+        Value: default-network
+      - Key: resource-type
+        Value: network
+    Condition: NetworkModeCreate
+  DefaultNetworkPublicDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId:
+        Ref: DefaultNetworkPublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId:
+        Ref: DefaultNetworkInternetGateway
+    DependsOn:
+    - DefaultNetworkVpcGatewayAttachment
+    Condition: NetworkModeCreate
+  DefaultNetworkPrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId:
+        Ref: DefaultNetworkVpc
+      Tags:
+      - Key: managed-by
+        Value: setup
+      - Key: deployment
+        Value:
+          Ref: AWS::StackName
+      - Key: resource
+        Value: default-network
+      - Key: resource-type
+        Value: network
+    Condition: NetworkModeCreate
+  DefaultNetworkNatEip:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+    Condition: NetworkModeCreate
+  DefaultNetworkNatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId:
+        Fn::GetAtt:
+        - DefaultNetworkNatEip
+        - AllocationId
+      SubnetId:
+        Ref: DefaultNetworkPublicSubnet1
+      Tags:
+      - Key: managed-by
+        Value: setup
+      - Key: deployment
+        Value:
+          Ref: AWS::StackName
+      - Key: resource
+        Value: default-network
+      - Key: resource-type
+        Value: network
+    Condition: NetworkModeCreate
+  DefaultNetworkPrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId:
+        Ref: DefaultNetworkPrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId:
+        Ref: DefaultNetworkNatGateway
+    DependsOn:
+    - DefaultNetworkNatGateway
+    Condition: NetworkModeCreate
+  DefaultNetworkPublicSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId:
+        Ref: DefaultNetworkPublicSubnet1
+      RouteTableId:
+        Ref: DefaultNetworkPublicRouteTable
+    Condition: NetworkModeCreate
+  DefaultNetworkPrivateSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId:
+        Ref: DefaultNetworkPrivateSubnet1
+      RouteTableId:
+        Ref: DefaultNetworkPrivateRouteTable
+    Condition: NetworkModeCreate
+  DefaultNetworkPublicSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId:
+        Ref: DefaultNetworkPublicSubnet2
+      RouteTableId:
+        Ref: DefaultNetworkPublicRouteTable
+    Condition: NetworkCreateUseAz2
+  DefaultNetworkPrivateSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId:
+        Ref: DefaultNetworkPrivateSubnet2
+      RouteTableId:
+        Ref: DefaultNetworkPrivateRouteTable
+    Condition: NetworkCreateUseAz2
+  DefaultNetworkPublicSubnet3RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId:
+        Ref: DefaultNetworkPublicSubnet3
+      RouteTableId:
+        Ref: DefaultNetworkPublicRouteTable
+    Condition: NetworkCreateUseAz3
+  DefaultNetworkPrivateSubnet3RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId:
+        Ref: DefaultNetworkPrivateSubnet3
+      RouteTableId:
+        Ref: DefaultNetworkPrivateRouteTable
+    Condition: NetworkCreateUseAz3
+  DefaultNetworkSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Private workload security group
+      VpcId:
+        Ref: DefaultNetworkVpc
+      SecurityGroupEgress:
+      - IpProtocol: '-1'
+        CidrIp: 0.0.0.0/0
+        Description: Outbound workload traffic
+      Tags:
+      - Key: managed-by
+        Value: setup
+      - Key: deployment
+        Value:
+          Ref: AWS::StackName
+      - Key: resource
+        Value: default-network
+      - Key: resource-type
+        Value: network
+    Condition: NetworkModeCreate
+  DefaultNetworkFlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 365
+      Tags:
+      - Key: managed-by
+        Value: setup
+      - Key: deployment
+        Value:
+          Ref: AWS::StackName
+      - Key: resource
+        Value: default-network
+      - Key: resource-type
+        Value: network
+    Condition: NetworkModeCreate
+  DefaultNetworkFlowLogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: 2012-10-17
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: vpc-flow-logs.amazonaws.com
+          Action: sts:AssumeRole
+          Condition:
+            StringEquals:
+              aws:SourceAccount:
+                Ref: AWS::AccountId
+            ArnLike:
+              aws:SourceArn:
+                Fn::Sub: arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc-flow-log/*
+      Policies:
+      - PolicyName: flow-logs-delivery
+        PolicyDocument:
+          Version: 2012-10-17
+          Statement:
+          - Effect: Allow
+            Action:
+            - logs:CreateLogStream
+            - logs:PutLogEvents
+            - logs:DescribeLogGroups
+            - logs:DescribeLogStreams
+            Resource:
+              Fn::GetAtt:
+              - DefaultNetworkFlowLogGroup
+              - Arn
+      Tags:
+      - Key: managed-by
+        Value: setup
+      - Key: deployment
+        Value:
+          Ref: AWS::StackName
+      - Key: resource
+        Value: default-network
+      - Key: resource-type
+        Value: network
+    Condition: NetworkModeCreate
+  DefaultNetworkFlowLog:
+    Type: AWS::EC2::FlowLog
+    Properties:
+      ResourceId:
+        Ref: DefaultNetworkVpc
+      ResourceType: VPC
+      TrafficType: ALL
+      LogDestinationType: cloud-watch-logs
+      LogGroupName:
+        Ref: DefaultNetworkFlowLogGroup
+      DeliverLogsPermissionArn:
+        Fn::GetAtt:
+        - DefaultNetworkFlowLogRole
+        - Arn
+      MaxAggregationInterval: 600
+      Tags:
+      - Key: managed-by
+        Value: setup
+      - Key: deployment
+        Value:
+          Ref: AWS::StackName
+      - Key: resource
+        Value: default-network
+      - Key: resource-type
+        Value: network
+    Condition: NetworkModeCreate
+  Compute:
+    Type: AWS::CloudFormation::WaitConditionHandle
+Outputs:
+  DeploymentSourceKind:
+    Value: cloudformation
+    Description: Setup source kind.
+  DeploymentResourcePrefix:
+    Value:
+      Ref: AWS::StackName
+    Description: Stable physical resource prefix.
+  DeploymentPlatform:
+    Value: aws
+    Description: Target platform.
+  DeploymentRegion:
+    Value:
+      Ref: AWS::Region
+    Description: AWS region.
+  DeploymentSetupTarget:
+    Value: aws
+    Description: Setup target.
+  DeploymentSetupFingerprint:
+    Value: test
+    Description: Setup compatibility fingerprint.
+  DeploymentSetupImportFormatVersion:
+    Value: 1
+    Description: Setup registration payload format version.
+  DeploymentSetupFingerprintVersion:
+    Value: 1
+    Description: Setup fingerprint algorithm version.
+  DeploymentManagementConfig:
+    Value:
+      Fn::Join:
+      - ''
+      - - '{"platform":"aws","managingRoleArn":"'
+        - Ref: ManagingRoleArn
+        - '"}'
+    Description: Deployment registration management configuration JSON.
+  DeploymentStackSettings:
+    Value:
+      Fn::Join:
+      - ''
+      - - '{"deploymentModel":"push","endpointAccess":"'
+        - Ref: EndpointAccess
+        - '","updates":"'
+        - Ref: UpdatesMode
+        - '","telemetry":"'
+        - Ref: TelemetryMode
+        - '","heartbeats":"'
+        - Ref: HeartbeatsMode
+        - '","network":'
+        - Fn::If:
+          - NetworkModeCreate
+          - Fn::Join:
+            - ''
+            - - '{"type":"create","cidr":'
+              - Fn::If:
+                - HasVpcCidr
+                - Fn::Join:
+                  - ''
+                  - - '"'
+                    - Ref: VpcCidr
+                    - '"'
+                - 'null'
+              - ',"availability_zones":"'
+              - Ref: AvailabilityZones
+              - '"}'
+          - Fn::Join:
+            - ''
+            - - Fn::If:
+                - NetworkModeUseExisting
+                - Fn::Join:
+                  - ''
+                  - - '{"type":"byo-vpc-aws","vpc_id":"'
+                    - Ref: VpcId
+                    - '","public_subnet_ids":'
+                    - Fn::If:
+                      - HasPublicSubnetIds
+                      - Fn::Join:
+                        - ''
+                        - - '["'
+                          - Fn::Join:
+                            - '","'
+                            - Ref: PublicSubnetIds
+                          - '"]'
+                      - '[]'
+                    - ',"private_subnet_ids":'
+                    - Fn::If:
+                      - HasPrivateSubnetIds
+                      - Fn::Join:
+                        - ''
+                        - - '["'
+                          - Fn::Join:
+                            - '","'
+                            - Ref: PrivateSubnetIds
+                          - '"]'
+                      - '[]'
+                    - ',"security_group_ids":'
+                    - Fn::If:
+                      - HasSecurityGroupIds
+                      - Fn::Join:
+                        - ''
+                        - - '["'
+                          - Fn::Join:
+                            - '","'
+                            - Ref: SecurityGroupIds
+                          - '"]'
+                      - '[]'
+                    - '}'
+                - '{"type":"use-default"}'
+        - ',"compute":{"pools":{"general":{"mode":"fixed","machines":"'
+        - Ref: ComputeGeneralMachines
+        - '","machine":"'
+        - Ref: ComputeGeneralMachine
+        - '"}}}}'
+    Description: Deployment registration settings JSON.
+  DeploymentResources:
+    Value:
+      Fn::Join:
+      - ''
+      - - '[{"id":"default-network","type":"network","importData":'
+        - Fn::If:
+          - NetworkModeCreate
+          - Fn::Join:
+            - ''
+            - - '{"vpcId":"'
+              - Ref: DefaultNetworkVpc
+              - '","cidrBlock":"'
+              - Fn::GetAtt:
+                - DefaultNetworkVpc
+                - CidrBlock
+              - '","internetGatewayId":"'
+              - Ref: DefaultNetworkInternetGateway
+              - '","natGatewayId":"'
+              - Ref: DefaultNetworkNatGateway
+              - '","eipAllocationId":"'
+              - Fn::GetAtt:
+                - DefaultNetworkNatEip
+                - AllocationId
+              - '","egressPublicIps":["'
+              - Ref: DefaultNetworkNatEip
+              - '"],"publicSubnetIds":'
+              - Fn::If:
+                - NetworkCreateUseAz2
+                - Fn::Join:
+                  - ''
+                  - - Fn::If:
+                      - NetworkCreateUseAz3
+                      - Fn::Join:
+                        - ''
+                        - - '["'
+                          - Ref: DefaultNetworkPublicSubnet1
+                          - '","'
+                          - Ref: DefaultNetworkPublicSubnet2
+                          - '","'
+                          - Ref: DefaultNetworkPublicSubnet3
+                          - '"]'
+                      - Fn::Join:
+                        - ''
+                        - - '["'
+                          - Ref: DefaultNetworkPublicSubnet1
+                          - '","'
+                          - Ref: DefaultNetworkPublicSubnet2
+                          - '"]'
+                - Fn::Join:
+                  - ''
+                  - - '["'
+                    - Ref: DefaultNetworkPublicSubnet1
+                    - '"]'
+              - ',"privateSubnetIds":'
+              - Fn::If:
+                - NetworkCreateUseAz2
+                - Fn::Join:
+                  - ''
+                  - - Fn::If:
+                      - NetworkCreateUseAz3
+                      - Fn::Join:
+                        - ''
+                        - - '["'
+                          - Ref: DefaultNetworkPrivateSubnet1
+                          - '","'
+                          - Ref: DefaultNetworkPrivateSubnet2
+                          - '","'
+                          - Ref: DefaultNetworkPrivateSubnet3
+                          - '"]'
+                      - Fn::Join:
+                        - ''
+                        - - '["'
+                          - Ref: DefaultNetworkPrivateSubnet1
+                          - '","'
+                          - Ref: DefaultNetworkPrivateSubnet2
+                          - '"]'
+                - Fn::Join:
+                  - ''
+                  - - '["'
+                    - Ref: DefaultNetworkPrivateSubnet1
+                    - '"]'
+              - ',"publicRouteTableId":"'
+              - Ref: DefaultNetworkPublicRouteTable
+              - '","privateRouteTableId":"'
+              - Ref: DefaultNetworkPrivateRouteTable
+              - '","securityGroupId":"'
+              - Fn::GetAtt:
+                - DefaultNetworkSecurityGroup
+                - GroupId
+              - '","availabilityZones":'
+              - Fn::If:
+                - NetworkUseAz2
+                - Fn::Join:
+                  - ''
+                  - - Fn::If:
+                      - NetworkUseAz3
+                      - Fn::Join:
+                        - ''
+                        - - '['
+                          - Fn::If:
+                            - NetworkCreateSelectsZonesForMachines
+                            - Fn::Join:
+                              - ''
+                              - - '"'
+                                - Fn::Select:
+                                  - 0
+                                  - Fn::Split:
+                                    - ','
+                                    - Fn::GetAtt:
+                                      - MachineAvailabilityZones
+                                      - ZoneNames
+                                - '"'
+                            - Fn::Join:
+                              - ''
+                              - - '"'
+                                - Fn::Select:
+                                  - 0
+                                  - Fn::GetAZs:
+                                      Ref: AWS::Region
+                                - '"'
+                          - ','
+                          - Fn::If:
+                            - NetworkCreateSelectsZonesForMachines
+                            - Fn::Join:
+                              - ''
+                              - - '"'
+                                - Fn::Select:
+                                  - 1
+                                  - Fn::Split:
+                                    - ','
+                                    - Fn::GetAtt:
+                                      - MachineAvailabilityZones
+                                      - ZoneNames
+                                - '"'
+                            - Fn::Join:
+                              - ''
+                              - - '"'
+                                - Fn::Select:
+                                  - 1
+                                  - Fn::GetAZs:
+                                      Ref: AWS::Region
+                                - '"'
+                          - ','
+                          - Fn::If:
+                            - NetworkCreateSelectsZonesForMachines
+                            - Fn::Join:
+                              - ''
+                              - - '"'
+                                - Fn::Select:
+                                  - 2
+                                  - Fn::Split:
+                                    - ','
+                                    - Fn::GetAtt:
+                                      - MachineAvailabilityZones
+                                      - ZoneNames
+                                - '"'
+                            - Fn::Join:
+                              - ''
+                              - - '"'
+                                - Fn::Select:
+                                  - 2
+                                  - Fn::GetAZs:
+                                      Ref: AWS::Region
+                                - '"'
+                          - ']'
+                      - Fn::Join:
+                        - ''
+                        - - '['
+                          - Fn::If:
+                            - NetworkCreateSelectsZonesForMachines
+                            - Fn::Join:
+                              - ''
+                              - - '"'
+                                - Fn::Select:
+                                  - 0
+                                  - Fn::Split:
+                                    - ','
+                                    - Fn::GetAtt:
+                                      - MachineAvailabilityZones
+                                      - ZoneNames
+                                - '"'
+                            - Fn::Join:
+                              - ''
+                              - - '"'
+                                - Fn::Select:
+                                  - 0
+                                  - Fn::GetAZs:
+                                      Ref: AWS::Region
+                                - '"'
+                          - ','
+                          - Fn::If:
+                            - NetworkCreateSelectsZonesForMachines
+                            - Fn::Join:
+                              - ''
+                              - - '"'
+                                - Fn::Select:
+                                  - 1
+                                  - Fn::Split:
+                                    - ','
+                                    - Fn::GetAtt:
+                                      - MachineAvailabilityZones
+                                      - ZoneNames
+                                - '"'
+                            - Fn::Join:
+                              - ''
+                              - - '"'
+                                - Fn::Select:
+                                  - 1
+                                  - Fn::GetAZs:
+                                      Ref: AWS::Region
+                                - '"'
+                          - ']'
+                - Fn::Join:
+                  - ''
+                  - - '['
+                    - Fn::If:
+                      - NetworkCreateSelectsZonesForMachines
+                      - Fn::Join:
+                        - ''
+                        - - '"'
+                          - Fn::Select:
+                            - 0
+                            - Fn::Split:
+                              - ','
+                              - Fn::GetAtt:
+                                - MachineAvailabilityZones
+                                - ZoneNames
+                          - '"'
+                      - Fn::Join:
+                        - ''
+                        - - '"'
+                          - Fn::Select:
+                            - 0
+                            - Fn::GetAZs:
+                                Ref: AWS::Region
+                          - '"'
+                    - ']'
+              - ',"isByoVpc":false}'
+          - Fn::Join:
+            - ''
+            - - Fn::If:
+                - NetworkModeUseExisting
+                - Fn::Join:
+                  - ''
+                  - - '{"vpcId":"'
+                    - Ref: VpcId
+                    - '","publicSubnetIds":'
+                    - Fn::If:
+                      - HasPublicSubnetIds
+                      - Fn::Join:
+                        - ''
+                        - - '["'
+                          - Fn::Join:
+                            - '","'
+                            - Ref: PublicSubnetIds
+                          - '"]'
+                      - '[]'
+                    - ',"privateSubnetIds":'
+                    - Fn::If:
+                      - HasPrivateSubnetIds
+                      - Fn::Join:
+                        - ''
+                        - - '["'
+                          - Fn::Join:
+                            - '","'
+                            - Ref: PrivateSubnetIds
+                          - '"]'
+                      - '[]'
+                    - ',"securityGroupId":'
+                    - Fn::If:
+                      - HasSecurityGroupIds
+                      - Fn::Join:
+                        - ''
+                        - - '"'
+                          - Fn::Select:
+                            - 0
+                            - Ref: SecurityGroupIds
+                          - '"'
+                      - 'null'
+                    - ',"availabilityZones":[],"isByoVpc":true}'
+                - '{"publicSubnetIds":[],"privateSubnetIds":[],"availabilityZones":[],"isByoVpc":true}'
+        - '},{"id":"compute","type":"compute-cluster","importData":{"clusterId":"'
+        - Ref: Compute
+        - '"}}]'
+    Description: Deployment registration resources JSON.

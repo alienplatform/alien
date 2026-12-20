@@ -37,6 +37,7 @@ pub(crate) fn zone(ctx: &EmitContext<'_>, index: usize) -> CfExpression {
     if !required(ctx.stack, ctx.targets_kubernetes) {
         return region_zone;
     }
+    // Custom-resource attributes are strings; split the comma-joined names before selecting.
     CfExpression::if_(
         CONDITION,
         select(
