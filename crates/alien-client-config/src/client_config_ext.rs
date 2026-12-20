@@ -215,11 +215,13 @@ impl ClientConfigExt for ClientConfig {
             #[cfg(feature = "aws")]
             (ClientConfig::Aws(aws_config), ImpersonationConfig::Aws(imp_config)) => {
                 use alien_aws_clients::AwsClientConfigExt;
-                let new_config = aws_config.impersonate(imp_config).await.map_err(|e| {
-                    AlienError::new(ErrorData::AuthenticationError {
-                        message: format!("AWS role impersonation failed: {}", e),
-                    })
-                })?;
+                // The STS error stays the cause: whether AssumeRole was refused or only
+                // unavailable decides whether the caller retries.
+                let new_config = aws_config.impersonate(imp_config).await.context(
+                    ErrorData::AuthenticationError {
+                        message: "AWS role impersonation failed".to_string(),
+                    },
+                )?;
                 Ok(ClientConfig::Aws(Box::new(new_config)))
             }
             #[cfg(feature = "gcp")]

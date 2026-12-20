@@ -918,8 +918,7 @@ pub fn delete_access_lost(
     ErrorData::DeleteAccessLost {
         reason,
         leftovers,
-        // The name stays for the user to type: `--force` takes it as the confirmation, and
-        // a name copied into a command line could carry shell syntax.
+        // The user types the name: `--force` takes it as the confirmation.
         force_delete_command: format!(
             "alien deployments delete {} --force <deployment-name>",
             deployment_id.unwrap_or("<deployment-id>")

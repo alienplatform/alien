@@ -2531,7 +2531,7 @@ async fn a_delete_that_fails_without_a_denial_keeps_the_resource_errors() {
     let denied = stack.resources["denied-fn"].clone();
     for (id, simulation, value) in [
         ("denied-fn", "SIMULATE_DELETE_ACCESS_DENIED", "true"),
-        ("failing-fn", "SIMULATE_DELETE_FAILURE_COUNT", "1000"),
+        ("failing-fn", "SIMULATE_DELETE_POLL_FAILURE_COUNT", "1000"),
     ] {
         let mut worker = denied
             .config
@@ -2563,15 +2563,19 @@ async fn a_delete_that_fails_without_a_denial_keeps_the_resource_errors() {
     .await;
 
     assert_eq!(state.status, DeploymentStatus::DeleteFailed);
-    // The deployment fails once either delete has; the other may still be retrying, which
-    // still records its error.
+    // Both fail at the same delete step, so both deletes have failed when the deployment has.
     let resources = &state
         .stack_state
         .as_ref()
         .expect("stack state is kept")
         .resources;
-    assert!(resources["denied-fn"].error.is_some());
-    assert!(resources["failing-fn"].error.is_some());
+    for id in ["denied-fn", "failing-fn"] {
+        assert_eq!(
+            resources[id].status,
+            alien_core::ResourceStatus::DeleteFailed,
+            "{id}"
+        );
+    }
     let headline = alien_deployment::deployment_headline_error_from_state(&state)
         .expect("a DeleteFailed deployment has a headline error");
     assert_eq!(headline.code, "DEPLOYMENT_FAILED", "{headline:?}");

@@ -2777,9 +2777,9 @@ fn has_remote_stack_management_outputs(stack_state: &alien_core::StackState) -> 
     })
 }
 
-/// An AWS delete that can no longer assume its management role says so: no step can run, so
-/// every retry fails the same way until setup grants the role again or the record is
-/// force-deleted. A failure a retry may get past, and any other credential failure, is
+/// An AWS delete whose management role the cloud refuses to let Alien assume says so: no step
+/// can run, so every retry fails the same way until setup grants the role again or the record
+/// is force-deleted. Any other credential failure, including one a retry may get past, is
 /// returned unchanged.
 fn explain_lost_management_role(deployment: &DeploymentRecord, error: AlienError) -> AlienError {
     let (Some(stack_state), Some(stack_settings)) = (
@@ -2788,9 +2788,6 @@ fn explain_lost_management_role(deployment: &DeploymentRecord, error: AlienError
     ) else {
         return error;
     };
-    if error.retryable || !role_assumption_failed(&error) {
-        return error;
-    }
     // Role assumption uses the access configuration these outputs record.
     let Some(role) = stack_state.resources.values().find_map(|resource| {
         resource
@@ -2801,8 +2798,11 @@ fn explain_lost_management_role(deployment: &DeploymentRecord, error: AlienError
     }) else {
         return error;
     };
+    if error.retryable || !assuming_role_was_refused(&error, &role) {
+        return error;
+    }
     let lost = alien_deployment::delete_access_lost(
-        format!("Alien can no longer assume the management role '{role}'"),
+        format!("the cloud account refuses to let Alien assume the management role '{role}'"),
         stack_state,
         stack_settings.setup_management,
         Some(&deployment.id),
@@ -2810,16 +2810,24 @@ fn explain_lost_management_role(deployment: &DeploymentRecord, error: AlienError
     alien_error::ContextError::context(error, lost).into_generic()
 }
 
-/// Whether `error` is the failure to assume the target's AWS management role.
-fn role_assumption_failed(error: &AlienError) -> bool {
+/// Whether `error` is AssumeRole on `role` refused by AWS: an access denial naming the role,
+/// beneath the role assumption that failed.
+fn assuming_role_was_refused(error: &AlienError, role: &str) -> bool {
+    let field = |error: &AlienError, key: &str| {
+        error
+            .context
+            .as_ref()
+            .and_then(|context| context.get(key))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let mut assuming = false;
     std::iter::successors(Some(error), |error| error.source.as_deref()).any(|error| {
-        error.code == "AUTHENTICATION_FAILED"
-            && error
-                .context
-                .as_ref()
-                .and_then(|context| context.get("method"))
-                .and_then(serde_json::Value::as_str)
-                == Some("role_assumption")
+        assuming |= error.code == "AUTHENTICATION_FAILED"
+            && field(error, "method").as_deref() == Some("role_assumption");
+        assuming
+            && error.code == "REMOTE_ACCESS_DENIED"
+            && field(error, "resource_name").as_deref() == Some(role)
     })
 }
 
@@ -5656,21 +5664,22 @@ mod tests {
             stack
         }
 
-        /// The error the manager's credential resolution returns when STS refuses AssumeRole on
-        /// the deployment's management role, through the resolver the manager uses.
-        async fn management_role_assumption_denied(stack: &StackState) -> AlienError {
+        /// The error the manager's credential resolution returns when STS answers AssumeRole on
+        /// the deployment's management role with `status` and the AWS error `code`, through the
+        /// resolver the manager uses.
+        async fn management_role_assumption_failure(
+            stack: &StackState,
+            status: u16,
+            code: &str,
+        ) -> AlienError {
             let server = httpmock::MockServer::start_async().await;
             let sts = server
                 .mock_async(|when, then| {
-                    when.method(httpmock::Method::POST)
-                        .body_contains("Action=AssumeRole");
-                    then.status(403).body(
-                        "<ErrorResponse><Error><Type>Sender</Type><Code>AccessDenied</Code>\
-                         <Message>User: arn:aws:sts::111111111111:assumed-role/manager/session \
-                         is not authorized to perform: sts:AssumeRole on resource: \
-                         arn:aws:iam::123456789012:role/test-management</Message></Error>\
-                         </ErrorResponse>",
-                    );
+                    when.method(httpmock::Method::POST);
+                    then.status(status).body(format!(
+                        "<ErrorResponse><Error><Type>Sender</Type><Code>{code}</Code>\
+                         <Message>synthetic {code}</Message></Error></ErrorResponse>"
+                    ));
                 })
                 .await;
             let base = alien_core::ClientConfig::Aws(Box::new(alien_core::AwsClientConfig {
@@ -5698,31 +5707,55 @@ mod tests {
             crate::providers::credential_errors::classify_credential_error(error)
         }
 
-        /// A delete that can no longer assume the management role, as when the setup was
+        /// A delete that AWS no longer lets assume the management role, as when the setup was
         /// removed before the delete finished, fails saying so: the role, what may be left and
-        /// the command that removes the record. Other phases keep the credential error.
+        /// the command that removes the record. Other phases, and a refusal a retry may get
+        /// past, keep the credential error.
         #[tokio::test]
-        async fn a_delete_that_cannot_assume_the_management_role_says_what_is_left() {
+        async fn a_delete_refused_the_management_role_says_what_is_left() {
             let stack = stack_left_by_a_failed_delete();
-            let error = management_role_assumption_denied(&stack).await;
-            assert!(!error.retryable, "a denied AssumeRole is permanent");
-            for (status, retry_requested, failed_status, code) in [
+            let denied = management_role_assumption_failure(&stack, 403, "AccessDenied").await;
+            assert!(!denied.retryable, "a denied AssumeRole is permanent");
+            let unavailable =
+                management_role_assumption_failure(&stack, 503, "ServiceUnavailable").await;
+            let throttled = management_role_assumption_failure(&stack, 400, "Throttling").await;
+            for transient in [&unavailable, &throttled] {
+                assert!(transient.retryable, "{transient:?}");
+            }
+            for (error, status, retry_requested, failed_status, code) in [
                 (
+                    &denied,
                     DeploymentStatus::DeletePending,
                     false,
                     "delete-failed",
                     "DELETE_ACCESS_LOST",
                 ),
                 (
+                    &denied,
                     DeploymentStatus::DeleteFailed,
                     true,
                     "delete-failed",
                     "DELETE_ACCESS_LOST",
                 ),
                 (
+                    &denied,
                     DeploymentStatus::UpdatePending,
                     false,
                     "update-failed",
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                ),
+                (
+                    &unavailable,
+                    DeploymentStatus::DeleteFailed,
+                    true,
+                    "delete-failed",
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                ),
+                (
+                    &throttled,
+                    DeploymentStatus::DeleteFailed,
+                    true,
+                    "delete-failed",
                     "REMOTE_CREDENTIAL_HANDOFF_FAILED",
                 ),
             ] {
@@ -5752,14 +5785,15 @@ mod tests {
                 assert_eq!(
                     saved.message,
                     format!(
-                        "Cannot finish deleting the deployment: Alien can no longer assume the \
-                         management role 'arn:aws:iam::123456789012:role/test-management'. This \
-                         usually means the installation's setup was removed before the delete \
-                         finished. If the setup is still installed, rerun it and retry the \
-                         delete. Otherwise these resources may be left in the cloud account: \
-                         'api' (worker) (look for cloud objects named with the prefix 'test'). \
-                         Delete them there, then run `alien deployments delete {} --force \
-                         <deployment-name>` to remove the deployment's record",
+                        "Cannot finish deleting the deployment: the cloud account refuses to let \
+                         Alien assume the management role \
+                         'arn:aws:iam::123456789012:role/test-management'. This usually means \
+                         the installation's setup was removed before the delete finished. If \
+                         the setup is still installed, rerun it and retry the delete. Otherwise \
+                         these resources may be left in the cloud account: 'api' (worker) (look \
+                         for cloud objects named with the prefix 'test'). Delete them there, \
+                         then run `alien deployments delete {} --force <deployment-name>` to \
+                         remove the deployment's record",
                         fixture.id
                     )
                 );
