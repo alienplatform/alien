@@ -357,16 +357,18 @@ key can create a directory in its place. A key whose first segment is the
 lock file's name, or a name the filesystem folds to it, fails its own write;
 every other key is unaffected.
 
-Writes never create the lock file. If it is missing, puts, deletes and copies
-fail, puts before staging anything, until a `LocalStorage` opens the directory
-again. Multipart uploads and local presigned PUTs do not check it, so while it
-is missing one of them can create a directory in its place. If one
+Reads and writes never create the lock file. If it is missing, gets, heads,
+puts, deletes and copies fail, puts before staging anything, until a
+`LocalStorage` opens the directory again. Multipart uploads and local
+presigned PUTs do not check it, so while it is missing one of them can create
+a directory in its place. If one
 recreates it while a write still holds the deleted file, one more writer gets
 in until that write ends. Recreating it also resets the latest stamp to its
 creation time, so ETags may repeat until the clock passes the old one.
 
 Setting the lock file's time needs its owner, so every process that writes a
-bucket runs as the lock file's owner or as root. On Linux the local platform
+bucket runs as the lock file's owner or as root. A process that only reads a
+bucket needs read access to the lock file. On Linux the local platform
 runs containers that share a bucket as the host user, unless that user is
 root.
 
@@ -380,6 +382,18 @@ root.
   Linux host, exclude each other through the lock. Whether `flock` reaches
   across a VM's file-sharing layer, as between macOS and a Docker Desktop
   container, depends on that layer.
+- **Reads.** `get`, its ranged forms and `head` take a shared `flock` on the
+  same file while they open the object, and `get` reads the open file after
+  releasing it. A put, delete or copy through `LocalStorage` therefore cannot
+  rename over a key between a read's lookup and its open, so the read finds a
+  key that exists before and after the replace. This matters on a directory
+  shared from another kernel, such as a macOS directory in an OrbStack
+  container, which cannot open a file that a rename replaced after the lookup.
+  It holds for processes the lock excludes: where `flock` does not reach
+  across a VM's file-sharing layer, a writer on the other side is not
+  excluded. A write waits for the reads that hold the lock, and gets no
+  priority over reads that arrive while it waits. Listings, multipart
+  completion and local presigned requests take no lock.
 - **Unique ETags.** The lock file's mtime is the latest mtime stamped on an
   object in the bucket. A write stamps `max(now, latest + 1µs)` and records
   it, stepping further on a filesystem that rounds the time down. A `put` or

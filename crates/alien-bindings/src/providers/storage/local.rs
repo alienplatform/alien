@@ -25,10 +25,10 @@ use url::Url;
 
 /// Every put, delete and copy through `LocalStorage` takes an exclusive lock on this file at the
 /// bucket's root, so writers in other processes and containers sharing the directory are
-/// serialized too. It is created with the bucket, before any write, so no key can take its name
-/// as a directory. object_store reserves
-/// names ending in `#<digits>` for its staging files: listings and the notification watcher skip
-/// it, and `LocalFileSystem` refuses it as a key's last segment.
+/// serialized too; gets and heads take it shared while they open an object. It is created with
+/// the bucket, before any write, so no key can take its name as a directory. object_store
+/// reserves names ending in `#<digits>` for its staging files: listings and the notification
+/// watcher skip it, and `LocalFileSystem` refuses it as a key's last segment.
 const WRITE_LOCK_FILE: &str = ".alien-write-lock#0";
 
 /// Longest pause between two attempts to take a bucket's lock.
@@ -209,6 +209,18 @@ impl LocalStorage {
             })
         })
         .await
+    }
+
+    /// Holds the bucket's lock shared, which keeps every put, delete and copy out while a read
+    /// opens an object. Opening by name is a lookup then an open; a filesystem shared from
+    /// another kernel, such as a macOS directory in an OrbStack container, cannot open a file
+    /// that a rename replaced between the two, and reports the object missing. The open file
+    /// keeps the version it found, so `get` reads it after releasing the lock; `head` and
+    /// `get_range` hold it for their whole call.
+    async fn read_lock(&self) -> ObjectStoreResult<File> {
+        hold_lock_file(self.write_lock.clone(), Hold::Shared)
+            .await
+            .map_err(|error| io_error(&self.write_lock, error))
     }
 
     /// Runs `operation` under the bucket's lock. The lock moves into a spawned task with the
@@ -438,32 +450,9 @@ struct BucketLock {
 }
 
 impl BucketLock {
-    /// Waits for the lock. Each call opens the file anew, because `flock` does not exclude
-    /// holders of the same open file. Waiters poll with `try_lock` and an async sleep instead of
-    /// blocking a thread: a holder needs a blocking-pool thread to finish its write, so waiters
-    /// parked on every pool thread would never be released.
     async fn acquire(path: StdPathBuf) -> std::io::Result<Self> {
-        // Never created here: a lock file made after another holder's would not exclude it, and
-        // its time would not hold the bucket's latest stamp.
-        let file = {
-            let path = path.clone();
-            tokio::task::spawn_blocking(move || {
-                OpenOptions::new().read(true).write(true).open(path)
-            })
-            .await
-            .map_err(std::io::Error::other)??
-        };
-        let mut wait = Duration::from_micros(100);
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(Self { file, path }),
-                Err(TryLockError::WouldBlock) => {
-                    tokio::time::sleep(wait).await;
-                    wait = (wait * 2).min(MAX_LOCK_POLL);
-                }
-                Err(TryLockError::Error(error)) => return Err(error),
-            }
-        }
+        let file = hold_lock_file(path.clone(), Hold::Exclusive).await?;
+        Ok(Self { file, path })
     }
 
     /// Gives `staged` a modification time later than every one stamped before in this bucket.
@@ -496,6 +485,47 @@ impl BucketLock {
                 )));
             }
             target = latest + step;
+        }
+    }
+}
+
+/// How a process holds a bucket's [`WRITE_LOCK_FILE`]: writers alone, readers together.
+#[derive(Clone, Copy, PartialEq)]
+enum Hold {
+    Shared,
+    Exclusive,
+}
+
+/// Opens the bucket's lock file at `path` and waits until it is held as `hold` asks; closing the
+/// file releases it. Each call opens the file anew, because `flock` does not exclude holders of
+/// the same open file. Waiters poll with `try_lock` and an async sleep instead of blocking a
+/// thread: a holder needs a blocking-pool thread to finish its work, so waiters parked on every
+/// pool thread would never be released.
+async fn hold_lock_file(path: StdPathBuf, hold: Hold) -> std::io::Result<File> {
+    // Never created here: a lock file made after another holder's would not exclude it, and its
+    // time would not hold the bucket's latest stamp. Only a writer sets that time, so a reader
+    // opens it read-only and needs no write access to it.
+    let file = tokio::task::spawn_blocking(move || {
+        OpenOptions::new()
+            .read(true)
+            .write(hold == Hold::Exclusive)
+            .open(path)
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    let mut wait = Duration::from_micros(100);
+    loop {
+        let attempt = match hold {
+            Hold::Shared => file.try_lock_shared(),
+            Hold::Exclusive => file.try_lock(),
+        };
+        match attempt {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => {
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(MAX_LOCK_POLL);
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
         }
     }
 }
@@ -619,9 +649,9 @@ impl Storage for LocalStorage {
     }
 }
 
-// Reads, listings and multipart uploads go to the inner store; puts, deletes and copies take the
-// bucket's lock first. When using LocalFileSystem::new_with_prefix, paths passed here are
-// relative to the prefix directory.
+// Listings and multipart uploads go to the inner store; gets and heads take the bucket's lock
+// shared, and puts, deletes and copies take it exclusive. When using
+// LocalFileSystem::new_with_prefix, paths passed here are relative to the prefix directory.
 // When created from a file:// URL, the base_dir adjustment handles the prefix.
 #[async_trait]
 impl ObjectStore for LocalStorage {
@@ -666,13 +696,10 @@ impl ObjectStore for LocalStorage {
         self.inner.put_multipart_opts(&dst, opts).await
     }
 
-    async fn get(&self, location: &Path) -> ObjectStoreResult<GetResult> {
-        let src = prefixed_path(&self.base_dir, location);
-        self.inner.get(&src).await
-    }
-
+    // `get` keeps the trait's default, which opens through `get_opts`.
     async fn get_opts(&self, location: &Path, options: GetOptions) -> ObjectStoreResult<GetResult> {
         let src = prefixed_path(&self.base_dir, location);
+        let _read = self.read_lock().await?;
         self.inner.get_opts(&src, options).await
     }
 
@@ -682,11 +709,13 @@ impl ObjectStore for LocalStorage {
         range: std::ops::Range<u64>,
     ) -> ObjectStoreResult<Bytes> {
         let src = prefixed_path(&self.base_dir, location);
+        let _read = self.read_lock().await?;
         self.inner.get_range(&src, range).await
     }
 
     async fn head(&self, location: &Path) -> ObjectStoreResult<ObjectMeta> {
         let src = prefixed_path(&self.base_dir, location);
+        let _read = self.read_lock().await?;
         let mut meta = self.inner.head(&src).await?;
         meta.location = relativize_path(&self.base_dir, meta.location, "LocalStorage")?;
         Ok(meta)
@@ -800,9 +829,9 @@ mod tests {
     use std::process::{Child, Command};
     use std::time::Instant;
 
-    /// Set in a child process of a test that runs workers in separate processes: the bucket's
-    /// directory, and what the worker does there.
+    /// Set in a worker process of a cross-process test: the bucket's directory.
     const WORKER_DIR_ENV: &str = "ALIEN_LOCAL_STORAGE_TEST_WORKER_DIR";
+    /// Set in a worker process of a cross-process test: what the worker does there.
     const WORKER_ROLE_ENV: &str = "ALIEN_LOCAL_STORAGE_TEST_WORKER_ROLE";
     const WORKERS: usize = 4;
     const INCREMENTS_PER_WORKER: u64 = 50;
@@ -852,11 +881,11 @@ mod tests {
         }
     }
 
-    /// Blocks a worker until the test creates `name` in the bucket's directory.
-    async fn wait_for_file(worker_dir: &str, name: &str) {
+    /// Waits until a test or one of its workers creates `name` in the bucket's directory.
+    async fn wait_for_file(bucket: &str, name: &str) {
         let deadline = Instant::now() + WORKER_DEADLINE;
-        while !StdPath::new(worker_dir).join(name).exists() {
-            assert!(Instant::now() < deadline, "the test never created {name}");
+        while !StdPath::new(bucket).join(name).exists() {
+            assert!(Instant::now() < deadline, "{name} was never created");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
@@ -1011,9 +1040,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_write_lock_fails_writes_instead_of_being_recreated() {
+    async fn a_missing_write_lock_fails_reads_and_writes_instead_of_being_recreated() {
         let directory = tempfile::tempdir().unwrap();
         let store = LocalStorage::new_from_path(directory.path().to_str().unwrap()).unwrap();
+        let object = Path::from("object");
+        store
+            .put(&object, Bytes::from_static(b"v").into())
+            .await
+            .unwrap();
         let write_lock = directory.path().join(WRITE_LOCK_FILE);
         std::fs::remove_file(&write_lock).unwrap();
 
@@ -1023,16 +1057,37 @@ mod tests {
                 .await
                 .expect_err("a write needs the bucket's lock file");
         }
+        // Not NotFound: the object is there, only the lock is missing.
+        let read = store
+            .get(&object)
+            .await
+            .expect_err("a read needs the bucket's lock file");
+        assert!(
+            matches!(read, object_store::Error::Generic { .. }),
+            "got {read:?}"
+        );
+        let head = store
+            .head(&object)
+            .await
+            .expect_err("a head needs the bucket's lock file");
+        assert!(
+            matches!(head, object_store::Error::Generic { .. }),
+            "got {head:?}"
+        );
         assert!(
             !write_lock.exists(),
-            "no write creates the lock or a directory in its place"
+            "no read or write creates the lock or a directory in its place"
         );
         LocalStorage::new_from_path(directory.path().to_str().unwrap())
             .expect("reopening the bucket recreates its lock");
         store
-            .put(&Path::from("object"), Bytes::from_static(b"v").into())
+            .put(&object, Bytes::from_static(b"v").into())
             .await
             .expect("the existing store writes again once the lock is back");
+        store
+            .get(&object)
+            .await
+            .expect("the existing store reads again once the lock is back");
     }
 
     #[test]
@@ -1129,8 +1184,8 @@ mod tests {
         let path = Path::from("counter");
         if let Ok(worker_dir) = std::env::var(WORKER_DIR_ENV) {
             let store = LocalStorage::new_from_path(&worker_dir).unwrap();
-            wait_for_file(&worker_dir, "start").await;
             let deadline = Instant::now() + WORKER_DEADLINE;
+            wait_for_file(&worker_dir, "start").await;
             let mut landed = 0;
             while landed < INCREMENTS_PER_WORKER {
                 assert!(
@@ -1193,9 +1248,10 @@ mod tests {
     }
 
     /// Reader processes head and get an object while writer processes replace it. The object
-    /// exists throughout, so every read finds it. On a filesystem shared from another kernel,
-    /// such as a macOS directory in an OrbStack container, a read that opens the object while a
-    /// rename replaces it can otherwise fail with `NotFound`.
+    /// exists throughout, so every read finds it. A read that opens the object while a rename
+    /// replaces it fails with `NotFound` only on a filesystem shared from another kernel, such as
+    /// a macOS directory in an OrbStack container (`TMPDIR` on that mount); elsewhere a rename is
+    /// atomic to the reader and this test passes without the read lock.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn reads_find_an_object_that_other_processes_replace() {
@@ -1203,8 +1259,9 @@ mod tests {
         let path = Path::from("object");
         if let Ok(worker_dir) = std::env::var(WORKER_DIR_ENV) {
             let store = LocalStorage::new_from_path(&worker_dir).unwrap();
-            wait_for_file(&worker_dir, "start").await;
-            if std::env::var(WORKER_ROLE_ENV).unwrap() == "writer" {
+            let role = std::env::var(WORKER_ROLE_ENV).unwrap();
+            if role == "writer" {
+                wait_for_file(&worker_dir, "start").await;
                 for write in 0..REPLACEMENTS_PER_WRITER {
                     store
                         .put(&path, Bytes::from(write.to_string()).into())
@@ -1214,8 +1271,10 @@ mod tests {
                 return;
             }
             let done = StdPath::new(&worker_dir).join("done");
+            let deadline = Instant::now() + WORKER_DEADLINE;
             let mut reads = 0u64;
-            while !done.exists() {
+            loop {
+                assert!(Instant::now() < deadline, "the test never finished");
                 store
                     .head(&path)
                     .await
@@ -1228,9 +1287,14 @@ mod tests {
                     .await
                     .unwrap_or_else(|error| panic!("reading get {reads} failed: {error:?}"));
                 reads += 1;
+                if reads == 1 {
+                    std::fs::write(StdPath::new(&worker_dir).join(format!("ready-{role}")), b"")
+                        .unwrap();
+                }
+                if done.exists() {
+                    return;
+                }
             }
-            assert!(reads > 0, "the reader finished before reading");
-            return;
         }
 
         let directory = tempfile::tempdir().unwrap();
@@ -1240,16 +1304,58 @@ mod tests {
             .await
             .unwrap();
         let mut workers = Workers(Vec::new());
-        for _ in 0..WORKERS / 2 {
-            workers.spawn(TEST, directory.path(), "reader");
+        let readers: Vec<String> = (0..WORKERS / 2).map(|n| format!("reader-{n}")).collect();
+        for reader in &readers {
+            workers.spawn(TEST, directory.path(), reader);
         }
         for _ in 0..WORKERS / 2 {
             workers.spawn(TEST, directory.path(), "writer");
+        }
+        // Writers start once every reader is reading, so the reads overlap the replaces.
+        for reader in &readers {
+            wait_for_file(
+                directory.path().to_str().unwrap(),
+                &format!("ready-{reader}"),
+            )
+            .await;
         }
         std::fs::write(directory.path().join("start"), b"").unwrap();
         workers.wait(WORKERS / 2);
         std::fs::write(directory.path().join("done"), b"").unwrap();
         workers.wait(0);
+    }
+
+    /// Reads wait while a writer holds the bucket's lock, so none opens an object while a write
+    /// renames over it.
+    #[tokio::test]
+    async fn reads_wait_for_a_write_in_progress() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = LocalStorage::new_from_path(directory.path().to_str().unwrap()).unwrap();
+        let path = Path::from("object");
+        store
+            .put(&path, Bytes::from_static(b"v").into())
+            .await
+            .unwrap();
+        let held = BucketLock::acquire(directory.path().join(WRITE_LOCK_FILE))
+            .await
+            .unwrap();
+        let waiting = Duration::from_millis(50);
+
+        tokio::time::timeout(waiting, store.head(&path))
+            .await
+            .expect_err("a head waits for the write");
+        tokio::time::timeout(waiting, store.get(&path))
+            .await
+            .expect_err("a get waits for the write");
+        tokio::time::timeout(waiting, store.get_range(&path, 0..1))
+            .await
+            .expect_err("a ranged get waits for the write");
+        drop(held);
+
+        store.head(&path).await.unwrap();
+        let read = store.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(read.as_ref(), b"v");
+        assert_eq!(store.get_range(&path, 0..1).await.unwrap().as_ref(), b"v");
     }
 
     #[tokio::test]
