@@ -6999,7 +6999,7 @@ async fn report_pull_activation(client: &ServerClient, deployment_id: &str, name
             &status
         };
         output::success(&format!(
-            "Operator installed and connected. Deployment '{name}' is {shown}; it starts when the operator applies its first release (check: {cli} status --name {name})."
+            "Operator installed. Deployment '{name}' is {shown}; it becomes active when the operator applies its first release (check: {cli} status --name {name})."
         ));
     }
 }

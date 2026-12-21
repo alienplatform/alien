@@ -816,45 +816,32 @@ fn legacy_install_for(
         .cloned()
 }
 
-/// Move `from` to `to`, also when `to` lies inside `from`.
-fn move_data_dir(from: &Path, to: &Path) -> Result<()> {
-    if from == to {
+/// Move the state of an old install from `from` into `to`. The old directory
+/// is also the root that per-deployment directories live in, so only its own
+/// entries move: never `to` and never another service's directory (`keep`).
+/// Each entry is renamed on its own, so an interrupted move continues where it
+/// stopped on the next run.
+fn move_legacy_state(from: &Path, to: &Path, keep: &[PathBuf]) -> Result<()> {
+    if from == to || !from.exists() {
         return Ok(());
     }
-    let parking = PathBuf::from(format!("{}.migrating", from.display()));
-    let err = |what: &str| service_error(format!("Failed to move the data directory ({what})"));
-    // Finish a move that was interrupted after the old directory was parked.
-    if parking.exists() && !to.exists() {
-        std::fs::create_dir_all(from)
-            .into_alien_error()
-            .context(err("recreate"))?;
-        std::fs::rename(&parking, to)
-            .into_alien_error()
-            .context(err("finish"))?;
-        return Ok(());
-    }
-    if !from.exists() || to.exists() {
-        return Ok(());
-    }
-    if to.starts_with(from) {
-        std::fs::rename(from, &parking)
-            .into_alien_error()
-            .context(err("park"))?;
-        std::fs::create_dir_all(from)
-            .into_alien_error()
-            .context(err("recreate"))?;
-        std::fs::rename(&parking, to)
-            .into_alien_error()
-            .context(err("place"))?;
-    } else {
-        if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent)
-                .into_alien_error()
-                .context(err("create parent"))?;
+    let err = |what: String| service_error(format!("Failed to move the data directory ({what})"));
+    operator_store::create_private_dir(to)?;
+    let entries = std::fs::read_dir(from)
+        .into_alien_error()
+        .context(err(format!("read {}", from.display())))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == to || keep.contains(&path) {
+            continue;
         }
-        std::fs::rename(from, to)
+        let target = to.join(entry.file_name());
+        if target.exists() {
+            continue;
+        }
+        std::fs::rename(&path, &target)
             .into_alien_error()
-            .context(err("rename"))?;
+            .context(err(format!("move {}", path.display())))?;
     }
     Ok(())
 }
@@ -863,6 +850,7 @@ fn migrate_legacy_install(
     manager: &dyn ServiceManager,
     legacy: &InstalledService,
     new_data_dir: &Path,
+    other_services: &[InstalledService],
 ) -> Result<()> {
     output::info(&format!(
         "Migrating the operator service installed by an earlier version ({}) to its own per-deployment service...",
@@ -879,7 +867,12 @@ fn migrate_legacy_install(
         .context(service_error(
             "Failed to remove the earlier operator service",
         ))?;
-    move_data_dir(&legacy.data_dir, new_data_dir)
+    let keep: Vec<PathBuf> = other_services
+        .iter()
+        .filter(|s| !s.is_legacy())
+        .map(|s| s.data_dir.clone())
+        .collect();
+    move_legacy_state(&legacy.data_dir, new_data_dir, &keep)
 }
 
 // ---------------------------------------------------------------------------
@@ -902,9 +895,23 @@ fn install(args: InstallArgs) -> Result<()> {
     );
     let data_dir = layout.data_dir.clone();
 
+    let manager = get_manager()?;
+    operator_store::create_private_dir(Path::new(&default_service_data_dir()))?;
+
+    // An install made under the old fixed label for this same deployment moves
+    // to its own service first (its state moves into the new data directory).
+    // Installs of other deployments are left alone.
+    if let Some(deployment_id) = &args.deployment_id {
+        let services = discover_services();
+        if let Some(legacy) = legacy_install_for(deployment_id, &services) {
+            if layout.label != LEGACY_LABEL {
+                migrate_legacy_install(manager.as_ref(), &legacy, &data_dir, &services)?;
+            }
+        }
+    }
+
     // The service runs a copy in its own root-owned directory, never a binary
     // from a user-writable path.
-    operator_store::create_private_dir(Path::new(&default_service_data_dir()))?;
     operator_store::create_private_dir(&data_dir)?;
     let (binary_path, binary_sha) = match args.downloaded_binary {
         Some((sha, bytes)) => {
@@ -925,18 +932,6 @@ fn install(args: InstallArgs) -> Result<()> {
             operator_store::store_binary_from_file(&data_dir, &source)?
         }
     };
-
-    let manager = get_manager()?;
-
-    if let Some(deployment_id) = &args.deployment_id {
-        let services = discover_services();
-        if let Some(legacy) = legacy_install_for(deployment_id, &services) {
-            if layout.label != LEGACY_LABEL {
-                migrate_legacy_install(manager.as_ref(), &legacy, &data_dir)?;
-                operator_store::create_private_dir(&data_dir)?;
-            }
-        }
-    }
 
     // The operator rejects `--sync-token`/`--encryption-key` (argv leak via
     // `ps` / `/proc`). Persist secrets to 0o600 files in the service's
@@ -1084,18 +1079,22 @@ fn install(args: InstallArgs) -> Result<()> {
     Ok(())
 }
 
-/// The data directory is root-only; files an earlier version created with a
-/// wider mode (the database and its journal) are tightened.
+/// The data directory is root-only. Entries an earlier version created with a
+/// wider mode (the database, its journal, key and token files) are tightened.
 fn restrict_state_files(data_dir: &Path) {
     let _ = operator_store::set_mode(data_dir, 0o700);
     let Ok(entries) = std::fs::read_dir(data_dir) else {
         return;
     };
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with("operator.db") {
-            let _ = operator_store::set_mode(&entry.path(), 0o600);
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
         }
+        let mode = if file_type.is_dir() { 0o700 } else { 0o600 };
+        let _ = operator_store::set_mode(&entry.path(), mode);
     }
 }
 
@@ -1655,34 +1654,58 @@ mod tests {
     }
 
     #[test]
-    fn data_dir_moves_into_itself() {
+    fn migration_moves_only_the_old_installs_own_state() {
         let root = tempfile::tempdir().unwrap();
         let from = root.path().join("alien-operator");
         std::fs::create_dir_all(&from).unwrap();
         std::fs::write(from.join("encryption-key"), "k").unwrap();
+        std::fs::write(from.join("operator.db"), "db").unwrap();
+        // Another deployment's service lives under the same root.
+        let other = from.join("acme-other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("operator.db"), "other").unwrap();
+
         let to = from.join("acme-prod");
-        move_data_dir(&from, &to).unwrap();
+        move_legacy_state(&from, &to, &[other.clone()]).unwrap();
+
         assert_eq!(
             std::fs::read_to_string(to.join("encryption-key")).unwrap(),
             "k"
         );
+        assert_eq!(
+            std::fs::read_to_string(to.join("operator.db")).unwrap(),
+            "db"
+        );
         assert!(!from.join("encryption-key").exists());
-        assert!(!root.path().join("alien-operator.migrating").exists());
+        // The other service's directory is untouched and not nested into ours.
+        assert_eq!(
+            std::fs::read_to_string(other.join("operator.db")).unwrap(),
+            "other"
+        );
+        assert!(!to.join("acme-other").exists());
         // A second run changes nothing.
-        move_data_dir(&from, &to).unwrap();
-        assert!(to.join("encryption-key").exists());
+        move_legacy_state(&from, &to, &[other]).unwrap();
+        assert!(to.join("operator.db").exists());
     }
 
     #[test]
-    fn interrupted_move_is_finished() {
+    fn interrupted_migration_continues_and_never_overwrites() {
         let root = tempfile::tempdir().unwrap();
         let from = root.path().join("alien-operator");
-        let parking = root.path().join("alien-operator.migrating");
-        std::fs::create_dir_all(&parking).unwrap();
-        std::fs::write(parking.join("operator.db"), "db").unwrap();
         let to = from.join("acme-prod");
-        move_data_dir(&from, &to).unwrap();
-        assert!(to.join("operator.db").exists());
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(to.join("encryption-key"), "moved").unwrap();
+        std::fs::write(from.join("encryption-key"), "stale").unwrap();
+        std::fs::write(from.join("operator.db"), "db").unwrap();
+        move_legacy_state(&from, &to, &[]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(to.join("encryption-key")).unwrap(),
+            "moved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(to.join("operator.db")).unwrap(),
+            "db"
+        );
     }
 
     #[cfg(unix)]
