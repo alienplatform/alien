@@ -168,20 +168,15 @@ pub async fn run(state: Arc<OperatorState>, config: EcsConfig) {
     );
     let mut handles = Vec::new();
     if let Some(prefix) = config.log_group_prefix.clone() {
-        if state.config.is_telemetry_enabled() {
-            let (state, logs, own) = (
-                state.clone(),
-                clients.logs.clone(),
-                config.own_log_group.clone(),
-            );
-            let (enrolled_at_start, lookback_ms) =
-                (config.enrolled_at_start, config.log_lookback_ms);
-            handles.push(tokio::spawn(async move {
-                run_logs(state, logs, prefix, own, enrolled_at_start, lookback_ms).await
-            }));
-        } else {
-            warn!("ECS log collection is enabled but deployment telemetry is off");
-        }
+        let (state, logs, own) = (
+            state.clone(),
+            clients.logs.clone(),
+            config.own_log_group.clone(),
+        );
+        let (enrolled_at_start, lookback_ms) = (config.enrolled_at_start, config.log_lookback_ms);
+        handles.push(tokio::spawn(async move {
+            run_logs(state, logs, prefix, own, enrolled_at_start, lookback_ms).await
+        }));
     }
     if let Some(cluster) = config.cluster.clone() {
         let (state, ecs) = (state.clone(), clients.ecs.clone());

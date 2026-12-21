@@ -3395,7 +3395,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_requires_approval_still_creates_permissions() {
+    async fn test_telemetry_auto_creates_permissions() {
         let worker = Worker::new("test-worker".to_string())
             .code(WorkerCode::Image {
                 image: "test:latest".to_string(),
@@ -3433,12 +3433,8 @@ mod tests {
             inputs: vec![],
         };
 
-        // Require approval for telemetry - permissions should still be created
-        // Note: ApprovalRequired is a runtime check, permissions are infrastructure.
-        // When telemetry is ApprovalRequired (not Off), permissions should be created
-        // for telemetry collection. The approval gate happens at runtime.
         let stack_settings = StackSettings {
-            telemetry: TelemetryMode::ApprovalRequired,
+            telemetry: TelemetryMode::Auto,
             ..Default::default()
         };
         let stack_state = StackState::new(Platform::Aws);

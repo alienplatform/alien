@@ -275,7 +275,6 @@ async fn run_operator_with_cancel_and_loops_and_runtime(
     info!(
         sync_configured = config.sync.is_some(),
         deployment_approval = config.requires_deployment_approval(),
-        telemetry_approval = config.requires_telemetry_approval(),
         telemetry_enabled = config.is_telemetry_enabled(),
         otlp_host = %config.otlp_server_host,
         otlp_port = config.otlp_server_port,
@@ -317,12 +316,6 @@ async fn run_operator_with_cancel_and_loops_and_runtime(
                     .to_string(),
             }));
         }
-        if !config.is_telemetry_enabled() {
-            return Err(AlienError::new(error::ErrorData::ConfigurationError {
-                message: "Pod log collection requires deployment telemetry to be enabled"
-                    .to_string(),
-            }));
-        }
     }
 
     // Local runtimes are real child processes owned by LocalBindingsProvider.
@@ -343,6 +336,7 @@ async fn run_operator_with_cancel_and_loops_and_runtime(
     // deployment's state still match after a restart. A key the embedder
     // already set wins.
     db.install_digest_key().await?;
+    db.set_install_telemetry_enabled(config.is_telemetry_enabled());
 
     let service_provider = if db.read_enrolled_daily_identity().await?.is_some()
         && (service_provider.is_none() || local_bindings.is_some())
