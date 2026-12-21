@@ -1192,6 +1192,14 @@ impl LocalWorkerManager {
                 message: format!("Failed to extract OCI image from tarball: {}", image_ref),
             })?;
 
+            verify_entrypoint_matches_host(
+                resource_kind,
+                worker_id,
+                &target_dir,
+                metadata.working_dir.as_deref(),
+                &metadata.runtime_command(),
+            )?;
+
             // Save metadata for runtime startup
             let worker_metadata = WorkerMetadata {
                 worker_id: worker_id.to_string(),
@@ -1270,6 +1278,14 @@ impl LocalWorkerManager {
                     .context(ErrorData::Other {
                         message: format!("Failed to pull and extract OCI image: {}", image_ref),
                     })?;
+
+            verify_entrypoint_matches_host(
+                resource_kind,
+                worker_id,
+                &target_dir,
+                metadata.working_dir.as_deref(),
+                &metadata.runtime_command(),
+            )?;
 
             // Save metadata for runtime startup
             let worker_metadata = WorkerMetadata {
@@ -1379,6 +1395,54 @@ fn allocate_port_with_preference(saved_port: Option<u16>, resource_id: &str) -> 
     Ok(port)
 }
 
+/// Fail when the extracted entrypoint was built for another OS or CPU than this
+/// host. Without this a Linux image on a Mac extracts fine and then loops at
+/// spawn with no usable error.
+pub(crate) fn verify_entrypoint_matches_host(
+    resource_kind: &str,
+    resource_id: &str,
+    extracted_dir: &std::path::Path,
+    working_dir: Option<&str>,
+    runtime_command: &[String],
+) -> Result<()> {
+    let Some(first) = runtime_command.first() else {
+        return Ok(());
+    };
+    let work = match working_dir {
+        Some(dir) => extracted_dir.join(dir.trim_start_matches('/')),
+        None => extracted_dir.to_path_buf(),
+    };
+    let raw = std::path::Path::new(first);
+    let program = if raw.is_relative() {
+        work.join(raw)
+    } else if raw.exists() {
+        raw.to_path_buf()
+    } else {
+        extracted_dir.join(first.trim_start_matches('/'))
+    };
+    check_program_matches_host(resource_kind, resource_id, &program)
+}
+
+/// The same check for a resolved program path, used right before a spawn.
+pub(crate) fn check_program_matches_host(
+    resource_kind: &str,
+    resource_id: &str,
+    program: &std::path::Path,
+) -> Result<()> {
+    let host = alien_core::BinaryTarget::try_current_os()
+        .map_err(|message| AlienError::new(ErrorData::Other { message }))?;
+    match crate::host_binary::check_runs_on(program, crate::host_binary::Platform::of_target(host))
+    {
+        Ok(()) => Ok(()),
+        Err(image) => Err(AlienError::new(ErrorData::HostBinaryMismatch {
+            host: host.to_string(),
+            resource_kind: resource_kind.to_string(),
+            resource_id: resource_id.to_string(),
+            image,
+        })),
+    }
+}
+
 /// Pick the tarball to extract from an artifact directory. A native process can only exec
 /// the host's binary, so when the directory holds several per-target tarballs the host's
 /// must be chosen — another OS's binary would fail at spawn with an opaque exec error.
@@ -1412,6 +1476,64 @@ fn select_host_tarball(tarball_files: &[PathBuf]) -> Result<&PathBuf> {
 
 #[cfg(test)]
 mod tests {
+
+    fn foreign_executable() -> Vec<u8> {
+        // A Mach-O header on a Linux host, an ELF header on a Mac.
+        let host = alien_core::BinaryTarget::try_current_os().unwrap();
+        if host.oci_os() == "darwin" {
+            let mut h = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
+            h.resize(64, 0);
+            h[18] = 0xb7;
+            h
+        } else {
+            let mut h = vec![0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01];
+            h.resize(64, 0);
+            h
+        }
+    }
+
+    #[test]
+    fn an_entrypoint_built_for_another_os_is_refused_with_the_missing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("app")).unwrap();
+        std::fs::write(dir.path().join("app/agent"), foreign_executable()).unwrap();
+        let host = alien_core::BinaryTarget::try_current_os().unwrap();
+
+        let error = verify_entrypoint_matches_host(
+            "daemon",
+            "agent",
+            dir.path(),
+            Some("/app"),
+            &["./agent".to_string()],
+        )
+        .expect_err("a foreign executable must be refused");
+
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("release has no {host} build of daemon \"agent\"")),
+            "{message}"
+        );
+        assert!(message.contains("(image is "), "{message}");
+        // Not retried: the same image fails the same way.
+        assert!(!error.retryable, "{error:?}");
+    }
+
+    #[test]
+    fn a_host_binary_or_a_script_entrypoint_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("run.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        assert!(verify_entrypoint_matches_host(
+            "worker",
+            "w",
+            dir.path(),
+            None,
+            &["run.sh".to_string()]
+        )
+        .is_ok());
+        // A program resolved from PATH (not in the image) is left to the spawn.
+        assert!(verify_entrypoint_matches_host("worker", "w", dir.path(), None, &["bun".to_string()]).is_ok());
+        assert!(verify_entrypoint_matches_host("worker", "w", dir.path(), None, &[]).is_ok());
+    }
     use super::*;
 
     /// A linked Redis binding is stored without its password, so startup must re-resolve it.

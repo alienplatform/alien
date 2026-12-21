@@ -349,6 +349,10 @@ fn spawn_daemon_child(
         }
     };
 
+    // A binary built for another OS or CPU would fail at spawn with an opaque
+    // error (macOS even retries an ELF as a shell script on ENOEXEC).
+    crate::worker_manager::check_program_matches_host("daemon", id, std::path::Path::new(&program))?;
+
     let mut cmd = Command::new(&program);
     if command.len() > 1 {
         cmd.args(&command[1..]);

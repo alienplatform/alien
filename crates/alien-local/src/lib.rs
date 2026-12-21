@@ -58,6 +58,7 @@ mod docker_connection;
 mod docker_network;
 pub use docker_connection::connect_docker;
 mod error;
+mod host_binary;
 mod kv_manager;
 mod local_bindings_provider;
 mod postgres_manager;
