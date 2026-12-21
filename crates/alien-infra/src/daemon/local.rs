@@ -151,19 +151,8 @@ impl LocalDaemonController {
 
         // A process that keeps dying right after it starts will not start by trying again:
         // fail with how it ended instead of restarting it forever.
-        if self.consecutive_quick_exits >= MAX_QUICK_EXITS {
-            let last = self.last_exit.clone().unwrap_or_default();
-            return Err(AlienError::new(ErrorData::DaemonCrashLoop {
-                resource_id: config.id.clone(),
-                exits: self.consecutive_quick_exits,
-                window_secs: QUICK_EXIT_WINDOW.as_secs(),
-                reason: last.reason,
-                stderr: if last.stderr.is_empty() {
-                    "(none)".to_string()
-                } else {
-                    last.stderr
-                },
-            }));
+        if let Some(error) = self.take_crash_loop(&config.id) {
+            return Err(error);
         }
 
         info!(daemon_id = %config.id, "Starting daemon runtime");
@@ -503,6 +492,30 @@ fn emit_local_daemon_heartbeat(
     });
 }
 
+impl LocalDaemonController {
+    /// The crash-loop error when the process keeps dying right after it starts. The failed
+    /// state is saved with this controller, so the count is reset here: a manual retry starts
+    /// the process again instead of failing at once. `last_exit` stays for the message.
+    fn take_crash_loop(&mut self, resource_id: &str) -> Option<AlienError<ErrorData>> {
+        if self.consecutive_quick_exits < MAX_QUICK_EXITS {
+            return None;
+        }
+        let last = self.last_exit.clone().unwrap_or_default();
+        let exits = std::mem::take(&mut self.consecutive_quick_exits);
+        Some(AlienError::new(ErrorData::DaemonCrashLoop {
+            resource_id: resource_id.to_string(),
+            exits,
+            window_secs: QUICK_EXIT_WINDOW.as_secs(),
+            reason: last.reason,
+            stderr: if last.stderr.is_empty() {
+                "(none)".to_string()
+            } else {
+                last.stderr
+            },
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,6 +549,19 @@ mod tests {
         // A process that stayed up past the window is a normal crash, not a loop.
         assert_eq!(quick_exits_after(count, QUICK_EXIT_WINDOW), 0);
         assert_eq!(quick_exits_after(3, Duration::from_secs(3600)), 0);
+    }
+
+    #[test]
+    fn a_retry_after_a_crash_loop_starts_the_process_again() {
+        let mut controller = LocalDaemonController::default();
+        controller.consecutive_quick_exits = MAX_QUICK_EXITS;
+        controller.last_exit = Some(Default::default());
+        let error = controller.take_crash_loop("agent").expect("crash loop");
+        assert!(error.to_string().contains("exited 5 times"), "{error}");
+        // The saved state no longer trips the check: a manual retry proceeds to start.
+        assert_eq!(controller.consecutive_quick_exits, 0);
+        assert!(controller.take_crash_loop("agent").is_none());
+        assert!(controller.last_exit.is_some());
     }
 
     #[test]

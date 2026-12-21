@@ -889,6 +889,15 @@ fn migrate_legacy_install(
     let _ = manager.stop(ServiceStopCtx {
         label: parse_label(&legacy.label),
     });
+    let keep: Vec<PathBuf> = other_services
+        .iter()
+        .filter(|s| !s.is_legacy())
+        .map(|s| s.data_dir.clone())
+        .collect();
+    // Move every file first and remove the old service last: its definition is
+    // what a later run finds to finish an interrupted move, so it must outlive
+    // the move.
+    move_legacy_state(&legacy.data_dir, new_data_dir, &keep)?;
     manager
         .uninstall(ServiceUninstallCtx {
             label: parse_label(&legacy.label),
@@ -896,13 +905,45 @@ fn migrate_legacy_install(
         .into_alien_error()
         .context(service_error(
             "Failed to remove the earlier operator service",
-        ))?;
-    let keep: Vec<PathBuf> = other_services
+        ))
+}
+
+/// State files an old install keeps directly in the shared root.
+const LEGACY_STATE_FILES: [&str; 5] = [
+    "operator.db",
+    "operator.db-wal",
+    "operator.db-shm",
+    "encryption-key",
+    "sync-token",
+];
+
+/// An earlier run may have removed the old service and stopped before the
+/// state moved. With no old service left, state files still in the shared root
+/// can only be that run's: move them into the new directory (never over files
+/// already there) so the deployment keeps its database and encryption key.
+fn finish_interrupted_move(root: &Path, to: &Path, installed: &[InstalledService]) -> Result<()> {
+    if installed.iter().any(InstalledService::is_legacy) {
+        return Ok(());
+    }
+    let pending: Vec<&str> = LEGACY_STATE_FILES
         .iter()
-        .filter(|s| !s.is_legacy())
-        .map(|s| s.data_dir.clone())
+        .copied()
+        .filter(|f| root.join(f).exists() && !to.join(f).exists())
         .collect();
-    move_legacy_state(&legacy.data_dir, new_data_dir, &keep)
+    if pending.is_empty() || root == to {
+        return Ok(());
+    }
+    operator_store::create_private_dir(to)?;
+    for f in pending {
+        std::fs::rename(root.join(f), to.join(f))
+            .into_alien_error()
+            .context(service_error(format!(
+                "Failed to move {} into {}",
+                root.join(f).display(),
+                to.display()
+            )))?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -940,6 +981,12 @@ fn install(args: InstallArgs) -> Result<()> {
     if let Some(deployment_id) = &args.deployment_id {
         if let Some(old) = replaced_install_for(deployment_id, &layout.label, &installed) {
             migrate_legacy_install(manager.as_ref(), &old, &data_dir, &installed)?;
+        } else if !installed.iter().any(|s| s.label == layout.label) {
+            finish_interrupted_move(
+                Path::new(&default_service_data_dir()),
+                &data_dir,
+                &installed,
+            )?;
         }
     }
 
@@ -1812,5 +1859,33 @@ mod tests {
     fn tail_keeps_the_last_lines() {
         assert_eq!(tail_lines("a\nb\nc\nd", 2), "c\nd");
         assert_eq!(tail_lines("a\nb", 10), "a\nb");
+    }
+
+    #[test]
+    fn a_partial_move_is_finished_by_the_next_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("root");
+        let to = from.join("acme-a");
+        std::fs::create_dir_all(&to).unwrap();
+        // The earlier run moved the key, then stopped.
+        std::fs::write(to.join("encryption-key"), "k").unwrap();
+        std::fs::write(from.join("operator.db"), "db").unwrap();
+        std::fs::write(from.join("sync-token"), "t").unwrap();
+        // The old service still exists: the install migrates it, so this step leaves it alone.
+        let legacy = installed(LEGACY_LABEL, "dep_1", from.to_str().unwrap());
+        finish_interrupted_move(&from, &to, &[legacy]).unwrap();
+        assert!(from.join("operator.db").exists());
+        // The old service is gone: the rest moves, the key already there stays.
+        std::fs::write(from.join("encryption-key"), "stale").unwrap();
+        finish_interrupted_move(&from, &to, &[]).unwrap();
+        for f in ["operator.db", "sync-token"] {
+            assert!(to.join(f).exists() && !from.join(f).exists());
+        }
+        assert_eq!(
+            std::fs::read_to_string(to.join("encryption-key")).unwrap(),
+            "k"
+        );
+        // A rerun with nothing left does nothing.
+        finish_interrupted_move(&from, &to, &[]).unwrap();
     }
 }

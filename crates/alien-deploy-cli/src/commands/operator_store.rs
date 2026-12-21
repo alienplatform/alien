@@ -163,6 +163,20 @@ pub fn sha256_of_stored_path(data_dir: &Path, binary: &Path) -> Option<String> {
 /// group- or world-writable.
 #[cfg(unix)]
 pub fn verify_trusted_program(data_dir: &Path, program: &Path, owner_uid: u32) -> Result<()> {
+    verify_trusted_program_with(data_dir, program, owner_uid, &[0])
+}
+
+/// As `verify_trusted_program`; every directory above the data dir up to `/`
+/// must be owned by one of `ancestor_uids` (root) and not group- or
+/// world-writable unless sticky, so nobody can rename a parent and swap in
+/// their own tree.
+#[cfg(unix)]
+fn verify_trusted_program_with(
+    data_dir: &Path,
+    program: &Path,
+    owner_uid: u32,
+    ancestor_uids: &[u32],
+) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let sha = sha256_of_stored_path(data_dir, program).ok_or_else(|| {
         AlienError::new(ErrorData::OperatorServiceError {
@@ -200,6 +214,23 @@ pub fn verify_trusted_program(data_dir: &Path, program: &Path, owner_uid: u32) -
                     "Refusing to run {} as a service: {} is not owned by the service user or is writable by others",
                     program.display(),
                     path.display()
+                ),
+            }));
+        }
+    }
+    for ancestor in data_dir.ancestors().skip(1) {
+        // Follow links here: `/var` is a link to `/private/var` on macOS.
+        let meta = std::fs::metadata(ancestor)
+            .into_alien_error()
+            .context(io_error("inspect", ancestor))?;
+        let mode = meta.permissions().mode();
+        let sticky = mode & 0o1000 != 0;
+        if !ancestor_uids.contains(&meta.uid()) || (mode & 0o022 != 0 && !sticky) {
+            return Err(AlienError::new(ErrorData::OperatorServiceError {
+                message: format!(
+                    "Refusing to install the service: {} (above the data directory {}) is not owned by root or can be changed by other users. Use a --data-dir under a root-owned path such as /var/lib.",
+                    ancestor.display(),
+                    data_dir.display()
                 ),
             }));
         }
@@ -287,17 +318,31 @@ mod tests {
         let data = dir.path().join("svc");
         let me = std::fs::metadata(dir.path()).unwrap().uid();
         let path = store_binary(&data, "cccc", b"x").unwrap();
-        assert!(verify_trusted_program(&data, &path, me).is_ok());
+        assert!(verify_trusted_program_with(&data, &path, me, &[me, 0]).is_ok());
         // Owned by someone else than the expected service user.
-        assert!(verify_trusted_program(&data, &path, me + 1).is_err());
+        assert!(verify_trusted_program_with(&data, &path, me + 1, &[me, 0]).is_err());
         // A user-writable location is never accepted.
         let home = dir.path().join(".alien/bin/alien-operator");
         std::fs::create_dir_all(home.parent().unwrap()).unwrap();
         std::fs::write(&home, b"x").unwrap();
-        assert!(verify_trusted_program(&data, &home, me).is_err());
+        assert!(verify_trusted_program_with(&data, &home, me, &[me, 0]).is_err());
         // A group/world-writable directory on the path is refused.
         let bin = path.parent().unwrap();
         std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o775)).unwrap();
-        assert!(verify_trusted_program(&data, &path, me).is_err());
+        assert!(verify_trusted_program_with(&data, &path, me, &[me, 0]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_directory_the_user_owns_is_refused() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("home").join("svc");
+        let me = std::fs::metadata(dir.path()).unwrap().uid();
+        let path = store_binary(&data, "dddd", b"x").unwrap();
+        // The data dir and binary belong to the service user, but the parents
+        // belong to an ordinary user: they could rename a parent and swap the tree.
+        assert!(verify_trusted_program_with(&data, &path, me, &[me + 1]).is_err());
+        assert!(verify_trusted_program_with(&data, &path, me, &[me, 0]).is_ok());
     }
 }
