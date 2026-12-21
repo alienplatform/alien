@@ -5502,6 +5502,38 @@ api = "https://old.example.test"
     }
 
     #[test]
+    fn clear_public_endpoints_conflicts_with_config_mappings() {
+        let mut file = tempfile::NamedTempFile::new().expect("temp file");
+        writeln!(
+            file,
+            r#"
+	name = "local-gateway"
+	platform = "local"
+
+	[publicEndpoints.gateway]
+	api = "https://a.example.test"
+	"#
+        )
+        .expect("write config");
+        let args = UpArgs::parse_from([
+            "alien-deploy",
+            "--config",
+            file.path().to_str().expect("utf8"),
+            "--clear-public-endpoints",
+        ]);
+        let config = load_deploy_config(&args)
+            .expect("config should load")
+            .expect("config should exist");
+        load_public_endpoints(&args, Platform::Local, Some(&config))
+            .expect_err("clear plus config mappings must be refused");
+
+        let args = UpArgs::parse_from(["alien-deploy", "--clear-public-endpoints"]);
+        assert!(load_public_endpoints(&args, Platform::Local, None)
+            .expect("clear alone is fine")
+            .is_none());
+    }
+
+    #[test]
     fn public_endpoint_flag_rejects_cloud_platforms() {
         let args = UpArgs::parse_from([
             "alien-deploy",
@@ -7617,6 +7649,15 @@ fn load_public_endpoints(
             .entry(resource_id)
             .or_default()
             .insert(endpoint_name, public_url);
+    }
+
+    if args.clear_public_endpoints && !public_endpoints.is_empty() {
+        return Err(AlienError::new(ErrorData::ValidationError {
+            field: "clear-public-endpoints".to_string(),
+            message: "--clear-public-endpoints cannot be combined with publicEndpoints in the \
+                      deployment config; remove them from the config file or drop the flag"
+                .to_string(),
+        }));
     }
 
     if public_endpoints.is_empty() {
