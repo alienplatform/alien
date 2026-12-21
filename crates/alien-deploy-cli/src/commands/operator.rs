@@ -114,6 +114,10 @@ pub struct InstallArgs {
     #[arg(long)]
     pub local_debug_shell_command: Option<String>,
 
+    /// Remove the installed public endpoint mappings instead of keeping them.
+    #[arg(long)]
+    pub clear_public_endpoints: bool,
+
     /// Name of the CLI that installs the service; part of the label and data dir.
     #[arg(skip)]
     pub cli_name: Option<String>,
@@ -320,6 +324,29 @@ pub fn resolve_layout(
     layout
 }
 
+/// The layout a (re)install of `deployment_id` uses. An explicit data directory
+/// wins. Without one, a service already installed for this deployment keeps its
+/// directory, so a rerun without flags does not start a second database and key.
+pub fn plan_layout(
+    cli_name: Option<&str>,
+    deployment_name: &str,
+    deployment_id: Option<&str>,
+    data_dir_override: Option<&str>,
+    services: &[InstalledService],
+) -> ServiceLayout {
+    let mut layout = resolve_layout(cli_name, Some(deployment_name), data_dir_override);
+    if data_dir_override.is_none() {
+        if let Some(existing) = deployment_id.and_then(|id| {
+            services
+                .iter()
+                .find(|s| !s.is_legacy() && s.targets_deployment(id))
+        }) {
+            layout.data_dir = existing.data_dir.clone();
+        }
+    }
+    layout
+}
+
 // ---------------------------------------------------------------------------
 // Service definitions: where they live, how to read them back
 // ---------------------------------------------------------------------------
@@ -458,6 +485,12 @@ impl InstalledService {
     /// `<cli>-<deployment>` for a per-deployment service.
     pub fn slug(&self) -> Option<&str> {
         self.label.strip_prefix(LABEL_PREFIX)
+    }
+
+    fn targets_deployment(&self, deployment_id: &str) -> bool {
+        self.command
+            .as_ref()
+            .is_some_and(|c| definition_targets_deployment(c, deployment_id))
     }
 
     fn deployment_id(&self) -> Option<&str> {
@@ -799,20 +832,17 @@ pub fn generate_encryption_key_public() -> String {
 // Migration of an install made under the old fixed label and directory
 // ---------------------------------------------------------------------------
 
-/// The legacy install, when it is the one for `deployment_id`. Any other
-/// legacy install is left alone.
-fn legacy_install_for(
+/// An installed service of `deployment_id` that is not the one `label` names:
+/// it is replaced by the new service. Services of other deployments are left
+/// alone. With the same label the install simply updates it in place.
+fn replaced_install_for(
     deployment_id: &str,
+    label: &str,
     services: &[InstalledService],
 ) -> Option<InstalledService> {
     services
         .iter()
-        .find(|s| {
-            s.is_legacy()
-                && s.command
-                    .as_ref()
-                    .is_some_and(|c| definition_targets_deployment(c, deployment_id))
-        })
+        .find(|s| s.label != label && s.targets_deployment(deployment_id))
         .cloned()
 }
 
@@ -888,11 +918,17 @@ fn install(args: InstallArgs) -> Result<()> {
         .operator_name
         .as_deref()
         .or(args.deployment_id.as_deref());
-    let layout = resolve_layout(
-        args.cli_name.as_deref(),
-        deployment,
-        args.data_dir.as_deref(),
-    );
+    let installed = discover_services();
+    let layout = match deployment {
+        Some(deployment) => plan_layout(
+            args.cli_name.as_deref(),
+            deployment,
+            args.deployment_id.as_deref(),
+            args.data_dir.as_deref(),
+            &installed,
+        ),
+        None => resolve_layout(None, None, args.data_dir.as_deref()),
+    };
     let data_dir = layout.data_dir.clone();
 
     let manager = get_manager()?;
@@ -902,11 +938,8 @@ fn install(args: InstallArgs) -> Result<()> {
     // to its own service first (its state moves into the new data directory).
     // Installs of other deployments are left alone.
     if let Some(deployment_id) = &args.deployment_id {
-        let services = discover_services();
-        if let Some(legacy) = legacy_install_for(deployment_id, &services) {
-            if layout.label != LEGACY_LABEL {
-                migrate_legacy_install(manager.as_ref(), &legacy, &data_dir, &services)?;
-            }
+        if let Some(old) = replaced_install_for(deployment_id, &layout.label, &installed) {
+            migrate_legacy_install(manager.as_ref(), &old, &data_dir, &installed)?;
         }
     }
 
@@ -959,6 +992,9 @@ fn install(args: InstallArgs) -> Result<()> {
     restrict_state_files(&data_dir);
 
     let public_endpoints_path = data_dir.join("public-endpoints.json");
+    // A rerun without endpoints keeps the installed mappings; only an explicit
+    // request clears them.
+    let mut endpoints_in_use = args.public_endpoints.is_some();
     if let Some(public_endpoints) = &args.public_endpoints {
         let public_endpoints_json = serde_json::to_vec(public_endpoints)
             .into_alien_error()
@@ -970,14 +1006,18 @@ fn install(args: InstallArgs) -> Result<()> {
                 public_endpoints_path.display()
             )))?;
         operator_store::set_mode(&public_endpoints_path, 0o600)?;
-    } else if let Err(e) = std::fs::remove_file(&public_endpoints_path) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            output::warn(&format!(
-                "Could not remove stale public endpoints file {}: {}",
-                public_endpoints_path.display(),
-                e
-            ));
+    } else if args.clear_public_endpoints {
+        if let Err(e) = std::fs::remove_file(&public_endpoints_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                output::warn(&format!(
+                    "Could not remove public endpoints file {}: {}",
+                    public_endpoints_path.display(),
+                    e
+                ));
+            }
         }
+    } else {
+        endpoints_in_use = public_endpoints_path.is_file();
     }
 
     let log = prepare_log_file(&data_dir)?;
@@ -995,7 +1035,7 @@ fn install(args: InstallArgs) -> Result<()> {
         OsString::from("--encryption-key-file"),
         OsString::from(&encryption_key_path),
     ];
-    if args.public_endpoints.is_some() {
+    if endpoints_in_use {
         service_args.push(OsString::from("--public-endpoints-file"));
         service_args.push(OsString::from(&public_endpoints_path));
     }
@@ -1511,19 +1551,56 @@ mod tests {
     }
 
     #[test]
-    fn only_the_legacy_install_of_the_same_deployment_is_migrated() {
+    fn only_the_install_of_the_same_deployment_is_replaced() {
         let legacy = installed(LEGACY_LABEL, "dep_1", "/var/lib/alien-operator");
         let other = installed(
             "dev.alien.operator.acme-b",
             "dep_2",
             "/var/lib/alien-operator/acme-b",
         );
-        let services = vec![legacy.clone(), other];
-        assert_eq!(legacy_install_for("dep_1", &services), Some(legacy));
+        let services = vec![legacy.clone(), other.clone()];
+        let new_label = "dev.alien.operator.acme-a";
+        assert_eq!(
+            replaced_install_for("dep_1", new_label, &services),
+            Some(legacy)
+        );
         // A redeploy of another deployment leaves the old install alone.
-        assert_eq!(legacy_install_for("dep_9", &services), None);
-        // A per-deployment service is never "legacy".
-        assert_eq!(legacy_install_for("dep_2", &services), None);
+        assert_eq!(replaced_install_for("dep_9", new_label, &services), None);
+        // An install of the same deployment under another per-deployment label
+        // (for example from a differently named CLI) is replaced too.
+        assert_eq!(
+            replaced_install_for("dep_2", new_label, &services),
+            Some(other.clone())
+        );
+        // The same label is updated in place, not replaced.
+        assert_eq!(
+            replaced_install_for("dep_2", "dev.alien.operator.acme-b", &services),
+            None
+        );
+    }
+
+    #[test]
+    fn redeploy_without_data_dir_keeps_the_installed_dir() {
+        let custom = installed("dev.alien.operator.acme-a", "dep_1", "/srv/operator-a");
+        let legacy = installed(LEGACY_LABEL, "dep_2", "/var/lib/alien-operator");
+        let services = vec![custom, legacy];
+        let kept = plan_layout(Some("acme"), "a", Some("dep_1"), None, &services);
+        assert_eq!(kept.data_dir, PathBuf::from("/srv/operator-a"));
+        // An explicit directory wins.
+        let explicit = plan_layout(Some("acme"), "a", Some("dep_1"), Some("/srv/x"), &services);
+        assert_eq!(explicit.data_dir, PathBuf::from("/srv/x"));
+        // A legacy install moves to the default per-deployment directory.
+        let migrated = plan_layout(Some("acme"), "b", Some("dep_2"), None, &services);
+        assert_eq!(
+            migrated.data_dir,
+            PathBuf::from("/var/lib/alien-operator/acme-b")
+        );
+        // A deployment with no install gets the default.
+        let fresh = plan_layout(Some("acme"), "c", Some("dep_3"), None, &services);
+        assert_eq!(
+            fresh.data_dir,
+            PathBuf::from("/var/lib/alien-operator/acme-c")
+        );
     }
 
     #[test]

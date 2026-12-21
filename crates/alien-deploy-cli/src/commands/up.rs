@@ -225,6 +225,11 @@ pub struct UpArgs {
     #[arg(long = "public-endpoint")]
     pub public_endpoints: Vec<String>,
 
+    /// Remove the public endpoint mappings of an installed Local operator service.
+    /// Without this flag a rerun keeps the installed mappings.
+    #[arg(long, conflicts_with = "public_endpoints")]
+    pub clear_public_endpoints: bool,
+
     #[command(flatten)]
     pub network: NetworkArgs,
 }
@@ -4644,7 +4649,7 @@ machines = 1
     #[test]
     fn local_tracking_uses_service_data_dir_by_default() {
         let args = UpArgs::parse_from(["alien-deploy", "--platform", "local"]);
-        let local = local_tracking_metadata(&args, Platform::Local, None, "Prod East")
+        let local = local_tracking_metadata(&args, Platform::Local, None, "Prod East", None)
             .expect("local deployments should be tracked with local metadata");
 
         // One data directory per CLI and deployment under the service root.
@@ -4659,6 +4664,50 @@ machines = 1
     }
 
     #[test]
+    fn tracking_stays_on_the_old_dir_until_the_switch_succeeds() {
+        let tracked =
+            |dir: &str, id: &str, managed: bool| crate::deployment_tracking::TrackedDeployment {
+                name: "p".into(),
+                deployment_id: id.into(),
+                token: None,
+                manager_url: "http://m".into(),
+                platform: "local".into(),
+                helm: None,
+                local: Some(TrackedLocalDeployment {
+                    data_dir: dir.into(),
+                    service_managed: managed,
+                }),
+                tracked_at: String::new(),
+            };
+        let new = |dir: &str| {
+            Some(TrackedLocalDeployment {
+                data_dir: dir.into(),
+                service_managed: true,
+            })
+        };
+        let previous = tracked("/old", "dep_1", true);
+        assert_eq!(
+            local_tracking_before_switch(Some(&previous), "dep_1", new("/new")),
+            new("/old")
+        );
+        // Another deployment's or a first record starts at the new dir.
+        assert_eq!(
+            local_tracking_before_switch(Some(&previous), "dep_2", new("/new")),
+            new("/new")
+        );
+        assert_eq!(
+            local_tracking_before_switch(None, "dep_1", new("/new")),
+            new("/new")
+        );
+        // A mode change (foreground to service) is not a directory switch.
+        let foreground = tracked("/old", "dep_1", false);
+        assert_eq!(
+            local_tracking_before_switch(Some(&foreground), "dep_1", new("/new")),
+            new("/new")
+        );
+    }
+
+    #[test]
     fn local_tracking_uses_foreground_data_dir() {
         let args = UpArgs::parse_from([
             "alien-deploy",
@@ -4668,7 +4717,7 @@ machines = 1
             "--data-dir",
             "/tmp/alien-foreground-state",
         ]);
-        let local = local_tracking_metadata(&args, Platform::Local, None, "prod")
+        let local = local_tracking_metadata(&args, Platform::Local, None, "prod", None)
             .expect("local deployments should be tracked with local metadata");
 
         assert_eq!(local.data_dir, "/tmp/alien-foreground-state");
@@ -6512,7 +6561,13 @@ async fn up_command_with(
     // Use deployment-scoped token if the manager returned one, otherwise keep the original.
     let effective_token = init.deployment_token.unwrap_or_else(|| token.clone());
     let client = create_manager_client(&effective_token, &manager_url)?;
-    let local_tracking = local_tracking_metadata(&args, platform, embedded_config, &name);
+    let new_local_tracking = local_tracking_metadata(
+        &args,
+        platform,
+        embedded_config,
+        &name,
+        Some(&deployment_id),
+    );
 
     // Track the deployment locally
     let mut tracker = DeploymentTracker::new()?;
@@ -6525,6 +6580,13 @@ async fn up_command_with(
             .get(&name)
             .and_then(|tracked| tracked.token.as_deref()),
         &effective_token,
+    );
+    // Until the service switch succeeds, tracking keeps pointing at the old
+    // data directory, so a failed switch does not make cleanup target the new one.
+    let local_tracking = local_tracking_before_switch(
+        tracker.get(&name),
+        &deployment_id,
+        new_local_tracking.clone(),
     );
     let tracked_helm = (platform == Platform::Kubernetes).then(|| {
         let release = kubernetes_helm_release(&args, &name);
@@ -6540,7 +6602,7 @@ async fn up_command_with(
         manager_url.clone(),
         platform_str.clone(),
         tracked_helm,
-        local_tracking,
+        local_tracking.clone(),
     )?;
 
     // Check if the deployment is already active — nothing to do.
@@ -6904,6 +6966,23 @@ async fn up_command_with(
                 public_endpoints.as_ref(),
             )
             .await?;
+            if platform == Platform::Local && new_local_tracking != local_tracking {
+                tracker.track(
+                    name.clone(),
+                    deployment_id.clone(),
+                    token_to_save(
+                        platform,
+                        tracker
+                            .get(&name)
+                            .and_then(|tracked| tracked.token.as_deref()),
+                        &effective_token,
+                    ),
+                    manager_url.clone(),
+                    platform_str.clone(),
+                    None,
+                    new_local_tracking.clone(),
+                )?;
+            }
             if platform == Platform::Local && !args.foreground {
                 report_pull_activation(&client, &deployment_id, &name, cli_name(embedded_config))
                     .await;
@@ -9280,7 +9359,12 @@ async fn run_pull_model(
             .await
         }
         _ => {
-            let data_dir = local_operator_data_dir(args, embedded_config, deployment_name);
+            let data_dir = local_operator_data_dir(
+                args,
+                embedded_config,
+                deployment_name,
+                Some(deployment_id),
+            );
             run_local_pull_model(
                 args,
                 manager_url,
@@ -9308,6 +9392,7 @@ fn local_operator_data_dir(
     args: &UpArgs,
     embedded_config: Option<&DeployCliConfig>,
     deployment_name: &str,
+    deployment_id: Option<&str>,
 ) -> Option<String> {
     if args.foreground {
         return Some(
@@ -9317,10 +9402,14 @@ fn local_operator_data_dir(
         );
     }
     // One service and data directory per CLI and deployment.
-    let layout = super::operator::resolve_layout(
+    // A service already installed for this deployment keeps its directory when
+    // no --data-dir is given.
+    let layout = super::operator::plan_layout(
         Some(cli_name(embedded_config)),
-        Some(deployment_name),
+        deployment_name,
+        deployment_id,
         args.data_dir.as_deref(),
+        &super::operator::discover_services(),
     );
     Some(layout.data_dir.to_string_lossy().to_string())
 }
@@ -9331,17 +9420,38 @@ fn local_service_reinstall_needed(platform: Platform, foreground: bool) -> bool 
     platform == Platform::Local && !foreground
 }
 
+/// The tracking to write before a Local install runs: the previous record of
+/// this same deployment and mode when there is one (the install has not moved
+/// anything yet), else the new one.
+fn local_tracking_before_switch(
+    previous: Option<&crate::deployment_tracking::TrackedDeployment>,
+    deployment_id: &str,
+    new: Option<TrackedLocalDeployment>,
+) -> Option<TrackedLocalDeployment> {
+    let Some(new_local) = new.as_ref() else {
+        return None;
+    };
+    match previous {
+        Some(prev) if prev.deployment_id == deployment_id => match &prev.local {
+            Some(old) if old.service_managed == new_local.service_managed => Some(old.clone()),
+            _ => new,
+        },
+        _ => new,
+    }
+}
+
 fn local_tracking_metadata(
     args: &UpArgs,
     platform: Platform,
     embedded_config: Option<&DeployCliConfig>,
     deployment_name: &str,
+    deployment_id: Option<&str>,
 ) -> Option<TrackedLocalDeployment> {
     if platform != Platform::Local {
         return None;
     }
 
-    local_operator_data_dir(args, embedded_config, deployment_name).map(|data_dir| {
+    local_operator_data_dir(args, embedded_config, deployment_name, deployment_id).map(|data_dir| {
         TrackedLocalDeployment {
             data_dir,
             service_managed: !args.foreground,
@@ -9396,8 +9506,13 @@ async fn run_local_pull_model(
     super::operator::require_root_for_service()?;
 
     let cli = cli_name(embedded_config);
-    let layout =
-        super::operator::resolve_layout(Some(cli), Some(deployment_name), args.data_dir.as_deref());
+    let layout = super::operator::plan_layout(
+        Some(cli),
+        deployment_name,
+        Some(deployment_id),
+        args.data_dir.as_deref(),
+        &super::operator::discover_services(),
+    );
 
     let resolved = resolve_operator_binary(embedded_config, &layout.data_dir).await?;
     let (binary, downloaded_binary) = match resolved {
@@ -9420,6 +9535,7 @@ async fn run_local_pull_model(
         public_endpoints: public_endpoints.cloned(),
         enable_local_debug: args.enable_local_debug,
         local_debug_shell_command: args.local_debug_shell_command.clone(),
+        clear_public_endpoints: args.clear_public_endpoints,
         cli_name: Some(cli.to_string()),
         downloaded_binary,
     };
