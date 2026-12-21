@@ -933,6 +933,9 @@ fn install(args: InstallArgs) -> Result<()> {
         }
     };
 
+    #[cfg(unix)]
+    operator_store::verify_trusted_program(&data_dir, &binary_path, unsafe { libc::geteuid() })?;
+
     // The operator rejects `--sync-token`/`--encryption-key` (argv leak via
     // `ps` / `/proc`). Persist secrets to 0o600 files in the service's
     // data directory and pass `--*-file` paths in the service args. The

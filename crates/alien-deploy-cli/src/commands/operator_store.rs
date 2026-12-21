@@ -157,6 +157,61 @@ pub fn sha256_of_stored_path(data_dir: &Path, binary: &Path) -> Option<String> {
         .map(|c| c.as_os_str().to_string_lossy().to_string())
 }
 
+/// Refuse a service program the installing user could replace: the binary must
+/// be `<data dir>/bin/<sha256>/alien-operator`, and the binary and every
+/// directory from the data dir down to it must be owned by `owner_uid` and not
+/// group- or world-writable.
+#[cfg(unix)]
+pub fn verify_trusted_program(data_dir: &Path, program: &Path, owner_uid: u32) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let sha = sha256_of_stored_path(data_dir, program).ok_or_else(|| {
+        AlienError::new(ErrorData::OperatorServiceError {
+            message: format!(
+                "The service program {} is not inside {}",
+                program.display(),
+                bin_dir(data_dir).display()
+            ),
+        })
+    })?;
+    if program != versioned_binary_path(data_dir, &sha) {
+        return Err(AlienError::new(ErrorData::OperatorServiceError {
+            message: format!("Unexpected service program path {}", program.display()),
+        }));
+    }
+    let mut checked = vec![program.to_path_buf()];
+    let mut dir = program.parent();
+    while let Some(d) = dir {
+        checked.push(d.to_path_buf());
+        if d == data_dir {
+            break;
+        }
+        dir = d.parent();
+    }
+    for path in checked {
+        let meta = std::fs::symlink_metadata(&path)
+            .into_alien_error()
+            .context(io_error("inspect", &path))?;
+        if meta.uid() != owner_uid
+            || meta.permissions().mode() & 0o022 != 0
+            || meta.file_type().is_symlink()
+        {
+            return Err(AlienError::new(ErrorData::OperatorServiceError {
+                message: format!(
+                    "Refusing to run {} as a service: {} is not owned by the service user or is writable by others",
+                    program.display(),
+                    path.display()
+                ),
+            }));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn verify_trusted_program(_: &Path, _: &Path, _: u32) -> Result<()> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,5 +277,27 @@ mod tests {
         // No temp file is left behind.
         let leftovers: Vec<_> = std::fs::read_dir(new.parent().unwrap()).unwrap().collect();
         assert_eq!(leftovers.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_program_must_be_in_a_non_writable_owned_store() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("svc");
+        let me = std::fs::metadata(dir.path()).unwrap().uid();
+        let path = store_binary(&data, "cccc", b"x").unwrap();
+        assert!(verify_trusted_program(&data, &path, me).is_ok());
+        // Owned by someone else than the expected service user.
+        assert!(verify_trusted_program(&data, &path, me + 1).is_err());
+        // A user-writable location is never accepted.
+        let home = dir.path().join(".alien/bin/alien-operator");
+        std::fs::create_dir_all(home.parent().unwrap()).unwrap();
+        std::fs::write(&home, b"x").unwrap();
+        assert!(verify_trusted_program(&data, &home, me).is_err());
+        // A group/world-writable directory on the path is refused.
+        let bin = path.parent().unwrap();
+        std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(verify_trusted_program(&data, &path, me).is_err());
     }
 }
