@@ -4635,6 +4635,13 @@ machines = 1
     }
 
     #[test]
+    fn running_local_service_deployment_still_reaches_install() {
+        assert!(local_service_reinstall_needed(Platform::Local, false));
+        assert!(!local_service_reinstall_needed(Platform::Local, true));
+        assert!(!local_service_reinstall_needed(Platform::Aws, false));
+    }
+
+    #[test]
     fn local_tracking_uses_service_data_dir_by_default() {
         let args = UpArgs::parse_from(["alien-deploy", "--platform", "local"]);
         let local = local_tracking_metadata(&args, Platform::Local, None, "Prod East")
@@ -6858,18 +6865,27 @@ async fn up_command_with(
         validate_public_endpoint_names(public_endpoints, &stack, platform == Platform::Kubernetes)?;
     }
 
+    // A Local service install always reaches the install step: tracking already points at the
+    // per-deployment directory, so a redeploy must migrate an old-layout service, and a newer
+    // CLI must update the operator binary.
+    let reinstall_local_service = local_service_reinstall_needed(platform, args.foreground);
     if current_deployment.status == "running"
         && public_endpoints.is_none()
         && platform != Platform::Machines
         && init.deployment_model != DeploymentModel::Push
+        && !reinstall_local_service
     {
         eprintln!();
         output::success(&format!("Deployment '{}' is already active.", name));
         return Ok(());
     } else if current_deployment.status == "running" {
-        output::info(
-            "Deployment is already active; updating local operator public endpoint config.",
-        );
+        if reinstall_local_service {
+            output::info("Deployment is already active; refreshing the local operator service.");
+        } else {
+            output::info(
+                "Deployment is already active; updating local operator public endpoint config.",
+            );
+        }
     }
 
     match init.deployment_model {
@@ -9307,6 +9323,12 @@ fn local_operator_data_dir(
         args.data_dir.as_deref(),
     );
     Some(layout.data_dir.to_string_lossy().to_string())
+}
+
+/// A Local deployment installed as a service is re-installed on every deploy, even when the
+/// manager already reports it running.
+fn local_service_reinstall_needed(platform: Platform, foreground: bool) -> bool {
+    platform == Platform::Local && !foreground
 }
 
 fn local_tracking_metadata(
