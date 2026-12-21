@@ -148,11 +148,6 @@ pub(crate) fn parse_log_units(value: Option<&str>) -> Result<Vec<String>> {
 pub async fn run_loop(state: Arc<OperatorState>, config: HostLogsConfig) {
     // New streams begin at operator start: a restart does not replay old logs.
     let started_at = Utc::now();
-    if !state.config.is_telemetry_enabled() {
-        warn!("Host log collection is enabled but deployment telemetry is off");
-        state.cancel.cancelled().await;
-        return;
-    }
     info!(
         journald = config.journald,
         docker = config.docker,

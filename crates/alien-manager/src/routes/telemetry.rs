@@ -96,6 +96,24 @@ async fn ingest(
         }
     };
 
+    // A deployment whose telemetry is off sends nothing the customer agreed to.
+    // Older operators still send it, so the manager drops it here. The batch is
+    // acknowledged so the sender does not retry.
+    if let Some(deployment_id) = &caller.deployment_id {
+        match state.deployment_store.get_deployment(&subject, deployment_id).await {
+            Ok(Some(deployment))
+                if deployment
+                    .stack_settings
+                    .as_ref()
+                    .is_some_and(|settings| !settings.telemetry.is_enabled()) =>
+            {
+                return Json(TelemetryResponse { accepted: false }).into_response();
+            }
+            Ok(_) => {}
+            Err(e) => return e.into_response(),
+        }
+    }
+
     match state.telemetry_backend.ingest(signal, &caller, body).await {
         Ok(()) => Json(TelemetryResponse { accepted: true }).into_response(),
         Err(e) => e.into_response(),

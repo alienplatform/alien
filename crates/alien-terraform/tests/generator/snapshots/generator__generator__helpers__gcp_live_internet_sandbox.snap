@@ -114,8 +114,8 @@ variable "telemetry_mode" {
   default     = "auto"
 
   validation {
-    condition     = contains(["off", "auto", "approval-required"], var.telemetry_mode)
-    error_message = "telemetry_mode must be one of: off, auto, approval-required."
+    condition     = contains(["off", "auto"], var.telemetry_mode)
+    error_message = "telemetry_mode must be one of: off, auto."
   }
 }
 
@@ -2263,7 +2263,7 @@ Common optional settings:
 - `management_url`: optional management endpoint used by pull-style runtimes.
 - `deployment_model`: `push` or `pull`.
 - `updates_mode`: `auto` or `approval-required`.
-- `telemetry_mode`: `off`, `auto`, or `approval-required`.
+- `telemetry_mode`: `off` or `auto`.
 - `heartbeats_mode`: `off` or `on`.
 - `advanced_settings_json`: complete advanced deployment settings JSON. Most installs should keep the generated default.
 - `advanced_settings_overlay_json`: partial advanced settings merged over package defaults, preserving generated values such as compute selections.
