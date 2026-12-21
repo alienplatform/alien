@@ -800,14 +800,48 @@ mod tests {
     use std::process::{Child, Command};
     use std::time::Instant;
 
-    /// Set in a child process of `concurrent_updates_from_separate_processes_lose_no_increment`.
+    /// Set in a child process of a test that runs workers in separate processes: the bucket's
+    /// directory, and what the worker does there.
     const WORKER_DIR_ENV: &str = "ALIEN_LOCAL_STORAGE_TEST_WORKER_DIR";
+    const WORKER_ROLE_ENV: &str = "ALIEN_LOCAL_STORAGE_TEST_WORKER_ROLE";
     const WORKERS: usize = 4;
     const INCREMENTS_PER_WORKER: u64 = 50;
+    const REPLACEMENTS_PER_WRITER: u32 = 300;
     const WORKER_DEADLINE: Duration = Duration::from_secs(60);
 
     /// Kills and reaps the worker processes still running when the test ends, passed or not.
     struct Workers(Vec<Child>);
+
+    impl Workers {
+        /// Runs `test` again in a new process, as a worker on the bucket at `root`.
+        fn spawn(&mut self, test: &str, root: &StdPath, role: &str) {
+            let test = format!("{}::{test}", module_path!());
+            let test = test.split_once("::").unwrap().1;
+            self.0.push(
+                Command::new(std::env::current_exe().unwrap())
+                    .args([test, "--exact", "--nocapture"])
+                    .env(WORKER_DIR_ENV, root)
+                    .env(WORKER_ROLE_ENV, role)
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+
+        /// Waits for every worker from index `from` on to exit, and fails unless each succeeded.
+        fn wait(&mut self, from: usize) {
+            let deadline = Instant::now() + WORKER_DEADLINE;
+            for worker in &mut self.0[from..] {
+                let status = loop {
+                    if let Some(status) = worker.try_wait().unwrap() {
+                        break status;
+                    }
+                    assert!(Instant::now() < deadline, "a worker process hung");
+                    std::thread::sleep(Duration::from_millis(10));
+                };
+                assert!(status.success(), "a worker process failed");
+            }
+        }
+    }
 
     impl Drop for Workers {
         fn drop(&mut self) {
@@ -815,6 +849,15 @@ mod tests {
                 let _ = worker.kill();
                 let _ = worker.wait();
             }
+        }
+    }
+
+    /// Blocks a worker until the test creates `name` in the bucket's directory.
+    async fn wait_for_file(worker_dir: &str, name: &str) {
+        let deadline = Instant::now() + WORKER_DEADLINE;
+        while !StdPath::new(worker_dir).join(name).exists() {
+            assert!(Instant::now() < deadline, "the test never created {name}");
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
 
@@ -1086,15 +1129,8 @@ mod tests {
         let path = Path::from("counter");
         if let Ok(worker_dir) = std::env::var(WORKER_DIR_ENV) {
             let store = LocalStorage::new_from_path(&worker_dir).unwrap();
+            wait_for_file(&worker_dir, "start").await;
             let deadline = Instant::now() + WORKER_DEADLINE;
-            let start = StdPath::new(&worker_dir).join("start");
-            while !start.exists() {
-                assert!(
-                    Instant::now() < deadline,
-                    "the test never started the workers"
-                );
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
             let mut landed = 0;
             while landed < INCREMENTS_PER_WORKER {
                 assert!(
@@ -1130,13 +1166,6 @@ mod tests {
             .await
             .unwrap();
 
-        let test_name = concat!(
-            module_path!(),
-            "::concurrent_updates_from_separate_processes_lose_no_increment"
-        )
-        .split_once("::")
-        .unwrap()
-        .1;
         let elsewhere = tempfile::tempdir().unwrap();
         let link = elsewhere.path().join("bucket");
         std::os::unix::fs::symlink(directory.path(), &link).unwrap();
@@ -1147,32 +1176,80 @@ mod tests {
             } else {
                 link.as_path()
             };
-            workers.0.push(
-                Command::new(std::env::current_exe().unwrap())
-                    .args([test_name, "--exact", "--nocapture"])
-                    .env(WORKER_DIR_ENV, root)
-                    .spawn()
-                    .unwrap(),
+            workers.spawn(
+                "concurrent_updates_from_separate_processes_lose_no_increment",
+                root,
+                "updater",
             );
         }
         std::fs::write(directory.path().join("start"), b"").unwrap();
-        let deadline = Instant::now() + WORKER_DEADLINE;
-        for worker in &mut workers.0 {
-            let status = loop {
-                if let Some(status) = worker.try_wait().unwrap() {
-                    break status;
-                }
-                assert!(Instant::now() < deadline, "a worker process hung");
-                std::thread::sleep(Duration::from_millis(10));
-            };
-            assert!(status.success(), "a worker process failed");
-        }
+        workers.wait(0);
 
         let total = store.get(&path).await.unwrap().bytes().await.unwrap();
         assert_eq!(
             std::str::from_utf8(&total).unwrap(),
             (WORKERS as u64 * INCREMENTS_PER_WORKER).to_string()
         );
+    }
+
+    /// Reader processes head and get an object while writer processes replace it. The object
+    /// exists throughout, so every read finds it. On a filesystem shared from another kernel,
+    /// such as a macOS directory in an OrbStack container, a read that opens the object while a
+    /// rename replaces it can otherwise fail with `NotFound`.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reads_find_an_object_that_other_processes_replace() {
+        const TEST: &str = "reads_find_an_object_that_other_processes_replace";
+        let path = Path::from("object");
+        if let Ok(worker_dir) = std::env::var(WORKER_DIR_ENV) {
+            let store = LocalStorage::new_from_path(&worker_dir).unwrap();
+            wait_for_file(&worker_dir, "start").await;
+            if std::env::var(WORKER_ROLE_ENV).unwrap() == "writer" {
+                for write in 0..REPLACEMENTS_PER_WRITER {
+                    store
+                        .put(&path, Bytes::from(write.to_string()).into())
+                        .await
+                        .unwrap();
+                }
+                return;
+            }
+            let done = StdPath::new(&worker_dir).join("done");
+            let mut reads = 0u64;
+            while !done.exists() {
+                store
+                    .head(&path)
+                    .await
+                    .unwrap_or_else(|error| panic!("head {reads} failed: {error:?}"));
+                store
+                    .get(&path)
+                    .await
+                    .unwrap_or_else(|error| panic!("get {reads} failed: {error:?}"))
+                    .bytes()
+                    .await
+                    .unwrap_or_else(|error| panic!("reading get {reads} failed: {error:?}"));
+                reads += 1;
+            }
+            assert!(reads > 0, "the reader finished before reading");
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = LocalStorage::new_from_path(directory.path().to_str().unwrap()).unwrap();
+        store
+            .put(&path, Bytes::from_static(b"initial").into())
+            .await
+            .unwrap();
+        let mut workers = Workers(Vec::new());
+        for _ in 0..WORKERS / 2 {
+            workers.spawn(TEST, directory.path(), "reader");
+        }
+        for _ in 0..WORKERS / 2 {
+            workers.spawn(TEST, directory.path(), "writer");
+        }
+        std::fs::write(directory.path().join("start"), b"").unwrap();
+        workers.wait(WORKERS / 2);
+        std::fs::write(directory.path().join("done"), b"").unwrap();
+        workers.wait(0);
     }
 
     #[tokio::test]
