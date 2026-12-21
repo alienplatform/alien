@@ -921,8 +921,27 @@ const LEGACY_STATE_FILES: [&str; 5] = [
 /// state moved. With no old service left, state files still in the shared root
 /// can only be that run's: move them into the new directory (never over files
 /// already there) so the deployment keeps its database and encryption key.
-fn finish_interrupted_move(root: &Path, to: &Path, installed: &[InstalledService]) -> Result<()> {
+///
+/// Only when the files are this deployment's: a move was started for it (its
+/// database or key is already in the new directory), or an install tracked for
+/// it still uses the shared root. Stray files of a removed or different
+/// install are left alone.
+fn finish_interrupted_move(
+    root: &Path,
+    to: &Path,
+    deployment_id: &str,
+    installed: &[InstalledService],
+) -> Result<()> {
     if installed.iter().any(InstalledService::is_legacy) {
+        return Ok(());
+    }
+    let move_started = ["operator.db", "encryption-key"]
+        .iter()
+        .any(|f| to.join(f).exists());
+    let tracked_in_root = installed
+        .iter()
+        .any(|s| s.data_dir == root && s.targets_deployment(deployment_id));
+    if !move_started && !tracked_in_root {
         return Ok(());
     }
     let pending: Vec<&str> = LEGACY_STATE_FILES
@@ -985,6 +1004,7 @@ fn install(args: InstallArgs) -> Result<()> {
             finish_interrupted_move(
                 Path::new(&default_service_data_dir()),
                 &data_dir,
+                deployment_id,
                 &installed,
             )?;
         }
@@ -1873,11 +1893,11 @@ mod tests {
         std::fs::write(from.join("sync-token"), "t").unwrap();
         // The old service still exists: the install migrates it, so this step leaves it alone.
         let legacy = installed(LEGACY_LABEL, "dep_1", from.to_str().unwrap());
-        finish_interrupted_move(&from, &to, &[legacy]).unwrap();
+        finish_interrupted_move(&from, &to, "dep_1", &[legacy]).unwrap();
         assert!(from.join("operator.db").exists());
         // The old service is gone: the rest moves, the key already there stays.
         std::fs::write(from.join("encryption-key"), "stale").unwrap();
-        finish_interrupted_move(&from, &to, &[]).unwrap();
+        finish_interrupted_move(&from, &to, "dep_1", &[]).unwrap();
         for f in ["operator.db", "sync-token"] {
             assert!(to.join(f).exists() && !from.join(f).exists());
         }
@@ -1886,6 +1906,22 @@ mod tests {
             "k"
         );
         // A rerun with nothing left does nothing.
-        finish_interrupted_move(&from, &to, &[]).unwrap();
+        finish_interrupted_move(&from, &to, "dep_1", &[]).unwrap();
+    }
+
+    #[test]
+    fn a_fresh_deployment_does_not_take_stray_legacy_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("root");
+        let to = from.join("acme-b");
+        std::fs::create_dir_all(&from).unwrap();
+        for f in ["operator.db", "encryption-key", "sync-token"] {
+            std::fs::write(from.join(f), "other").unwrap();
+        }
+        finish_interrupted_move(&from, &to, "dep_2", &[]).unwrap();
+        for f in ["operator.db", "encryption-key", "sync-token"] {
+            assert!(from.join(f).exists());
+            assert!(!to.join(f).exists());
+        }
     }
 }
