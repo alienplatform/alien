@@ -14,6 +14,8 @@ Application code is identical across platforms — the same `storage.put(key, da
 
 Used by `alien dev` for local development, and deployable to any machine via `alien-deploy deploy --platform local`.
 
+Before it starts a native process, Local checks that the program's header matches the host OS and architecture. This refuses x86_64-only Mac binaries under Rosetta, and foreign-architecture ELF binaries that would run through qemu-binfmt.
+
 ## Docker endpoint selection
 
 Local container and sandbox API clients read `DOCKER_CONFIG` (or the home

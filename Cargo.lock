@@ -842,6 +842,7 @@ dependencies = [
  "jsonschema",
  "libc",
  "oci-client",
+ "plist",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

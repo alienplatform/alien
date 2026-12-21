@@ -443,9 +443,16 @@ pub(super) async fn run(
         .or_else(|| config.and_then(|config| config.platform.as_deref()))
         .is_some_and(|platform| platform != "machines")
     {
-        return Err(invalid_target(
-            "Explicit setup targeting currently requires --platform machines.",
-        ));
+        let local = args
+            .platform
+            .as_deref()
+            .or_else(|| config.and_then(|config| config.platform.as_deref()))
+            == Some("local");
+        return Err(invalid_target(if local {
+            "A Local deployment has no separate setup update. Re-run the deploy command (with sudo) to apply it."
+        } else {
+            "Explicit setup targeting currently requires --platform machines."
+        }));
     }
     if args.base_platform.is_some()
         || config.is_some_and(|config| config.base_platform.is_some())

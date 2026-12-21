@@ -2107,46 +2107,45 @@ async fn push_resource_images(
     }));
 
     // Lambda Workers and MicroVM sandboxes require one ARM64 image. Local
-    // Workers/Daemons execute host binaries;
-    // other container runtimes can consume Linux multi-architecture indexes.
-    let selected_tarballs =
-        if *platform == Platform::Aws && matches!(resource_type, "worker" | "sandbox") {
-            let target = BinaryTarget::LinuxArm64;
-            let archive = oci_files
-                .iter()
-                .find(|path| oci_tarball_target(path) == Some(target))
-                .ok_or_else(|| {
-                    AlienError::new(ErrorData::InvalidResourceConfig {
-                        resource_id: resource_name.to_string(),
-                        reason: format!(
-                            "AWS {resource_type} resources require a Linux ARM64 OCI archive"
-                        ),
-                    })
-                })?;
-            if resource_type == "worker" {
-                lambda_image::validate(archive, resource_name)?;
-            } else {
-                lambda_image::validate_sandbox(archive, resource_name)?;
-            }
-            vec![(target, archive.clone())]
-        } else if *platform == Platform::Local && matches!(resource_type, "worker" | "daemon") {
-            let host = BinaryTarget::current_os();
-            let archive = oci_files
-                .iter()
-                .find(|path| oci_tarball_target(path) == Some(host))
-                .ok_or_else(|| {
-                    AlienError::new(ErrorData::InvalidResourceConfig {
-                        resource_id: resource_name.to_string(),
-                        reason: format!(
-                            "No OCI archive for local host target '{}'",
-                            host.runtime_platform_id()
-                        ),
-                    })
-                })?;
-            vec![(host, archive.clone())]
+    // Workers/Daemons execute host binaries, so they get every built target (Linux and
+    // macOS) in one index; other container runtimes consume Linux multi-architecture indexes.
+    let selected_tarballs = if *platform == Platform::Aws
+        && matches!(resource_type, "worker" | "sandbox")
+    {
+        let target = BinaryTarget::LinuxArm64;
+        let archive = oci_files
+            .iter()
+            .find(|path| oci_tarball_target(path) == Some(target))
+            .ok_or_else(|| {
+                AlienError::new(ErrorData::InvalidResourceConfig {
+                    resource_id: resource_name.to_string(),
+                    reason: format!(
+                        "AWS {resource_type} resources require a Linux ARM64 OCI archive"
+                    ),
+                })
+            })?;
+        if resource_type == "worker" {
+            lambda_image::validate(archive, resource_name)?;
         } else {
-            select_linux_tarballs(&oci_files)
-        };
+            lambda_image::validate_sandbox(archive, resource_name)?;
+        }
+        vec![(target, archive.clone())]
+    } else if *platform == Platform::Local && matches!(resource_type, "worker" | "daemon") {
+        // One release serves every host it was built for: push each target and let the
+        // operator pick its own platform from the index.
+        let archives = select_all_target_tarballs(&oci_files);
+        if archives.is_empty() {
+            return Err(AlienError::new(ErrorData::InvalidResourceConfig {
+                resource_id: resource_name.to_string(),
+                reason: format!(
+                    "No OCI archive was built for local {resource_type} resource '{resource_name}'"
+                ),
+            }));
+        }
+        archives
+    } else {
+        select_linux_tarballs(&oci_files)
+    };
 
     // No linux image (unusual) — push whatever tarballs are present.
     if selected_tarballs.is_empty() {
@@ -2472,6 +2471,18 @@ fn select_linux_tarballs(oci_files: &[PathBuf]) -> Vec<(BinaryTarget, PathBuf)> 
         .iter()
         .filter_map(|path| oci_tarball_target(path).map(|target| (target, path.clone())))
         .filter(|(target, _)| target.oci_os() == "linux")
+        .collect();
+    out.sort_by_key(|(target, _)| target.runtime_platform_id());
+    out
+}
+
+/// Every built target's tarball (any OS), sorted for deterministic ordering. A Local
+/// Worker or Daemon runs a host binary, so each host the release was built for gets
+/// its own entry in the pushed index.
+fn select_all_target_tarballs(oci_files: &[PathBuf]) -> Vec<(BinaryTarget, PathBuf)> {
+    let mut out: Vec<(BinaryTarget, PathBuf)> = oci_files
+        .iter()
+        .filter_map(|path| oci_tarball_target(path).map(|target| (target, path.clone())))
         .collect();
     out.sort_by_key(|(target, _)| target.runtime_platform_id());
     out
@@ -5688,6 +5699,129 @@ mod tests {
         assert_eq!(
             selected.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
             vec![BinaryTarget::LinuxArm64, BinaryTarget::LinuxX64], // sorted by runtime id: linux-aarch64 < linux-x64
+        );
+    }
+
+    #[test]
+    fn local_push_selects_every_built_target_sorted() {
+        let files = vec![
+            PathBuf::from("/b/windows-x64.oci.tar"),
+            PathBuf::from("/b/linux-x64.oci.tar"),
+            PathBuf::from("/b/stack.json"),
+            PathBuf::from("/b/darwin-aarch64.oci.tar"),
+        ];
+        let selected = select_all_target_tarballs(&files);
+        assert_eq!(
+            selected.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            vec![
+                BinaryTarget::DarwinArm64,
+                BinaryTarget::LinuxX64,
+                BinaryTarget::WindowsX64
+            ],
+        );
+    }
+
+    /// A local Daemon built for two hosts is pushed as one index holding both, so a Mac and a
+    /// Linux machine can run the same release. Runs against an in-process registry.
+    #[tokio::test]
+    async fn two_target_local_push_creates_an_index_with_both_platforms() {
+        use dockdash::{Arch, Image, Layer};
+
+        // The same registry the manager embeds for Local deployments (with a storage root).
+        let registry_dir = tempfile::tempdir().unwrap();
+        let registry = container_registry::ContainerRegistry::builder()
+            .storage(registry_dir.path())
+            .build_for_testing()
+            .run_in_background();
+        let host = format!("localhost:{}", registry.bound_addr().port());
+        let build_dir = tempfile::tempdir().unwrap();
+        for (file, os, arch) in [
+            ("linux-x64.oci.tar", "linux", Arch::Amd64),
+            ("darwin-aarch64.oci.tar", "darwin", Arch::ARM64),
+        ] {
+            let layer = Layer::builder()
+                .unwrap()
+                .data_with_owner(
+                    "/app/agent",
+                    format!("{os}-{arch:?}").as_bytes(),
+                    0o755,
+                    0,
+                    0,
+                )
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            Image::builder()
+                .platform(os, &arch)
+                .entrypoint(vec!["/app/agent".to_string()])
+                .layer(layer)
+                .output_to(build_dir.path().join(file))
+                .build()
+                .await
+                .expect("image builds");
+        }
+
+        let daemon = Daemon::new("agent".to_string())
+            .code(DaemonCode::Image {
+                image: build_dir.path().to_string_lossy().into_owned(),
+            })
+            .permissions("default".to_string())
+            .build();
+        let stack = Stack::new("local-two-targets".to_string())
+            .add(daemon, alien_core::ResourceLifecycle::Live)
+            .build();
+        let push_settings = PushSettings {
+            repository: format!("{host}/alien/local-index-test"),
+            destination_label: None,
+            options: dockdash::test_utils::test_push_options(),
+        };
+
+        let pushed = push_stack(stack, Platform::Local, &push_settings)
+            .await
+            .expect("push should succeed");
+        let image_uri = pushed
+            .resources()
+            .filter_map(|(_, entry)| entry.config.downcast_ref::<Daemon>())
+            .find_map(|d| match &d.code {
+                DaemonCode::Image { image } => Some(image.clone()),
+                _ => None,
+            })
+            .expect("daemon carries a pushed image URI");
+
+        let client = OciClient::new(OciClientConfig {
+            protocol: dockdash::ClientProtocol::Http,
+            ..Default::default()
+        });
+        let reference = Reference::try_from(image_uri.as_str()).unwrap();
+        let (bytes, _) = client
+            .pull_manifest_raw(
+                &reference,
+                &dockdash::RegistryAuth::Anonymous,
+                &[
+                    OCI_IMAGE_INDEX_MEDIA_TYPE,
+                    "application/vnd.docker.distribution.manifest.list.v2+json",
+                ],
+            )
+            .await
+            .expect("the pushed tag is an index");
+        let index: OciImageIndex = serde_json::from_slice(&bytes).expect("an image index");
+        let mut platforms: Vec<(String, String)> = index
+            .manifests
+            .iter()
+            .filter_map(|m| {
+                m.platform
+                    .as_ref()
+                    .map(|p| (p.os.clone(), p.architecture.clone()))
+            })
+            .collect();
+        platforms.sort();
+        assert_eq!(
+            platforms,
+            vec![
+                ("darwin".to_string(), "arm64".to_string()),
+                ("linux".to_string(), "amd64".to_string()),
+            ]
         );
     }
 
