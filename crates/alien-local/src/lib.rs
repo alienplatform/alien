@@ -86,7 +86,7 @@ pub use container_manager::{
     BindMount, ContainerConfig, ContainerInfo, ContainerMetadata, LocalContainerManager,
     LocalPublicEndpoint, LocalRuntimeStatus,
 };
-pub use daemon_supervisor::DaemonLaunchOptions;
+pub use daemon_supervisor::{DaemonExit, DaemonLaunchOptions};
 pub use docker_network::{start_docker_bridge_proxy, start_docker_bridge_proxy_with_shutdown};
 pub use error::{ErrorData, Result};
 pub use kv_manager::LocalKvManager;

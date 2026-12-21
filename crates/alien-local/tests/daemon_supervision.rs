@@ -397,3 +397,94 @@ async fn exports_external_producer_through_daemon_supervision() {
     manager.stop_daemon("example").await.unwrap();
     assert!(!manager.is_daemon_running("example").await);
 }
+
+/// Seeds a daemon whose entrypoint is `/bin/sh -c <body>`.
+fn seed_shell_daemon(state_dir: &Path, daemon_id: &str, body: &str) {
+    let daemon_dir = state_dir.join("daemons").join(daemon_id);
+    std::fs::create_dir_all(&daemon_dir).unwrap();
+    let metadata = serde_json::json!({
+        "worker_id": daemon_id,
+        "extracted_path": daemon_dir.to_str().unwrap(),
+        "env_vars": {},
+        "runtime_command": ["/bin/sh", "-c", body],
+        "working_dir": null,
+        "transport_port": null,
+        "runtime_only_binding_names": [],
+    });
+    std::fs::write(
+        daemon_dir.join("metadata.json"),
+        serde_json::to_string_pretty(&metadata).unwrap(),
+    )
+    .unwrap();
+}
+
+/// A process that dies right after launch is not "started": the start fails with its exit code
+/// and the last stderr lines, instead of reporting success and looping silently afterwards.
+#[tokio::test]
+async fn a_daemon_that_dies_at_startup_fails_the_start_with_its_stderr() {
+    let temp = TempDir::new().unwrap();
+    let state_dir = temp.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let provider = LocalBindingsProvider::new(&state_dir).unwrap();
+    let manager = provider.worker_manager();
+    settle_initial_recovery().await;
+
+    seed_shell_daemon(
+        &state_dir,
+        "crasher",
+        "echo 'missing CONFIG_URL' >&2; exit 3",
+    );
+
+    let error = manager
+        .start_daemon("crasher", HashMap::new(), Default::default())
+        .await
+        .expect_err("a daemon that exits during startup must fail the start");
+    let text = format!("{error:?}");
+    assert!(text.contains("exited with code 3"), "{text}");
+    assert!(text.contains("missing CONFIG_URL"), "{text}");
+    assert!(!manager.is_daemon_running("crasher").await);
+}
+
+/// A daemon that ran past startup and then died leaves its exit (code, run time, stderr tail)
+/// for its controller, once, so the controller can count quick exits and name the cause.
+#[tokio::test]
+async fn a_crashed_daemon_leaves_its_exit_for_the_controller() {
+    let temp = TempDir::new().unwrap();
+    let state_dir = temp.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let provider = LocalBindingsProvider::new(&state_dir).unwrap();
+    let manager = provider.worker_manager();
+    settle_initial_recovery().await;
+
+    seed_shell_daemon(
+        &state_dir,
+        "late-crasher",
+        "sleep 2; echo 'lost the database' >&2; exit 7",
+    );
+    manager
+        .start_daemon("late-crasher", HashMap::new(), Default::default())
+        .await
+        .expect("a daemon alive after the startup check has started");
+    assert!(manager.is_daemon_running("late-crasher").await);
+
+    // The reaper runs every 5 seconds.
+    let mut exit = None;
+    for _ in 0..40 {
+        exit = manager.take_daemon_exit("late-crasher").await;
+        if exit.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let exit = exit.expect("the reaper records how the daemon ended");
+    assert!(
+        exit.reason.contains("exited with code 7"),
+        "{}",
+        exit.reason
+    );
+    assert_eq!(exit.stderr_tail, vec!["lost the database".to_string()]);
+    assert!(exit.ran_for < Duration::from_secs(30));
+    assert!(!manager.is_daemon_running("late-crasher").await);
+    // Read once.
+    assert!(manager.take_daemon_exit("late-crasher").await.is_none());
+}

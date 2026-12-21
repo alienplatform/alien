@@ -31,14 +31,44 @@ pub(crate) struct DaemonRuntime {
     /// OS process id of the supervised app process (for heartbeats / process-tree checks).
     pub(crate) pid: Option<u32>,
     /// When the daemon was started (used for monitoring)
-    #[allow(dead_code)]
-    started_at: chrono::DateTime<chrono::Utc>,
+    pub(crate) started_at: chrono::DateTime<chrono::Utc>,
+    /// The last lines the process wrote to stderr, kept to explain a crash.
+    pub(crate) stderr_tail: StderrTail,
     /// This daemon's own OTLP log exporter, if configured. Owned per-daemon (not the
     /// process-global provider) so each daemon keeps its own endpoint/service identity and its
     /// own flush lifecycle. Held here to keep the provider alive for the daemon's lifetime.
     #[allow(dead_code)]
     otlp_logger: Option<Arc<OwnedOtlpLogger>>,
 }
+
+/// The last stderr lines of a daemon process.
+pub(crate) type StderrTail = Arc<std::sync::Mutex<std::collections::VecDeque<String>>>;
+const STDERR_TAIL_LINES: usize = 20;
+
+pub(crate) fn stderr_lines(tail: &StderrTail) -> Vec<String> {
+    tail.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .cloned()
+        .collect()
+}
+
+/// How a daemon process ended, for the controller that decides whether to
+/// relaunch it again.
+#[derive(Debug, Clone)]
+pub struct DaemonExit {
+    /// `Daemon process exited with code 1`, or that it exited cleanly.
+    pub reason: String,
+    /// How long the process ran.
+    pub ran_for: std::time::Duration,
+    /// The last lines it wrote to stderr.
+    pub stderr_tail: Vec<String>,
+}
+
+/// A process that is still running after this long counts as started. Shorter
+/// than a typical crash-on-boot (missing config, bad flag) but long enough
+/// that the exit below is seen by the start instead of by the next health check.
+const STARTUP_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Launch-time options for a supervised daemon, beyond its resolved env.
 ///
@@ -220,16 +250,18 @@ impl LocalWorkerManager {
         if let Some(stdout) = child.stdout.take() {
             let logger = otlp_logger.clone();
             let daemon_id = id.to_string();
-            tokio::spawn(
-                async move { stream_daemon_output(stdout, true, logger, daemon_id).await },
-            );
+            tokio::spawn(async move {
+                stream_daemon_output(stdout, true, logger, daemon_id, None).await
+            });
         }
+        let stderr_tail: StderrTail = Arc::default();
         if let Some(stderr) = child.stderr.take() {
             let logger = otlp_logger.clone();
             let daemon_id = id.to_string();
-            tokio::spawn(
-                async move { stream_daemon_output(stderr, false, logger, daemon_id).await },
-            );
+            let tail = stderr_tail.clone();
+            tokio::spawn(async move {
+                stream_daemon_output(stderr, false, logger, daemon_id, Some(tail)).await
+            });
         }
 
         let supervised_id = id.to_string();
@@ -250,26 +282,30 @@ impl LocalWorkerManager {
             .await
         });
 
-        // Give an immediately-failing process a chance to surface its exit before we report success.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // A process that dies right away (bad flag, missing config, wrong binary) is not
+        // started: report its exit, with what it wrote to stderr, instead of reporting success
+        // and leaving the controller to find a dead process later.
+        tokio::time::sleep(STARTUP_GRACE).await;
         if runtime_task.is_finished() {
-            match runtime_task.await {
-                Ok(Ok(())) => {
-                    return Err(AlienError::new(ErrorData::Other {
-                        message: format!("Daemon '{}' process exited during startup", id),
-                    }));
-                }
-                Ok(Err(e)) => {
-                    return Err(e.context(ErrorData::Other {
-                        message: format!("Daemon '{}' process failed during startup", id),
-                    }));
-                }
-                Err(e) => {
-                    return Err(AlienError::new(ErrorData::Other {
-                        message: format!("Daemon supervision task for '{}' panicked: {}", id, e),
-                    }));
-                }
-            }
+            // Let the stderr reader drain what the process wrote before it died.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let tail = stderr_lines(&stderr_tail);
+            let detail = if tail.is_empty() {
+                String::new()
+            } else {
+                format!("; last stderr lines: {}", tail.join(" | "))
+            };
+            return match runtime_task.await {
+                Ok(Ok(())) => Err(AlienError::new(ErrorData::Other {
+                    message: format!("Daemon '{}' process exited during startup{}", id, detail),
+                })),
+                Ok(Err(e)) => Err(e.context(ErrorData::Other {
+                    message: format!("Daemon '{}' process failed during startup{}", id, detail),
+                })),
+                Err(e) => Err(AlienError::new(ErrorData::Other {
+                    message: format!("Daemon supervision task for '{}' panicked: {}", id, e),
+                })),
+            };
         }
 
         daemons_guard.insert(
@@ -279,6 +315,7 @@ impl LocalWorkerManager {
                 shutdown_tx,
                 pid,
                 started_at: chrono::Utc::now(),
+                stderr_tail,
                 otlp_logger,
             },
         );
@@ -351,7 +388,11 @@ fn spawn_daemon_child(
 
     // A binary built for another OS or CPU would fail at spawn with an opaque
     // error (macOS even retries an ELF as a shell script on ENOEXEC).
-    crate::worker_manager::check_program_matches_host("daemon", id, std::path::Path::new(&program))?;
+    crate::worker_manager::check_program_matches_host(
+        "daemon",
+        id,
+        std::path::Path::new(&program),
+    )?;
 
     let mut cmd = Command::new(&program);
     if command.len() > 1 {
@@ -388,6 +429,7 @@ async fn stream_daemon_output(
     is_stdout: bool,
     otlp_logger: Option<Arc<OwnedOtlpLogger>>,
     daemon_id: String,
+    tail: Option<StderrTail>,
 ) {
     let stream_name = if is_stdout { "stdout" } else { "stderr" };
     let mut lines = BufReader::new(output).lines();
@@ -399,6 +441,13 @@ async fn stream_daemon_output(
                     println!("{}", line);
                 } else {
                     eprintln!("{}", line);
+                }
+                if let Some(tail) = &tail {
+                    let mut lines = tail.lock().unwrap_or_else(|e| e.into_inner());
+                    if lines.len() >= STDERR_TAIL_LINES {
+                        lines.pop_front();
+                    }
+                    lines.push_back(line.clone());
                 }
                 if let Some(logger) = &otlp_logger {
                     let timestamp_nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);

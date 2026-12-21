@@ -1,4 +1,4 @@
-use crate::daemon_supervisor::{log_exporter_from_env, DaemonRuntime};
+use crate::daemon_supervisor::{log_exporter_from_env, DaemonExit, DaemonRuntime};
 use crate::error::{ErrorData, Result};
 use alien_error::{AlienError, Context, ContextError as _, IntoAlienError};
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,8 @@ pub struct LocalWorkerManager {
     lifecycle_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Map of daemon ID to runtime state (ephemeral)
     pub(crate) daemons: Arc<Mutex<HashMap<String, DaemonRuntime>>>,
+    /// How each daemon's last process ended; read once by its controller.
+    daemon_exits: Arc<Mutex<HashMap<String, DaemonExit>>>,
     /// Bindings provider for worker runtimes
     pub(crate) bindings_provider: Arc<dyn alien_bindings::BindingsProviderApi>,
 }
@@ -146,11 +148,13 @@ impl LocalWorkerManager {
     ) -> (Self, Option<tokio::task::JoinHandle<()>>) {
         let workers = Arc::new(Mutex::new(HashMap::new()));
         let daemons = Arc::new(Mutex::new(HashMap::new()));
+        let daemon_exits = Arc::new(Mutex::new(HashMap::new()));
 
         // Reap completed Daemons; controllers own resource recovery.
         let daemons_clone = daemons.clone();
+        let exits_clone = daemon_exits.clone();
         let background_task = tokio::spawn(async move {
-            Self::reap_daemons_loop(daemons_clone, shutdown_rx).await;
+            Self::reap_daemons_loop(daemons_clone, exits_clone, shutdown_rx).await;
         });
 
         let manager = Self {
@@ -158,6 +162,7 @@ impl LocalWorkerManager {
             workers,
             lifecycle_locks: Mutex::new(HashMap::new()),
             daemons,
+            daemon_exits,
             bindings_provider,
         };
 
@@ -167,6 +172,7 @@ impl LocalWorkerManager {
     /// Reap completed Daemons while controllers rebuild their desired environment.
     async fn reap_daemons_loop(
         daemons: Arc<Mutex<HashMap<String, DaemonRuntime>>>,
+        exits: Arc<Mutex<HashMap<String, DaemonExit>>>,
         mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
     ) {
         // Controllers restore Workers and their triggers together from the desired configuration.
@@ -189,7 +195,7 @@ impl LocalWorkerManager {
                     break;
                 }
                 _ = interval.tick() => {
-                    if let Err(e) = Self::reap_finished_daemons(&daemons).await {
+                    if let Err(e) = Self::reap_finished_daemons(&daemons, &exits).await {
                         warn!("Daemon reap failed: {:?}", e);
                     }
                 }
@@ -200,6 +206,7 @@ impl LocalWorkerManager {
     /// Reap finished daemons; their controllers rebuild the launch environment.
     async fn reap_finished_daemons(
         daemons: &Arc<Mutex<HashMap<String, DaemonRuntime>>>,
+        exits: &Arc<Mutex<HashMap<String, DaemonExit>>>,
     ) -> Result<()> {
         let daemon_ids: Vec<String> = {
             let daemons_guard = daemons.lock().await;
@@ -216,17 +223,31 @@ impl LocalWorkerManager {
             }
             let mut runtime = daemons_mut.remove(&daemon_id).unwrap();
             drop(daemons_mut);
-            match (&mut runtime.task_handle).await {
+            let reason = match (&mut runtime.task_handle).await {
                 Ok(Ok(())) => {
                     warn!(daemon_id = %daemon_id, "Daemon exited cleanly but unexpectedly; the controller will relaunch it");
+                    "Daemon process exited cleanly but unexpectedly".to_string()
                 }
                 Ok(Err(e)) => {
                     warn!(daemon_id = %daemon_id, error = ?e, "Daemon crashed; the controller will relaunch it");
+                    e.message.clone()
                 }
                 Err(e) => {
                     warn!(daemon_id = %daemon_id, error = ?e, "Daemon task panicked; the controller will relaunch it");
+                    format!("Daemon supervision task panicked: {e}")
                 }
-            }
+            };
+            let ran_for = (chrono::Utc::now() - runtime.started_at)
+                .to_std()
+                .unwrap_or_default();
+            exits.lock().await.insert(
+                daemon_id,
+                DaemonExit {
+                    reason,
+                    ran_for,
+                    stderr_tail: crate::daemon_supervisor::stderr_lines(&runtime.stderr_tail),
+                },
+            );
         }
 
         Ok(())
@@ -762,6 +783,8 @@ impl LocalWorkerManager {
 
     /// Stops a daemon runtime (keeps extracted image directory and metadata for recovery).
     pub async fn stop_daemon(&self, id: &str) -> Result<()> {
+        // A deliberate stop is not a crash for the controller to count.
+        self.daemon_exits.lock().await.remove(id);
         // Remove under the lock, then drain OUTSIDE it: the graceful stop can
         // take up to the daemon's stop grace period (30s default), and other
         // daemons' health checks, the crash monitor, and concurrent starts
@@ -917,6 +940,12 @@ impl LocalWorkerManager {
     pub async fn is_daemon_running(&self, id: &str) -> bool {
         let daemons = self.daemons.lock().await;
         daemons.contains_key(id)
+    }
+
+    /// How the daemon's last process ended, once. `None` when it was not seen
+    /// ending (a manager restart, a deliberate stop).
+    pub async fn take_daemon_exit(&self, id: &str) -> Option<DaemonExit> {
+        self.daemon_exits.lock().await.remove(id)
     }
 
     /// Returns the OS process id of a running daemon's app process, if known.
@@ -1531,7 +1560,14 @@ mod tests {
         )
         .is_ok());
         // A program resolved from PATH (not in the image) is left to the spawn.
-        assert!(verify_entrypoint_matches_host("worker", "w", dir.path(), None, &["bun".to_string()]).is_ok());
+        assert!(verify_entrypoint_matches_host(
+            "worker",
+            "w",
+            dir.path(),
+            None,
+            &["bun".to_string()]
+        )
+        .is_ok());
         assert!(verify_entrypoint_matches_host("worker", "w", dir.path(), None, &[]).is_ok());
     }
     use super::*;

@@ -96,8 +96,8 @@ pub fn platforms_in_header(header: &[u8]) -> Option<Vec<Platform>> {
     }
     // PE: "MZ", e_lfanew at 0x3c, then "PE\0\0" and the machine.
     if header.starts_with(b"MZ") && header.len() >= 0x40 {
-        let pe = u32::from_le_bytes([header[0x3c], header[0x3d], header[0x3e], header[0x3f]])
-            as usize;
+        let pe =
+            u32::from_le_bytes([header[0x3c], header[0x3d], header[0x3e], header[0x3f]]) as usize;
         let signature = header.get(pe..pe + 6)?;
         if &signature[..4] != b"PE\0\0" {
             return None;
@@ -178,7 +178,10 @@ mod tests {
     fn headers_name_their_platform() {
         assert_eq!(platforms_in_header(&elf(0xb7)), Some(vec![LINUX_ARM64]));
         assert_eq!(platforms_in_header(&elf(0x3e)), Some(vec![LINUX_X64]));
-        assert_eq!(platforms_in_header(&macho(0x0100_000c)), Some(vec![DARWIN_ARM64]));
+        assert_eq!(
+            platforms_in_header(&macho(0x0100_000c)),
+            Some(vec![DARWIN_ARM64])
+        );
         assert_eq!(
             platforms_in_header(&pe(0x8664)),
             Some(vec![Platform::new(Os::Windows, Cpu::X64)])
@@ -209,10 +212,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agent");
         std::fs::write(&path, elf(0xb7)).unwrap();
-        assert_eq!(check_runs_on(&path, DARWIN_ARM64), Err("linux/arm64".to_string()));
+        assert_eq!(
+            check_runs_on(&path, DARWIN_ARM64),
+            Err("linux/arm64".to_string())
+        );
         assert_eq!(check_runs_on(&path, LINUX_ARM64), Ok(()));
         // Wrong CPU, same OS.
-        assert_eq!(check_runs_on(&path, LINUX_X64), Err("linux/arm64".to_string()));
+        assert_eq!(
+            check_runs_on(&path, LINUX_X64),
+            Err("linux/arm64".to_string())
+        );
     }
 
     #[test]
@@ -221,6 +230,9 @@ mod tests {
         let script = dir.path().join("run.sh");
         std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
         assert_eq!(check_runs_on(&script, DARWIN_ARM64), Ok(()));
-        assert_eq!(check_runs_on(&dir.path().join("missing"), DARWIN_ARM64), Ok(()));
+        assert_eq!(
+            check_runs_on(&dir.path().join("missing"), DARWIN_ARM64),
+            Ok(())
+        );
     }
 }
