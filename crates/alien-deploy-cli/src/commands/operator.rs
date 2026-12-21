@@ -377,11 +377,7 @@ fn status() -> Result<()> {
 
     // Try to query by starting — if already running this errors.
     // service-manager doesn't have a status() method, so we check the data dir.
-    let data_dir = if cfg!(windows) {
-        PathBuf::from(r"C:\ProgramData\operator")
-    } else {
-        PathBuf::from("/var/lib/operator")
-    };
+    let data_dir = PathBuf::from(default_service_data_dir());
 
     let lock_path = data_dir.join("operator.lock");
 
