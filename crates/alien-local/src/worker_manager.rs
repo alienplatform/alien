@@ -1235,7 +1235,8 @@ impl LocalWorkerManager {
                 "Pulling OCI image from remote registry"
             );
 
-            let current_target = alien_core::BinaryTarget::current_os();
+            let current_target = alien_core::BinaryTarget::try_current_os()
+                .map_err(|message| AlienError::new(ErrorData::Other { message }))?;
 
             // Use HTTP for localhost registries (embedded local registry, dev mode).
             let protocol =
@@ -1386,7 +1387,8 @@ fn select_host_tarball(tarball_files: &[PathBuf]) -> Result<&PathBuf> {
     if tarball_files.len() == 1 {
         return Ok(&tarball_files[0]);
     }
-    let host = alien_core::BinaryTarget::current_os();
+    let host = alien_core::BinaryTarget::try_current_os()
+        .map_err(|message| AlienError::new(ErrorData::Other { message }))?;
     let host_tarball = format!("{}.oci.tar", host.runtime_platform_id());
     tarball_files
         .iter()

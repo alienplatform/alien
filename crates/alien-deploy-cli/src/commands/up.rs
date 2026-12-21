@@ -1333,7 +1333,11 @@ users:
                 .replace("{b}", b)
                 .replace("{ktoken}", &token)
         };
-        std::fs::write(&path, render("ctx-a", &first.base_url(), &second.base_url())).unwrap();
+        std::fs::write(
+            &path,
+            render("ctx-a", &first.base_url(), &second.base_url()),
+        )
+        .unwrap();
         server
             .mock_async(|when, then| {
                 when.method(httpmock::Method::GET)
@@ -1498,7 +1502,10 @@ users:
         run.result
             .as_ref()
             .expect("the run reaches the listing guard");
-        assert_eq!(run.second, 0, "the listing went to the rewritten-to cluster");
+        assert_eq!(
+            run.second, 0,
+            "the listing went to the rewritten-to cluster"
+        );
         assert_eq!(run.first_after_acquire, 0);
     }
 
@@ -4543,15 +4550,103 @@ machines = 1
         );
     }
 
+    fn config_with_operator_url(url: String) -> DeployCliConfig {
+        DeployCliConfig {
+            token: None,
+            deployment_group_id: None,
+            default_platform: None,
+            api_base_url: None,
+            agent_binary_url: Some(url),
+            machine_bundle_url: None,
+            install_script_url: None,
+            setup_revision: None,
+            token_env_var: None,
+            name: Some("acme-deploy".into()),
+            display_name: None,
+            label_domain: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn embedded_operator_download_is_checked_against_the_sha_in_its_url() {
+        let server = MockServer::start_async().await;
+        let good = b"operator build".to_vec();
+        let sha = crate::commands::operator_store::sha256_hex(&good);
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path(format!("/agents/{sha}/linux-x64/alien-agent"));
+                then.status(200).body("something else");
+            })
+            .await;
+        let config = config_with_operator_url(format!(
+            "{}/agents/{sha}/linux-x64/alien-agent",
+            server.base_url()
+        ));
+        let store = tempfile::tempdir().unwrap();
+        let error = resolve_operator_binary(Some(&config), store.path())
+            .await
+            .expect_err("a body that is not the named sha must be refused");
+        assert!(error.to_string().contains("does not match its checksum"));
+        assert!(!store.path().join("bin").exists(), "nothing is stored");
+    }
+
+    #[tokio::test]
+    async fn embedded_operator_download_is_stored_once_and_reused() {
+        let server = MockServer::start_async().await;
+        let body = b"operator build".to_vec();
+        let sha = crate::commands::operator_store::sha256_hex(&body);
+        let mock = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path(format!("/agents/{sha}/linux-x64/alien-agent"));
+                then.status(200).body(body.clone());
+            })
+            .await;
+        let config = config_with_operator_url(format!(
+            "{}/agents/{sha}/linux-x64/alien-agent",
+            server.base_url()
+        ));
+        let store = tempfile::tempdir().unwrap();
+        match resolve_operator_binary(Some(&config), store.path())
+            .await
+            .unwrap()
+        {
+            ResolvedOperator::Verified { sha256, bytes } => {
+                assert_eq!(sha256, sha);
+                assert_eq!(bytes, body);
+                crate::commands::operator_store::store_binary(store.path(), &sha256, &bytes)
+                    .unwrap();
+            }
+            other => panic!("expected a download, got {other:?}"),
+        }
+        // The second run finds the stored, intact copy and does not download.
+        match resolve_operator_binary(Some(&config), store.path())
+            .await
+            .unwrap()
+        {
+            ResolvedOperator::Local(path) => assert_eq!(
+                path,
+                crate::commands::operator_store::versioned_binary_path(store.path(), &sha)
+            ),
+            other => panic!("expected the stored copy, got {other:?}"),
+        }
+        mock.assert_hits_async(1).await;
+    }
+
     #[test]
     fn local_tracking_uses_service_data_dir_by_default() {
         let args = UpArgs::parse_from(["alien-deploy", "--platform", "local"]);
-        let local = local_tracking_metadata(&args, Platform::Local)
+        let local = local_tracking_metadata(&args, Platform::Local, None, "Prod East")
             .expect("local deployments should be tracked with local metadata");
 
+        // One data directory per CLI and deployment under the service root.
         assert_eq!(
             local.data_dir,
-            crate::commands::operator::default_service_data_dir()
+            format!(
+                "{}/alien-deploy-prod-east",
+                crate::commands::operator::default_service_data_dir()
+            )
         );
         assert!(local.service_managed);
     }
@@ -4566,7 +4661,7 @@ machines = 1
             "--data-dir",
             "/tmp/alien-foreground-state",
         ]);
-        let local = local_tracking_metadata(&args, Platform::Local)
+        let local = local_tracking_metadata(&args, Platform::Local, None, "prod")
             .expect("local deployments should be tracked with local metadata");
 
         assert_eq!(local.data_dir, "/tmp/alien-foreground-state");
@@ -4722,6 +4817,8 @@ platform = "{platform}"
                 &base_url,
                 "--token",
                 "test-capabilities-token",
+                // A Local service install needs root; the test runs unprivileged.
+                "--foreground",
             ]);
             let error = up_command(args, None)
                 .await
@@ -6184,6 +6281,13 @@ async fn up_command_with(
             message: e,
         })
     })?;
+    if platform == Platform::Local {
+        // Fail before anything is created on the manager or downloaded.
+        super::operator::check_local_host_supported()?;
+        if !args.foreground && !args.setup_update {
+            super::operator::require_root_for_service()?;
+        }
+    }
     if platform == Platform::Kubernetes {
         // A rerun without --namespace/--release keeps the install's own location.
         if let Some(saved) = DeploymentTracker::new()?
@@ -6401,7 +6505,7 @@ async fn up_command_with(
     // Use deployment-scoped token if the manager returned one, otherwise keep the original.
     let effective_token = init.deployment_token.unwrap_or_else(|| token.clone());
     let client = create_manager_client(&effective_token, &manager_url)?;
-    let local_tracking = local_tracking_metadata(&args, platform);
+    let local_tracking = local_tracking_metadata(&args, platform, embedded_config, &name);
 
     // Track the deployment locally
     let mut tracker = DeploymentTracker::new()?;
@@ -6784,6 +6888,11 @@ async fn up_command_with(
                 public_endpoints.as_ref(),
             )
             .await?;
+            if platform == Platform::Local && !args.foreground {
+                report_pull_activation(&client, &deployment_id, &name, cli_name(embedded_config))
+                    .await;
+                return Ok(());
+            }
         }
         DeploymentModel::Push => match platform {
             Platform::Machines => {
@@ -6861,6 +6970,38 @@ async fn up_command_with(
     output::success(&format!("Deployment '{}' is active.", name));
 
     Ok(())
+}
+
+/// After the operator is installed, say what the manager says. The deployment
+/// is active only once the operator applied its first release, which may take
+/// longer than this wait.
+async fn report_pull_activation(client: &ServerClient, deployment_id: &str, name: &str, cli: &str) {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+    output::info("Waiting for the operator to report to the manager...");
+    let deadline = std::time::Instant::now() + WAIT;
+    let mut status = String::new();
+    loop {
+        if let Ok(response) = client.get_deployment().id(deployment_id).send().await {
+            status = response.into_inner().status;
+        }
+        if status == "running" || std::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+    eprintln!();
+    if status == "running" {
+        output::success(&format!("Deployment '{name}' is active."));
+    } else {
+        let shown = if status.is_empty() {
+            "unknown"
+        } else {
+            &status
+        };
+        output::success(&format!(
+            "Operator installed and connected. Deployment '{name}' is {shown}; it starts when the operator applies its first release (check: {cli} status --name {name})."
+        ));
+    }
 }
 
 fn validate_deploy_config(
@@ -9123,7 +9264,7 @@ async fn run_pull_model(
             .await
         }
         _ => {
-            let data_dir = local_operator_data_dir(args);
+            let data_dir = local_operator_data_dir(args, embedded_config, deployment_name);
             run_local_pull_model(
                 args,
                 manager_url,
@@ -9147,24 +9288,42 @@ fn default_foreground_data_dir() -> PathBuf {
         .join("operator-data")
 }
 
-fn local_operator_data_dir(args: &UpArgs) -> Option<String> {
-    args.data_dir.clone().or_else(|| {
-        if args.foreground {
-            Some(default_foreground_data_dir().to_string_lossy().to_string())
-        } else {
-            Some(super::operator::default_service_data_dir())
-        }
-    })
+fn local_operator_data_dir(
+    args: &UpArgs,
+    embedded_config: Option<&DeployCliConfig>,
+    deployment_name: &str,
+) -> Option<String> {
+    if args.foreground {
+        return Some(
+            args.data_dir
+                .clone()
+                .unwrap_or_else(|| default_foreground_data_dir().to_string_lossy().to_string()),
+        );
+    }
+    // One service and data directory per CLI and deployment.
+    let layout = super::operator::resolve_layout(
+        Some(cli_name(embedded_config)),
+        Some(deployment_name),
+        args.data_dir.as_deref(),
+    );
+    Some(layout.data_dir.to_string_lossy().to_string())
 }
 
-fn local_tracking_metadata(args: &UpArgs, platform: Platform) -> Option<TrackedLocalDeployment> {
+fn local_tracking_metadata(
+    args: &UpArgs,
+    platform: Platform,
+    embedded_config: Option<&DeployCliConfig>,
+    deployment_name: &str,
+) -> Option<TrackedLocalDeployment> {
     if platform != Platform::Local {
         return None;
     }
 
-    local_operator_data_dir(args).map(|data_dir| TrackedLocalDeployment {
-        data_dir,
-        service_managed: !args.foreground,
+    local_operator_data_dir(args, embedded_config, deployment_name).map(|data_dir| {
+        TrackedLocalDeployment {
+            data_dir,
+            service_managed: !args.foreground,
+        }
     })
 }
 
@@ -9184,12 +9343,17 @@ async fn run_local_pull_model(
         generate_encryption_key_public()
     });
 
-    // Find or download the alien-operator binary
-    let binary_path = find_or_download_operator_binary(embedded_config).await?;
-
-    output::info(&format!("Operator binary: {}", binary_path.display()));
-
     if args.foreground {
+        let store_dir = data_dir
+            .map(PathBuf::from)
+            .unwrap_or_else(default_foreground_data_dir);
+        let binary_path = match resolve_operator_binary(embedded_config, &store_dir).await? {
+            ResolvedOperator::Local(path) => path,
+            ResolvedOperator::Verified { sha256, bytes } => {
+                super::operator_store::store_binary(&store_dir, &sha256, &bytes)?
+            }
+        };
+        output::info(&format!("Operator binary: {}", binary_path.display()));
         return run_operator_foreground(
             &binary_path,
             manager_url,
@@ -9206,32 +9370,43 @@ async fn run_local_pull_model(
         .await;
     }
 
+    // The service needs root; say so before downloading or writing anything.
+    super::operator::require_root_for_service()?;
+
+    let cli = cli_name(embedded_config);
+    let layout =
+        super::operator::resolve_layout(Some(cli), Some(deployment_name), args.data_dir.as_deref());
+
+    let resolved = resolve_operator_binary(embedded_config, &layout.data_dir).await?;
+    let (binary, downloaded_binary) = match resolved {
+        ResolvedOperator::Local(path) => (Some(path), None),
+        ResolvedOperator::Verified { sha256, bytes } => (None, Some((sha256, bytes))),
+    };
+
     output::info("Installing alien-operator as a system service...");
 
     // Delegate to the operator install logic
     let install_args = super::operator::InstallArgs {
-        binary: Some(binary_path),
+        binary,
         sync_url: manager_url.to_string(),
         sync_token: token.to_string(),
         deployment_id: Some(deployment_id.to_string()),
         operator_name: Some(deployment_name.to_string()),
         platform: platform.to_string(),
-        data_dir: data_dir.map(ToOwned::to_owned),
+        data_dir: Some(layout.data_dir.to_string_lossy().to_string()),
         encryption_key: args.encryption_key.clone(),
         public_endpoints: public_endpoints.cloned(),
         enable_local_debug: args.enable_local_debug,
         local_debug_shell_command: args.local_debug_shell_command.clone(),
+        cli_name: Some(cli.to_string()),
+        downloaded_binary,
     };
 
     super::operator::install_service(install_args)?;
 
     output::success("alien-operator installed and running as a system service.");
-    output::info("The operator will sync with the manager and deploy updates automatically.");
-    let command_name = embedded_config
-        .and_then(|config| config.name.as_deref())
-        .unwrap_or("alien-deploy");
     output::info(&format!(
-        "Use '{command_name} operator status' to check the service."
+        "Use '{cli} operator status' to check the service and '{cli} operator logs' to read its log."
     ));
 
     Ok(())
@@ -9898,47 +10073,69 @@ async fn resolve_stable_binary_url(
     ))
 }
 
-/// Find the alien-operator binary locally, or download it from the releases URL.
-async fn find_or_download_operator_binary(
+/// The operator binary to install.
+#[derive(Debug)]
+enum ResolvedOperator {
+    /// A file on disk: the explicit override, a dev lookup, or a stored copy.
+    Local(PathBuf),
+    /// Downloaded bytes with their sha256.
+    Verified { sha256: String, bytes: Vec<u8> },
+}
+
+/// Pick the operator binary.
+///
+/// A CLI that carries `agent_binary_url` uses only that download, checked
+/// against the sha256 in its path; a binary found on PATH or in `./target` never
+/// replaces it. `ALIEN_OPERATOR_BINARY` is an explicit override. The dev
+/// lookups apply only to a CLI without an embedded URL.
+async fn resolve_operator_binary(
     embedded_config: Option<&DeployCliConfig>,
-) -> Result<std::path::PathBuf> {
-    // Try to find it locally first
-    if let Ok(path) = super::operator::which_operator_binary() {
-        return Ok(path);
+    store_dir: &std::path::Path,
+) -> Result<ResolvedOperator> {
+    use super::operator_store::{self as store, OperatorSource};
+
+    let embedded_url = embedded_config.and_then(|config| config.agent_binary_url.as_deref());
+    match store::select_source(super::operator::operator_binary_override()?, embedded_url) {
+        OperatorSource::Override(path) => Ok(ResolvedOperator::Local(path)),
+        OperatorSource::Embedded(url) => {
+            let sha256 = store::sha256_from_url(&url).ok_or_else(|| {
+                AlienError::new(ErrorData::ConfigurationError {
+                    message: format!(
+                        "The operator download URL {url} carries no sha256 to check it against; refusing to install it."
+                    ),
+                })
+            })?;
+            // Already stored and intact: nothing to download.
+            let stored = store::versioned_binary_path(store_dir, &sha256);
+            if std::fs::read(&stored).is_ok_and(|bytes| store::sha256_hex(&bytes) == sha256) {
+                return Ok(ResolvedOperator::Local(stored));
+            }
+            let bytes = download_operator(&url).await?;
+            store::verify_sha256(&sha256, &bytes)?;
+            Ok(ResolvedOperator::Verified { sha256, bytes })
+        }
+        OperatorSource::Dev => {
+            if let Some(path) = super::operator::dev_operator_binary_lookup() {
+                return Ok(ResolvedOperator::Local(path));
+            }
+            let (os, arch) = detect_os_arch()?;
+            let releases_url = std::env::var("ALIEN_RELEASES_URL")
+                .unwrap_or_else(|_| DEFAULT_RELEASES_URL.to_string());
+            let url = resolve_stable_binary_url(&releases_url, "alien-operator", os, arch).await?;
+            let bytes = download_operator(&url).await?;
+            Ok(ResolvedOperator::Verified {
+                sha256: store::sha256_hex(&bytes),
+                bytes,
+            })
+        }
     }
+}
 
-    // Download to ~/.alien/bin/alien-operator
-    let home = dirs::home_dir().ok_or_else(|| {
-        AlienError::new(ErrorData::ConfigurationError {
-            message: "Could not determine home directory".to_string(),
-        })
-    })?;
-
-    let bin_dir = home.join(".alien").join("bin");
-    std::fs::create_dir_all(&bin_dir)
-        .into_alien_error()
-        .context(ErrorData::FileOperationFailed {
-            operation: "create".to_string(),
-            file_path: bin_dir.display().to_string(),
-            reason: "Failed to create ~/.alien/bin directory".to_string(),
-        })?;
-
-    let binary_path = bin_dir.join("alien-operator");
-
-    let (os, arch) = detect_os_arch()?;
-    let url = if let Some(url) = embedded_config.and_then(|config| config.agent_binary_url.as_ref())
-    {
-        url.clone()
-    } else {
-        let releases_url = std::env::var("ALIEN_RELEASES_URL")
-            .unwrap_or_else(|_| DEFAULT_RELEASES_URL.to_string());
-        resolve_stable_binary_url(&releases_url, "alien-operator", os, arch).await?
-    };
-
+async fn download_operator(url: &str) -> Result<Vec<u8>> {
     output::info(&format!("Downloading alien-operator from {}...", url));
 
     let response =
-        reqwest::get(&url)
+        reqwest::get(url)
             .await
             .into_alien_error()
             .context(ErrorData::ConfigurationError {
@@ -9962,34 +10159,13 @@ async fn find_or_download_operator_binary(
             .context(ErrorData::ConfigurationError {
                 message: "Failed to read alien-operator download response".to_string(),
             })?;
-
-    std::fs::write(&binary_path, &bytes)
-        .into_alien_error()
-        .context(ErrorData::FileOperationFailed {
-            operation: "write".to_string(),
-            file_path: binary_path.display().to_string(),
-            reason: "Failed to write alien-operator binary".to_string(),
-        })?;
-
-    // Make executable on Unix
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&binary_path, std::fs::Permissions::from_mode(0o755))
-            .into_alien_error()
-            .context(ErrorData::FileOperationFailed {
-                operation: "chmod".to_string(),
-                file_path: binary_path.display().to_string(),
-                reason: "Failed to make alien-operator executable".to_string(),
-            })?;
-    }
-
-    output::success("alien-operator downloaded successfully.");
-
-    Ok(binary_path)
+    output::success("alien-operator downloaded.");
+    Ok(bytes.to_vec())
 }
 
 fn detect_os_arch() -> Result<(&'static str, &'static str)> {
+    // Windows and Intel macOS have no operator build.
+    super::operator::check_local_host_supported()?;
     let os = if cfg!(target_os = "linux") {
         "linux"
     } else if cfg!(target_os = "macos") {
