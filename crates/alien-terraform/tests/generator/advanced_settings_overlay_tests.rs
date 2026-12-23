@@ -76,6 +76,16 @@ run "overlay_adds_compute_to_settings_without_any" {
     error_message = "The overlay's compute must be registered as written."
   }
 }
+run "null_compute_clears_the_defaults" {
+  command = plan
+  variables {
+    advanced_settings_overlay_json = jsonencode({ compute = null })
+  }
+  assert {
+    condition     = local.deployment_settings.compute == null
+    error_message = "A null compute is how an overlay drops the generated compute."
+  }
+}
 run "no_compute_on_either_side_registers_none" {
   command = plan
   variables {
