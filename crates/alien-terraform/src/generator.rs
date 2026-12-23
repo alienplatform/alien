@@ -3224,7 +3224,7 @@ fn variables_body(
         )));
             blocks.push(nested(variable_block(
             "advanced_settings_overlay_json",
-            "JSON-encoded deployment settings merged over the package defaults. Use this for partial advanced-setting overrides that must preserve generated defaults such as compute selections.",
+            "JSON-encoded deployment settings merged over the package defaults. Use this for partial advanced-setting overrides. Compute merges per pool and per container, so the ones it does not name keep their generated defaults.",
             Some(Expression::String("{}".to_string())),
             true,
         )));
@@ -4847,8 +4847,29 @@ fn locals_body(
     ));
     if !setup_only {
         let advanced_settings = if profile == alien_core::SetupConfigurationProfile::Advanced {
+            body.extend([
+                attr(
+                    "advanced_settings_defaults",
+                    expr::raw("jsondecode(var.advanced_settings_json)"),
+                ),
+                attr(
+                    "advanced_settings_overlay",
+                    expr::raw("jsondecode(var.advanced_settings_overlay_json)"),
+                ),
+            ]);
+            // `merge` is top-level only. Compute merges per pool and per container, so an overlay
+            // written before a release added a pool keeps that pool's default; an entry the
+            // overlay names wins whole, because a fixed pool and a range have different fields.
             expr::raw(
-                "merge(jsondecode(var.advanced_settings_json), jsondecode(var.advanced_settings_overlay_json))",
+                r#"merge(local.advanced_settings_defaults, local.advanced_settings_overlay, jsondecode(
+    try(local.advanced_settings_overlay.compute, null) == null ? "{}" : jsonencode({
+      compute = merge(
+        try(local.advanced_settings_defaults.compute, {}),
+        local.advanced_settings_overlay.compute,
+        { for key in ["containers", "pools"] : key => merge(try(local.advanced_settings_defaults.compute[key], {}), local.advanced_settings_overlay.compute[key]) if can(keys(local.advanced_settings_overlay.compute[key])) },
+      )
+    })
+  ))"#,
             )
         } else {
             body.extend([
@@ -6617,7 +6638,7 @@ fn readme_common_inputs(
             "- `advanced_settings_json`: complete advanced deployment settings JSON. Most installs should keep the generated default.",
         ),
         Some(
-            "- `advanced_settings_overlay_json`: partial advanced settings merged over package defaults, preserving generated values such as compute selections.",
+            "- `advanced_settings_overlay_json`: partial advanced settings merged over package defaults. Compute merges per pool and per container: an entry here replaces that entry, and the others keep their generated defaults.",
         ),
     ];
     format!(
