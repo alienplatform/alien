@@ -829,21 +829,47 @@ pub(super) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_gcp_deployment_installed_with_the_quota_api_keeps_it_in_the_target() {
-        let source = baseline();
-        let release = crate::traits::ReleaseRecord {
+    fn release_record(stack: Stack) -> crate::traits::ReleaseRecord {
+        crate::traits::ReleaseRecord {
             id: "rel_2".to_string(),
             workspace_id: "workspace".to_string(),
             project_id: "project".to_string(),
-            stacks: std::collections::HashMap::from([(Platform::Kubernetes, source.clone())]),
+            stacks: std::collections::HashMap::from([(Platform::Kubernetes, stack)]),
             signed_stacks: Default::default(),
             setup_templates: Default::default(),
             git_commit_sha: None,
             git_commit_ref: None,
             git_commit_message: None,
             created_at: Utc::now(),
-        };
+        }
+    }
+
+    /// A size stays saved after a release removes its container; the chart still installs.
+    #[tokio::test]
+    async fn a_saved_size_of_a_container_the_release_removed_does_not_refuse_the_target() {
+        let mut settings = alien_core::StackSettings::default();
+        settings.compute.get_or_insert_default().containers.insert(
+            "retired".to_string(),
+            alien_core::ContainerResourceSelection {
+                memory: Some("2Gi".to_string()),
+                ..Default::default()
+            },
+        );
+        let target = prepare_target(
+            &release_record(baseline()),
+            &deployment(baseline()),
+            &settings,
+            &StackState::new(Platform::Kubernetes),
+        )
+        .await
+        .expect("the target prepares");
+        assert!(target.resources.contains_key("execution-sa"));
+    }
+
+    #[tokio::test]
+    async fn a_gcp_deployment_installed_with_the_quota_api_keeps_it_in_the_target() {
+        let source = baseline();
+        let release = release_record(source.clone());
         let mut record = deployment(source.clone());
         record.base_platform = Some(Platform::Gcp);
         let settings = alien_core::StackSettings::default();
