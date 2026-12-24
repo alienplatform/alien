@@ -2720,7 +2720,10 @@ fn reimport_runtime_metadata(
 
 /// Drops a saved size whose container the release no longer has, as preparing an update does:
 /// the size stays saved after the container is removed.
-fn drop_sizes_of_removed_containers(compute: &mut alien_core::ComputeSettings, stack: &Stack) {
+pub(super) fn drop_sizes_of_removed_containers(
+    compute: &mut alien_core::ComputeSettings,
+    stack: &Stack,
+) {
     compute.containers.retain(|id, _| {
         stack.resources.get(id).is_some_and(|entry| {
             entry

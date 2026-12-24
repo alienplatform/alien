@@ -17,7 +17,8 @@ use alien_error::{AlienError, Context};
 use tracing::{info, warn};
 
 use super::stack::{
-    can_reconcile_after_import, prepare_setup_stack, resolve_stack, PrepareSetupStack,
+    can_reconcile_after_import, drop_sizes_of_removed_containers, prepare_setup_stack,
+    resolve_stack, PrepareSetupStack,
 };
 use super::sync::HelmRelease;
 use super::AppState;
@@ -495,6 +496,9 @@ async fn prepare_target(
         settings.compute.as_mut(),
         deployment.platform,
     );
+    if let Some(compute) = settings.compute.as_mut() {
+        drop_sizes_of_removed_containers(compute, &stripped);
+    }
     let prepared = prepare_setup_stack(
         stripped,
         &PrepareSetupStack {
