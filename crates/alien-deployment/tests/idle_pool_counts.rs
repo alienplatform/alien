@@ -5,10 +5,10 @@ mod support;
 use alien_core::{
     CapacityGroup, CapacityGroupScalePolicy, ClientConfig, ComputeChoiceRange, ComputeCluster,
     ComputePoolSelection, ComputeSettings, Container, ContainerCode, DeploymentConfig,
-    DeploymentState, DeploymentStatus, EnvironmentVariablesSnapshot, MachineProfile,
-    PermissionProfile, PersistentStorage, Platform, ReleaseInfo, ResourceLifecycle, ResourceSpec,
-    ResourceStatus, RuntimeMetadata, SetupUpdateAuthorization, Stack, StackInputDefinition,
-    StackResourceState, StackSettings, StackState,
+    DeploymentState, DeploymentStatus, EnvironmentVariablesSnapshot, InitialSetupAuthority,
+    MachineProfile, PermissionProfile, PersistentStorage, Platform, ReleaseInfo, ResourceLifecycle,
+    ResourceSpec, ResourceStatus, RuntimeMetadata, SetupUpdateAuthorization, Stack,
+    StackInputDefinition, StackResourceState, StackSettings, StackState,
 };
 
 fn spec(value: &str) -> ResourceSpec {
@@ -292,4 +292,49 @@ async fn setup_run_again_for_a_new_pool_is_accepted_while_another_pool_is_at_zer
         .expect("setup ran again for this release");
     let stack = updated.pending_prepared_stack.as_ref().unwrap();
     assert_eq!(pool(stack).0, 0, "the idle pool stays at zero");
+}
+
+/// Registration prepares every count as chosen. The first setup step lowers the idle pool before
+/// anything is created, whether setup created the resources or left them to Alien.
+#[tokio::test]
+async fn the_first_setup_step_of_a_registered_install_lowers_its_idle_pool() {
+    let config = config(false);
+    let mut registered = alien_preflights::runner::PreflightRunner::new()
+        .apply_mutations(declared(), &StackState::new(Platform::Aws), &config)
+        .await
+        .expect("registration prepares the release");
+    alien_core::remove_declined_live_resources(&mut registered, &["telemetry".to_string()]);
+    assert_eq!(pool(&registered).0, 1, "registration prepares every count");
+
+    for authority in [
+        InitialSetupAuthority::ImportedHandoff,
+        InitialSetupAuthority::DirectSetup,
+    ] {
+        let current = DeploymentState {
+            status: DeploymentStatus::InitialSetup,
+            platform: Platform::Aws,
+            current_release: None,
+            target_release: None,
+            stack_state: Some(StackState::new(Platform::Aws)),
+            error: None,
+            environment_info: None,
+            runtime_metadata: Some(RuntimeMetadata {
+                prepared_stack: Some(registered.clone()),
+                first_setup_machines_unselected: true,
+                initial_setup_authority: authority,
+                automatic_setup: authority == InitialSetupAuthority::DirectSetup,
+                ..Default::default()
+            }),
+            retry_requested: false,
+            protocol_version: alien_core::CURRENT_DEPLOYMENT_PROTOCOL_VERSION,
+        };
+        // The client has no cloud, so the step may fail its resources. It saves the plan it used.
+        let stepped = crate::support::step(current, config.clone(), client(), None)
+            .await
+            .expect("the step reports its result")
+            .state;
+        let metadata = stepped.runtime_metadata.unwrap();
+        let stack = metadata.prepared_stack.as_ref().unwrap();
+        assert_eq!(pool(stack).0, 0, "{authority:?}");
+    }
 }
