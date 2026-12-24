@@ -2806,7 +2806,8 @@ fn kept_compute(
     ) else {
         return Some(kept);
     };
-    if installed_release == release_id {
+    // An install with pinned signers takes compute only from what its vendor signed.
+    if installed_release == release_id || settings.signing.is_some() {
         return Some(kept);
     }
     let installed_pools: std::collections::HashSet<&str> = installed
@@ -4295,6 +4296,17 @@ mod setup_update_authorization_tests {
             kept_compute(&existing, "release", &release, &req),
             Some(compute(&[("general", 2)])),
             "the installed release adds nothing"
+        );
+        let signing = serde_json::from_value(serde_json::json!({
+            "fingerprint": format!("SHA256:{}", "ab".repeat(32)),
+            "channel": "production",
+        }))
+        .unwrap();
+        existing.stack_settings.as_mut().unwrap().signing = Some(signing);
+        assert_eq!(
+            kept_compute(&existing, "next", &release, &req),
+            Some(compute(&[("general", 2)])),
+            "a signed install takes no compute from setup"
         );
         existing.stack_settings.as_mut().unwrap().compute = None;
         assert_eq!(kept_compute(&existing, "next", &release, &req), None);
