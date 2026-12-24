@@ -56,8 +56,8 @@ use crate::auth::{verified_setup::VerifiedSetupImport, Role, Scope, Subject};
 use crate::error::ErrorData;
 use crate::ids;
 use crate::traits::{
-    CreateImportedDeploymentParams, CreateTokenParams, DeploymentRecord, ReleaseRecord, SetupLane,
-    TokenType, UpdateImportedDeploymentParams,
+    compute_kept_over_setup, CreateImportedDeploymentParams, CreateTokenParams, DeploymentRecord,
+    ReleaseRecord, SetupLane, TokenType, UpdateImportedDeploymentParams,
 };
 
 pub fn router() -> Router<AppState> {
@@ -779,11 +779,23 @@ async fn stack_import_as(
     let installed = existing_deployment
         .as_ref()
         .filter(|existing| !is_pending_setup_reservation(existing, &release.id));
-    let prepared_stack = match prepare_registered_stack(source_stack.clone(), &req, installed).await
+    let mut prepared_settings = req.stack_settings.clone();
+    if let Some(existing) = installed.filter(|_| state.deployment_store.keeps_compute_over_setup())
     {
-        Ok(stack) => stack,
-        Err(e) => return e.into_response(),
-    };
+        if let Some(mut kept) =
+            compute_kept_over_setup(existing, Some(&release.id), &req.stack_settings)
+        {
+            drop_sizes_of_removed_containers(&mut kept, &source_stack);
+            prepared_settings.compute = Some(kept);
+        }
+    }
+    let prepared_stack =
+        match prepare_registered_stack(source_stack.clone(), &req, &prepared_settings, installed)
+            .await
+        {
+            Ok(stack) => stack,
+            Err(e) => return e.into_response(),
+        };
 
     if let Err(error) = migrate_legacy_remote_bindings_handoff(&mut req, &prepared_stack) {
         return error.into_response();
@@ -2706,6 +2718,22 @@ fn reimport_runtime_metadata(
     Ok(metadata)
 }
 
+/// Drops a saved size whose container the release no longer has, as preparing an update does:
+/// the size stays saved after the container is removed.
+pub(super) fn drop_sizes_of_removed_containers(
+    compute: &mut alien_core::ComputeSettings,
+    stack: &Stack,
+) {
+    compute.containers.retain(|id, _| {
+        stack.resources.get(id).is_some_and(|entry| {
+            entry
+                .config
+                .downcast_ref::<alien_core::Container>()
+                .is_some()
+        })
+    });
+}
+
 /// Refuses setup choices whose change would alter the management permissions setup installed.
 ///
 /// Settings such as heartbeats remain fixed for an installation. Refusing a change inside
@@ -2720,7 +2748,11 @@ async fn refuse_management_permission_changes(
     if installed_settings == &req.stack_settings {
         return Ok(());
     }
-    let installed = prepare_import_stack(source_stack.clone(), req, installed_settings).await?;
+    let mut comparable = installed_settings.clone();
+    if let Some(compute) = comparable.compute.as_mut() {
+        drop_sizes_of_removed_containers(compute, source_stack);
+    }
+    let installed = prepare_import_stack(source_stack.clone(), req, &comparable).await?;
     let requested = prepare_import_stack(source_stack.clone(), req, &req.stack_settings).await?;
     let result = PermissionProfilesUnchangedCheck
         .check_exact(&installed, &requested)
@@ -2777,6 +2809,7 @@ fn changed_stack_settings(
 async fn prepare_registered_stack(
     source_stack: Stack,
     req: &StackImportRequest,
+    stack_settings: &StackSettings,
     existing: Option<&DeploymentRecord>,
 ) -> crate::error::Result<Stack> {
     let nothing_installed = StackState::new(req.platform);
@@ -2802,7 +2835,7 @@ async fn prepare_registered_stack(
             })
         }),
     };
-    prepare_import_stack_for(source_stack, req, &req.stack_settings, Some(deployment)).await
+    prepare_import_stack_for(source_stack, req, stack_settings, Some(deployment)).await
 }
 
 async fn prepare_import_stack(
@@ -4175,6 +4208,77 @@ mod setup_update_authorization_tests {
             updated_at: None,
             error: None,
         }
+    }
+
+    #[test]
+    fn kept_compute_takes_setups_choice_only_for_what_the_release_adds() {
+        use alien_core::{CapacityGroup, ComputeCluster, ComputePoolSelection, ComputeSettings};
+        let fixed = |machines| ComputePoolSelection::Fixed {
+            machines,
+            machine: None,
+            failure_domains: None,
+            data_disk_gib: None,
+        };
+        let compute = |pools: &[(&str, u32)]| ComputeSettings {
+            pools: pools
+                .iter()
+                .map(|(pool, machines)| (pool.to_string(), fixed(*machines)))
+                .collect(),
+            containers: Default::default(),
+        };
+        let mut cluster = ComputeCluster::new("compute".to_string()).build();
+        cluster.capacity_groups = ["general", "unsaved"]
+            .map(|pool| CapacityGroup {
+                group_id: pool.to_string(),
+                instance_type: None,
+                profile: None,
+                min_size: 1,
+                max_size: 1,
+                scale_policy: None,
+                nested_virtualization: None,
+                data_disk_gib_range: None,
+            })
+            .to_vec();
+        let mut existing = record(Stack::new("stack".to_string()).build());
+        existing.import_source = Some(alien_core::import::ImportSourceKind::Terraform);
+        existing.stack_settings.as_mut().unwrap().compute = Some(compute(&[("general", 2)]));
+        existing.stack_state.as_mut().unwrap().resources.insert(
+            "compute".to_string(),
+            StackResourceState::new_pending(
+                "compute-cluster".to_string(),
+                alien_core::Resource::new(cluster),
+                Some(ResourceLifecycle::Frozen),
+                vec![],
+            ),
+        );
+        let mut req = request();
+        req.stack_settings.compute = Some(compute(&[("general", 1), ("unsaved", 3), ("new", 1)]));
+
+        assert_eq!(
+            compute_kept_over_setup(&existing, Some("next"), &req.stack_settings),
+            Some(compute(&[("general", 2), ("new", 1)]))
+        );
+        assert_eq!(
+            compute_kept_over_setup(&existing, Some("release"), &req.stack_settings),
+            Some(compute(&[("general", 2)])),
+            "the installed release adds nothing"
+        );
+        let signing = serde_json::from_value(serde_json::json!({
+            "fingerprint": format!("SHA256:{}", "ab".repeat(32)),
+            "channel": "production",
+        }))
+        .unwrap();
+        existing.stack_settings.as_mut().unwrap().signing = Some(signing);
+        assert_eq!(
+            compute_kept_over_setup(&existing, Some("next"), &req.stack_settings),
+            Some(compute(&[("general", 2)])),
+            "a signed install takes no compute from setup"
+        );
+        existing.stack_settings.as_mut().unwrap().compute = None;
+        assert_eq!(
+            compute_kept_over_setup(&existing, Some("next"), &req.stack_settings),
+            None
+        );
     }
 
     fn stack(live_id: &str, frozen_id: &str) -> Stack {

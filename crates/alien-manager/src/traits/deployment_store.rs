@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 use alien_core::{
     import::ImportSourceKind,
     sync::{ObservedApplicationReport, OperatorCapabilityReport, OperatorImageReport},
-    DeploymentConfig, DeploymentModel, DeploymentState, DeploymentStatus, EnvironmentInfo,
-    EnvironmentVariable, GcpEnvironmentInfo, ManagementConfig, ObservedInventoryBatch, Platform,
-    ResourceHeartbeat, RuntimeMetadata, Stack, StackSettings, StackState,
+    ComputeCluster, ComputeSettings, DeploymentConfig, DeploymentModel, DeploymentState,
+    DeploymentStatus, EnvironmentInfo, EnvironmentVariable, GcpEnvironmentInfo, ManagementConfig,
+    ObservedInventoryBatch, Platform, ResourceHeartbeat, RuntimeMetadata, SetupManagement, Stack,
+    StackSettings, StackState,
 };
 use alien_error::AlienError;
 
@@ -255,6 +256,58 @@ pub struct SetupLane {
     pub target: String,
     pub fingerprint: String,
     pub fingerprint_version: u32,
+}
+
+/// The compute an installed deployment runs its next update with, when its store keeps compute
+/// over setup ([`DeploymentStore::keeps_compute_over_setup`]): its own choices, plus setup's for a
+/// pool or container it does not have yet. Anything installed without a stored choice stays as it
+/// runs. `None` when setup's compute is used as sent.
+pub fn compute_kept_over_setup(
+    existing: &DeploymentRecord,
+    release_id: Option<&str>,
+    from_setup: &StackSettings,
+) -> Option<ComputeSettings> {
+    existing.import_source.as_ref()?;
+    let settings = existing.stack_settings.as_ref()?;
+    let mut kept = settings.compute.clone()?;
+    if from_setup.setup_management == SetupManagement::Automatic
+        && settings.setup_management != SetupManagement::Automatic
+    {
+        return None;
+    }
+    let (Some(sent), Some(installed), Some(installed_release)) = (
+        from_setup.compute.as_ref(),
+        existing.stack_state.as_ref(),
+        existing.current_release_id.as_deref(),
+    ) else {
+        return Some(kept);
+    };
+    // An install with pinned signers takes compute only from what its vendor signed.
+    if release_id == Some(installed_release) || settings.signing.is_some() {
+        return Some(kept);
+    }
+    let installed_pools: HashSet<&str> = installed
+        .resources
+        .values()
+        .filter_map(|resource| resource.config.downcast_ref::<ComputeCluster>())
+        .flat_map(|cluster| &cluster.capacity_groups)
+        .map(|group| group.group_id.as_str())
+        .collect();
+    for (pool, choice) in &sent.pools {
+        if !installed_pools.contains(pool.as_str()) {
+            kept.pools
+                .entry(pool.clone())
+                .or_insert_with(|| choice.clone());
+        }
+    }
+    for (container, choice) in &sent.containers {
+        if !installed.resources.contains_key(container) {
+            kept.containers
+                .entry(container.clone())
+                .or_insert_with(|| choice.clone());
+        }
+    }
+    Some(kept)
 }
 
 /// Import-owned fields replaced when setup re-registers a deployment.
@@ -868,6 +921,16 @@ pub trait DeploymentStore: Send + Sync {
     ///
     /// Off by default; an embedder whose controllers apply the ranges returns true.
     fn enforces_endpoint_source_ranges(&self) -> bool {
+        false
+    }
+
+    /// Whether this store keeps an installed deployment's compute when setup registers again,
+    /// whatever the setup source sends. Registration then prepares the release with the kept
+    /// compute, which is what the update runs with. The store still gets what setup sent, and
+    /// saves [`compute_kept_over_setup`].
+    ///
+    /// Off by default: with no other way to change compute, setup is what changes it.
+    fn keeps_compute_over_setup(&self) -> bool {
         false
     }
 

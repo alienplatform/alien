@@ -30,12 +30,12 @@ pub use credential_resolver::{
 };
 pub(crate) use deployment_store::deployment_status_from_record;
 pub use deployment_store::{
-    AcquiredDeployment, CreateDeploymentGroupParams, CreateDeploymentParams,
-    CreateImportedDeploymentParams, DeploymentAcquireMode, DeploymentAcquireResult,
-    DeploymentAcquireUnavailableReason, DeploymentFilter, DeploymentGroupRecord,
-    DeploymentGroupSetup, DeploymentRecord, DeploymentStore, ReconcileData, ReconcileInput,
-    ReconcileInputBuilder, ReconcileOutcome, SetupLane, SetupReservation, SuppliedStacks,
-    UnacquiredDeployment, UpdateImportedDeploymentParams,
+    compute_kept_over_setup, AcquiredDeployment, CreateDeploymentGroupParams,
+    CreateDeploymentParams, CreateImportedDeploymentParams, DeploymentAcquireMode,
+    DeploymentAcquireResult, DeploymentAcquireUnavailableReason, DeploymentFilter,
+    DeploymentGroupRecord, DeploymentGroupSetup, DeploymentRecord, DeploymentStore, ReconcileData,
+    ReconcileInput, ReconcileInputBuilder, ReconcileOutcome, SetupLane, SetupReservation,
+    SuppliedStacks, UnacquiredDeployment, UpdateImportedDeploymentParams,
 };
 pub use extension_bundle_store::{BundleObject, ExtensionBundleStore};
 pub use project_store::{ProjectRecord, ProjectStore};

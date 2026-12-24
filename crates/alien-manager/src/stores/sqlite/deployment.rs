@@ -49,6 +49,8 @@ pub struct SqliteDeploymentStore {
     routing_in_db: bool,
     /// See `DeploymentStore::enforces_endpoint_source_ranges`.
     enforces_endpoint_source_ranges: bool,
+    /// See `DeploymentStore::keeps_compute_over_setup`.
+    keeps_compute_over_setup: bool,
 }
 
 /// A setup reservation whose installer has not registered yet. The manager has
@@ -269,6 +271,7 @@ impl SqliteDeploymentStore {
             db,
             routing_in_db: false,
             enforces_endpoint_source_ranges: false,
+            keeps_compute_over_setup: false,
         }
     }
 
@@ -276,6 +279,13 @@ impl SqliteDeploymentStore {
     /// `endpointSourceRanges`, so the manager accepts a non-empty list.
     pub fn with_endpoint_source_ranges_enforced(mut self) -> Self {
         self.enforces_endpoint_source_ranges = true;
+        self
+    }
+
+    /// Declare that compute is changed outside setup, so a setup registration is prepared with
+    /// the deployment's own compute and does not replace it.
+    pub fn with_compute_kept_over_setup(mut self) -> Self {
+        self.keeps_compute_over_setup = true;
         self
     }
 
@@ -815,6 +825,10 @@ impl DeploymentStore for SqliteDeploymentStore {
         self.enforces_endpoint_source_ranges
     }
 
+    fn keeps_compute_over_setup(&self) -> bool {
+        self.keeps_compute_over_setup
+    }
+
     fn supports_acquire_exclusions(&self) -> bool {
         true
     }
@@ -1046,7 +1060,7 @@ impl DeploymentStore for SqliteDeploymentStore {
         params: UpdateImportedDeploymentParams,
     ) -> Result<DeploymentRecord, AlienError> {
         let UpdateImportedDeploymentParams {
-            stack_settings,
+            mut stack_settings,
             stack_state,
             environment_info,
             runtime_metadata,
@@ -1058,6 +1072,21 @@ impl DeploymentStore for SqliteDeploymentStore {
             expected_updated_at,
             input_values,
         } = params;
+        if self.keeps_compute_over_setup {
+            if let Some(kept) =
+                self.get_deployment(caller, deployment_id)
+                    .await?
+                    .and_then(|existing| {
+                        compute_kept_over_setup(
+                            &existing,
+                            current_release_id.as_deref(),
+                            &stack_settings,
+                        )
+                    })
+            {
+                stack_settings.compute = Some(kept);
+            }
+        }
         // The import route supplies a complete ownership-aware state: freshly
         // imported setup resources plus preserved Live controller state.
         // Re-merging here would resurrect setup-owned resources that the new
