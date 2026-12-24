@@ -2745,13 +2745,15 @@ fn add_compute_parameters(
 }
 
 /// A fixed count must satisfy both ranges of an autoscaling policy, which accepts fixed N as N..N.
+/// Registration refuses a fixed count of zero, also for a pool that may run none while idle.
 fn fixed_machine_bounds(scale: &CapacityGroupScalePolicy) -> (u32, u32) {
-    match scale {
+    let (min, max) = match scale {
         CapacityGroupScalePolicy::Fixed { machines } => (machines.min, machines.max),
         CapacityGroupScalePolicy::Autoscale { min, max } => {
             (min.min.max(max.min), min.max.min(max.max))
         }
-    }
+    };
+    (min, max)
 }
 
 /// A fixed policy accepts an autoscaling selection only as N..N, with N inside its range.
@@ -4721,6 +4723,25 @@ impl DomainParameterDefaults {
 mod tests {
     use super::*;
     use alien_core::{PermissionProfile, Resource, ResourceRef};
+
+    #[test]
+    fn a_fixed_count_is_never_offered_below_one() {
+        let range = |min, max| alien_core::ComputeChoiceRange {
+            min,
+            max,
+            default: min,
+        };
+        let fixed = |min, max| CapacityGroupScalePolicy::Fixed {
+            machines: range(min, max),
+        };
+        assert_eq!(fixed_machine_bounds(&fixed(0, 5)), (1, 5));
+        assert_eq!(fixed_machine_bounds(&fixed(2, 5)), (2, 5));
+        let autoscale = CapacityGroupScalePolicy::Autoscale {
+            min: range(0, 3),
+            max: range(0, 4),
+        };
+        assert_eq!(fixed_machine_bounds(&autoscale), (1, 3));
+    }
 
     #[test]
     fn resource_parameters_do_not_require_a_matching_aws_machine() {
