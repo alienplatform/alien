@@ -7,8 +7,8 @@ use alien_core::{
     ComputePoolSelection, ComputeSettings, Container, ContainerCode, DeploymentConfig,
     DeploymentState, DeploymentStatus, EnvironmentVariablesSnapshot, MachineProfile,
     PermissionProfile, PersistentStorage, Platform, ReleaseInfo, ResourceLifecycle, ResourceSpec,
-    ResourceStatus, RuntimeMetadata, Stack, StackInputDefinition, StackResourceState,
-    StackSettings, StackState,
+    ResourceStatus, RuntimeMetadata, SetupUpdateAuthorization, Stack, StackInputDefinition,
+    StackResourceState, StackSettings, StackState,
 };
 
 fn spec(value: &str) -> ResourceSpec {
@@ -147,11 +147,10 @@ fn pool(stack: &Stack) -> (u32, u32, Option<u8>) {
     (group.min_size, group.max_size, zones)
 }
 
-/// Runs the update step on an install that finished with `metadata`, and saves its target as
-/// the next baseline without running cloud controllers.
-async fn update(mut metadata: RuntimeMetadata, enabled: bool) -> RuntimeMetadata {
+/// The state of an install that finished with `stack`.
+fn running(stack: &Stack) -> StackState {
     let mut state = StackState::new(Platform::Aws);
-    for (id, entry) in metadata.prepared_stack.as_ref().unwrap().resources() {
+    for (id, entry) in stack.resources() {
         let mut resource = StackResourceState::new_pending(
             entry.config.resource_type().to_string(),
             entry.config.clone(),
@@ -162,6 +161,15 @@ async fn update(mut metadata: RuntimeMetadata, enabled: bool) -> RuntimeMetadata
         resource.internal_state = Some(serde_json::json!({}));
         state.resources.insert(id.clone(), resource);
     }
+    state
+}
+
+/// Runs the update step to `target` on an install that finished with `metadata`.
+async fn update_to(
+    metadata: RuntimeMetadata,
+    target: Stack,
+    config: DeploymentConfig,
+) -> alien_deployment::Result<RuntimeMetadata> {
     let release = |stack| ReleaseInfo {
         release_id: Some("release".into()),
         version: None,
@@ -174,20 +182,27 @@ async fn update(mut metadata: RuntimeMetadata, enabled: bool) -> RuntimeMetadata
         status: DeploymentStatus::UpdatePending,
         platform: Platform::Aws,
         current_release: Some(release(declared())),
-        target_release: Some(release(declared())),
-        stack_state: Some(state),
+        target_release: Some(release(target)),
+        stack_state: Some(running(metadata.prepared_stack.as_ref().unwrap())),
         error: None,
         environment_info: None,
         runtime_metadata: Some(metadata),
         retry_requested: false,
         protocol_version: alien_core::CURRENT_DEPLOYMENT_PROTOCOL_VERSION,
     };
-    let updated = crate::support::step(current, config(enabled), client(), None)
-        .await
-        .expect("changing the input needs no setup")
+    let updated = crate::support::step(current, config, client(), None)
+        .await?
         .state;
     assert_eq!(updated.status, DeploymentStatus::Updating);
-    metadata = updated.runtime_metadata.unwrap();
+    Ok(updated.runtime_metadata.unwrap())
+}
+
+/// The same release again, its target saved as the next baseline without running cloud
+/// controllers.
+async fn update(metadata: RuntimeMetadata, enabled: bool) -> RuntimeMetadata {
+    let mut metadata = update_to(metadata, declared(), config(enabled))
+        .await
+        .expect("changing the input needs no setup");
     metadata.prepared_stack = metadata.pending_prepared_stack.take();
     metadata
 }
@@ -224,4 +239,57 @@ async fn a_plain_release_keeps_the_idle_machine_an_older_install_runs() {
     metadata = update(metadata, false).await;
     let (min, max, _) = pool(metadata.prepared_stack.as_ref().unwrap());
     assert_eq!((min, max), (1, 1));
+}
+
+/// A release that adds a pool needs setup again. Setup prepares every count as chosen and records
+/// the installed stack, where the idle pool is already at zero. The update must accept that record.
+#[tokio::test]
+async fn setup_run_again_for_a_new_pool_is_accepted_while_another_pool_is_at_zero() {
+    let mut target = declared();
+    let cluster = target
+        .resources
+        .get_mut("compute")
+        .and_then(|entry| entry.config.downcast_mut::<ComputeCluster>())
+        .expect("the cluster");
+    let mut added = cluster.capacity_groups[0].clone();
+    added.group_id = "added".into();
+    added.scale_policy = Some(CapacityGroupScalePolicy::Fixed {
+        machines: ComputeChoiceRange {
+            min: 1,
+            max: 1,
+            default: 1,
+        },
+    });
+    cluster.capacity_groups.push(added);
+    let mut config = config(false);
+    let pools = &mut config.stack_settings.compute.as_mut().unwrap().pools;
+    let chosen = pools["extra"].clone();
+    pools.insert("added".into(), chosen);
+
+    let mut metadata = installed(false).await;
+    let before = metadata.prepared_stack.clone().unwrap();
+    assert_eq!(pool(&before).0, 0);
+    update_to(metadata.clone(), target.clone(), config.clone())
+        .await
+        .expect_err("a new pool needs setup");
+
+    let mut registered = alien_preflights::runner::PreflightRunner::new()
+        .apply_mutations(target.clone(), &running(&before), &config)
+        .await
+        .expect("setup prepares the release");
+    alien_core::remove_declined_live_resources(&mut registered, &["telemetry".to_string()]);
+    metadata.setup_update_authorization = Some(SetupUpdateAuthorization {
+        nonce: "rerun".into(),
+        baseline_frozen_digest: before.setup_update_digest(),
+        target_frozen_digest: registered.setup_update_digest(),
+        release_id: "release".into(),
+        setup_target: "target".into(),
+        setup_fingerprint: "fingerprint".into(),
+        setup_fingerprint_version: 1,
+    });
+    let updated = update_to(metadata, target, config)
+        .await
+        .expect("setup ran again for this release");
+    let stack = updated.pending_prepared_stack.as_ref().unwrap();
+    assert_eq!(pool(stack).0, 0, "the idle pool stays at zero");
 }
