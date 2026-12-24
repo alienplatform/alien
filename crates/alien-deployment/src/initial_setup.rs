@@ -57,6 +57,8 @@ pub async fn handle_initial_setup(
     // before the cluster's controller has started. Selection is a step of its own: the pick
     // and the cleared marker are saved at once, before any resource work, so a failure later
     // cannot persist the marker again and re-pick against quota that half-created machines use.
+    let first_import = runtime_metadata.first_setup_machines_unselected
+        && runtime_metadata.initial_setup_authority == InitialSetupAuthority::ImportedHandoff;
     if take_first_setup_selection(&mut runtime_metadata, current.platform) {
         let release_stack = current
             .target_release
@@ -87,11 +89,15 @@ pub async fn handle_initial_setup(
         } else {
             warn!("First-setup machine selection skipped: the deployment has no prepared stack or target release");
         }
+        lower_idle_pools_of_import(&mut runtime_metadata, &mut stack_state, current.platform);
         return Ok(first_setup_selection_result(
             current_cloned,
             stack_state,
             runtime_metadata,
         ));
+    }
+    if first_import {
+        lower_idle_pools_of_import(&mut runtime_metadata, &mut stack_state, current.platform);
     }
 
     let target_stack =
@@ -422,6 +428,20 @@ fn take_first_setup_selection(
     marked
         && platform == alien_core::Platform::Azure
         && metadata.initial_setup_authority == InitialSetupAuthority::ImportedHandoff
+}
+
+/// Registration prepares an import as if every workload were on, so its setup digest does not
+/// depend on the inputs. Before the cluster is created, the pools nothing runs on drop to zero.
+fn lower_idle_pools_of_import(
+    metadata: &mut alien_core::RuntimeMetadata,
+    stack_state: &mut StackState,
+    platform: alien_core::Platform,
+) {
+    if let Some(prepared) = metadata.prepared_stack.as_mut() {
+        if crate::idle_pools::lower_idle_pools(prepared, platform, None) {
+            carry_selection_into_imported_state(stack_state, prepared);
+        }
+    }
 }
 
 /// The imported state registers each cluster with the machines the stack was prepared with, and
@@ -2755,6 +2775,60 @@ mod tests {
             stack_state.resources["compute"].config,
             alien_core::Resource::new(cluster("Standard_D2s_v6", 8 << 30, 2, 5))
         );
+    }
+
+    #[test]
+    fn an_imports_idle_pool_drops_to_zero_in_the_plan_and_in_the_registered_state() {
+        use alien_core::{
+            CapacityGroup, CapacityGroupScalePolicy, ComputeChoiceRange, ComputeCluster,
+        };
+        let cluster = ComputeCluster::new("compute".to_string())
+            .capacity_group(CapacityGroup {
+                group_id: "extra".to_string(),
+                instance_type: Some("m7i.large".to_string()),
+                profile: None,
+                min_size: 1,
+                max_size: 1,
+                scale_policy: Some(CapacityGroupScalePolicy::Fixed {
+                    machines: ComputeChoiceRange {
+                        min: 0,
+                        max: 5,
+                        default: 0,
+                    },
+                }),
+                nested_virtualization: None,
+                data_disk_gib_range: None,
+            })
+            .build();
+        let mut stack_state = StackState::new(Platform::Aws);
+        stack_state.resources.insert(
+            "compute".to_string(),
+            alien_core::StackResourceState::new_pending(
+                "compute-cluster".to_string(),
+                alien_core::Resource::new(cluster.clone()),
+                Some(ResourceLifecycle::Frozen),
+                Vec::new(),
+            ),
+        );
+        let mut metadata = RuntimeMetadata {
+            prepared_stack: Some(
+                Stack::new("app".to_string())
+                    .add(cluster, ResourceLifecycle::Frozen)
+                    .build(),
+            ),
+            ..Default::default()
+        };
+
+        lower_idle_pools_of_import(&mut metadata, &mut stack_state, Platform::Aws);
+
+        let planned = &metadata.prepared_stack.unwrap().resources["compute"].config;
+        let registered = &stack_state.resources["compute"].config;
+        assert_eq!(planned, registered);
+        let group = &planned
+            .downcast_ref::<ComputeCluster>()
+            .unwrap()
+            .capacity_groups[0];
+        assert_eq!((group.min_size, group.max_size), (0, 1));
     }
 
     #[test]

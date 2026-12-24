@@ -9,6 +9,7 @@ mod deleting;
 pub use deleting::{delete_access_lost, destroy_without_runtime, installed_durable_resource_ids};
 mod error;
 mod helpers;
+mod idle_pools;
 mod initial_setup;
 mod membership;
 pub use initial_setup::{
