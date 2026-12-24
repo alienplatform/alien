@@ -127,24 +127,13 @@ async fn prepare_setup_update(
         )
         .await
         .context(ErrorData::PreflightChecksFailed)?;
-    let target_ids = mutated_stack.resources.keys().cloned().collect();
-    let mut mutated_stack = strip_declined_live_resources(
+    let mutated_stack = strip_declined_live_resources(
         mutated_stack,
         &config.input_values,
         &persisted_gate_answers,
         &frozen_gating,
         stack_state.platform,
     )?;
-    crate::idle_pools::lower_idle_pools(
-        &mut mutated_stack,
-        stack_state.platform,
-        existing_metadata.prepared_stack.as_ref().map(|stack| {
-            crate::idle_pools::InstalledPools {
-                stack,
-                target_ids: &target_ids,
-            }
-        }),
-    );
     let mut metadata = existing_metadata.clone();
     metadata.prepared_stack = Some(mutated_stack);
     metadata.persisted_gate_answers = persisted_gate_answers;
@@ -241,14 +230,13 @@ pub async fn handle_pending(
     // Step 3.5: Drop gated live resources whose input says no. Applied after the
     // mutations so a declined resource still derives the baseline that a later
     // acceptance returns to.
-    let mut mutated_stack = strip_declined_live_resources(
+    let mutated_stack = strip_declined_live_resources(
         mutated_stack,
         &config.input_values,
         &persisted_gate_answers,
         &frozen_gating,
         current.platform,
     )?;
-    crate::idle_pools::lower_idle_pools(&mut mutated_stack, current.platform, None);
 
     // Step 4: Store prepared stack and inject environment variables
     let mut runtime_metadata = alien_core::RuntimeMetadata {

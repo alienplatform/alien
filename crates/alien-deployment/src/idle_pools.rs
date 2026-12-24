@@ -57,7 +57,7 @@ pub(crate) fn lower_idle_pools(
             .get_mut(cluster_id)
             .and_then(|entry| entry.config.downcast_mut::<ComputeCluster>())
         {
-            let _ = &mut cluster.capacity_groups[*index];
+            cluster.capacity_groups[*index].min_size = 0;
         }
     }
     !idle.is_empty()

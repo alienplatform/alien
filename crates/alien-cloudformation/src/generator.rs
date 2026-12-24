@@ -2753,7 +2753,7 @@ fn fixed_machine_bounds(scale: &CapacityGroupScalePolicy) -> (u32, u32) {
             (min.min.max(max.min), min.max.min(max.max))
         }
     };
-    (min, max)
+    (min.max(1), max)
 }
 
 /// A fixed policy accepts an autoscaling selection only as N..N, with N inside its range.

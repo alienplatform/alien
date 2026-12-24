@@ -1540,8 +1540,7 @@ fn installed_selection(group: &CapacityGroup) -> Option<ComputePoolSelection> {
         group.scale_policy,
         Some(CapacityGroupScalePolicy::Fixed { .. })
     );
-    let _ = fixed;
-    Some(if group.min_size == group.max_size {
+    Some(if fixed || group.min_size == group.max_size {
         ComputePoolSelection::Fixed {
             machines: group.max_size,
             machine,
