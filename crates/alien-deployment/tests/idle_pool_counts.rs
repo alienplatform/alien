@@ -305,6 +305,9 @@ async fn the_first_setup_step_of_a_registered_install_lowers_its_idle_pool() {
         .expect("registration prepares the release");
     alien_core::remove_declined_live_resources(&mut registered, &["telemetry".to_string()]);
     assert_eq!(pool(&registered).0, 1, "registration prepares every count");
+    // The cluster alone: the local client has no controller for the cloud resources around it.
+    registered.resources.retain(|id, _| id == "compute");
+    registered.resources["compute"].dependencies.clear();
 
     for authority in [
         InitialSetupAuthority::ImportedHandoff,
@@ -328,7 +331,7 @@ async fn the_first_setup_step_of_a_registered_install_lowers_its_idle_pool() {
             retry_requested: false,
             protocol_version: alien_core::CURRENT_DEPLOYMENT_PROTOCOL_VERSION,
         };
-        // The client has no cloud, so the step may fail its resources. It saves the plan it used.
+        // The client reaches no cloud, so the cluster fails. The step still saves its plan.
         let stepped = crate::support::step(current, config.clone(), client(), None)
             .await
             .expect("the step reports its result")
