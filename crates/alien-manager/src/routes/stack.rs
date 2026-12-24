@@ -56,8 +56,8 @@ use crate::auth::{verified_setup::VerifiedSetupImport, Role, Scope, Subject};
 use crate::error::ErrorData;
 use crate::ids;
 use crate::traits::{
-    CreateImportedDeploymentParams, CreateTokenParams, DeploymentRecord, ReleaseRecord, SetupLane,
-    TokenType, UpdateImportedDeploymentParams,
+    compute_kept_over_setup, CreateImportedDeploymentParams, CreateTokenParams, DeploymentRecord,
+    ReleaseRecord, SetupLane, TokenType, UpdateImportedDeploymentParams,
 };
 
 pub fn router() -> Router<AppState> {
@@ -782,11 +782,17 @@ async fn stack_import_as(
     let mut prepared_settings = req.stack_settings.clone();
     if let Some(existing) = installed.filter(|_| state.deployment_store.keeps_compute_over_setup())
     {
-        if let Some(mut kept) = kept_compute(existing, &release.id, &source_stack, &req) {
-            // The strip above dropped declined containers' choices from what setup sent.
+        if let Some(mut kept) =
+            compute_kept_over_setup(existing, Some(&release.id), &req.stack_settings)
+        {
+            // As when the update is prepared: a saved size outlives the container it was for.
             kept.containers.retain(|id, _| {
-                source_stack.resources.contains_key(id)
-                    || !declared_stack.resources.contains_key(id)
+                source_stack.resources.get(id).is_some_and(|entry| {
+                    entry
+                        .config
+                        .downcast_ref::<alien_core::Container>()
+                        .is_some()
+                })
             });
             prepared_settings.compute = Some(kept);
         }
@@ -2783,57 +2789,6 @@ fn changed_stack_settings(
     Ok(changed)
 }
 
-/// The compute an installed deployment runs its next update with, when its store keeps compute
-/// over setup: its own choices, plus setup's for a pool or container the release adds. Anything
-/// installed without a stored choice stays as it runs. `None` when setup's compute is used as sent.
-fn kept_compute(
-    existing: &DeploymentRecord,
-    release_id: &str,
-    stack: &Stack,
-    req: &StackImportRequest,
-) -> Option<alien_core::ComputeSettings> {
-    existing.import_source.as_ref()?;
-    let settings = existing.stack_settings.as_ref()?;
-    let mut kept = settings.compute.clone()?;
-    let automatic = alien_core::SetupManagement::Automatic;
-    if req.stack_settings.setup_management == automatic && settings.setup_management != automatic {
-        return None;
-    }
-    let (Some(sent), Some(installed), Some(installed_release)) = (
-        req.stack_settings.compute.as_ref(),
-        existing.stack_state.as_ref(),
-        existing.current_release_id.as_deref(),
-    ) else {
-        return Some(kept);
-    };
-    // An install with pinned signers takes compute only from what its vendor signed.
-    if installed_release == release_id || settings.signing.is_some() {
-        return Some(kept);
-    }
-    let installed_pools: std::collections::HashSet<&str> = installed
-        .resources
-        .values()
-        .filter_map(|resource| resource.config.downcast_ref::<alien_core::ComputeCluster>())
-        .flat_map(|cluster| &cluster.capacity_groups)
-        .map(|group| group.group_id.as_str())
-        .collect();
-    for (pool, choice) in &sent.pools {
-        if !installed_pools.contains(pool.as_str()) {
-            kept.pools
-                .entry(pool.clone())
-                .or_insert_with(|| choice.clone());
-        }
-    }
-    for (container, choice) in &sent.containers {
-        if stack.resources.contains_key(container) && !installed.resources.contains_key(container) {
-            kept.containers
-                .entry(container.clone())
-                .or_insert_with(|| choice.clone());
-        }
-    }
-    Some(kept)
-}
-
 /// [`prepare_import_stack`] for the deployment being registered, on machines with room for its
 /// daemons, judged by what the deployment has installed and by the deployer's answers.
 ///
@@ -4272,8 +4227,7 @@ mod setup_update_authorization_tests {
                 data_disk_gib_range: None,
             })
             .to_vec();
-        let release = Stack::new("stack".to_string()).build();
-        let mut existing = record(release.clone());
+        let mut existing = record(Stack::new("stack".to_string()).build());
         existing.import_source = Some(alien_core::import::ImportSourceKind::Terraform);
         existing.stack_settings.as_mut().unwrap().compute = Some(compute(&[("general", 2)]));
         existing.stack_state.as_mut().unwrap().resources.insert(
@@ -4289,11 +4243,11 @@ mod setup_update_authorization_tests {
         req.stack_settings.compute = Some(compute(&[("general", 1), ("unsaved", 3), ("new", 1)]));
 
         assert_eq!(
-            kept_compute(&existing, "next", &release, &req),
+            compute_kept_over_setup(&existing, Some("next"), &req.stack_settings),
             Some(compute(&[("general", 2), ("new", 1)]))
         );
         assert_eq!(
-            kept_compute(&existing, "release", &release, &req),
+            compute_kept_over_setup(&existing, Some("release"), &req.stack_settings),
             Some(compute(&[("general", 2)])),
             "the installed release adds nothing"
         );
@@ -4304,12 +4258,15 @@ mod setup_update_authorization_tests {
         .unwrap();
         existing.stack_settings.as_mut().unwrap().signing = Some(signing);
         assert_eq!(
-            kept_compute(&existing, "next", &release, &req),
+            compute_kept_over_setup(&existing, Some("next"), &req.stack_settings),
             Some(compute(&[("general", 2)])),
             "a signed install takes no compute from setup"
         );
         existing.stack_settings.as_mut().unwrap().compute = None;
-        assert_eq!(kept_compute(&existing, "next", &release, &req), None);
+        assert_eq!(
+            compute_kept_over_setup(&existing, Some("next"), &req.stack_settings),
+            None
+        );
     }
 
     fn stack(live_id: &str, frozen_id: &str) -> Stack {

@@ -1462,15 +1462,19 @@ async fn an_automatic_pool_whose_template_planned_a_smaller_machine_runs_the_big
     }
 }
 
-/// Setup runs again for a release that adds a setup-owned bucket, on an install that runs 2
-/// machines. Setup sends `sent` machines; the update is planned on the 2 the host keeps, because
-/// after setup the count is changed on the host. Returns the pool's planned size.
-async fn update_after_setup_sends(sent: u32) -> Result<u32, String> {
-    let kept = settings(SetupManagement::Manual, Some("m7g.xlarge"));
-    let mut fixture = fixture(release("0.1")).await;
+/// Setup runs again for `next` on an install of `installed` whose host keeps `kept`. The module
+/// sends `sent`. Plans the waiting update with the settings the host saved; returns them and the
+/// pool's planned size.
+async fn update_after_setup_runs_again(
+    installed: Stack,
+    kept: StackSettings,
+    next: Stack,
+    sent: StackSettings,
+) -> Result<(StackSettings, u32), String> {
+    let mut fixture = fixture(installed.clone()).await;
     fixture.state.deployment_store =
         Arc::new(SqliteDeploymentStore::new(fixture.db.clone()).with_compute_kept_over_setup());
-    let mut request = registration(fixture.release_id.clone(), kept.clone()).await;
+    let mut request = registration_with(fixture.release_id.clone(), kept, installed.clone()).await;
     let (status, json) = register(&fixture, &request).await;
     assert!(status.is_success(), "{json:#}");
     let id = serde_json::from_value::<StackImportResponse>(json)
@@ -1479,42 +1483,80 @@ async fn update_after_setup_sends(sent: u32) -> Result<u32, String> {
     run(
         &fixture,
         &id,
-        release("0.1"),
+        installed,
         request.release_id.as_deref().unwrap(),
         DeploymentStatus::Running,
         ResourceStatus::Running,
     )
     .await;
 
-    let next = release("0.1").add_extra_storage("extras");
     let next_id = publish(&fixture, next.clone()).await;
-    let mut from_setup = kept.clone();
-    let pools = &mut from_setup.compute.as_mut().unwrap().pools;
-    let Some(ComputePoolSelection::Fixed { machines, .. }) = pools.get_mut("general") else {
-        panic!("the pool is fixed");
-    };
-    *machines = sent;
-    request = registration_with(Some(next_id), from_setup, next.clone()).await;
+    request = registration_with(Some(next_id), sent, next.clone()).await;
     request.setup_fingerprint = "updated".to_string();
     let (status, json) = register(&fixture, &request).await;
     assert_eq!(status, StatusCode::OK, "{json:#}");
 
-    request.stack_settings = kept;
+    let saved = stored(&fixture, &id).await.stack_settings.unwrap();
+    request.stack_settings = saved.clone();
     let (planned, authorized) = plan_update(&fixture, &id, next, &request).await?;
     assert!(authorized, "setup authorized the update");
     let cluster = planned.resources["compute"]
         .config
         .downcast_ref::<ComputeCluster>()
         .unwrap();
-    Ok(cluster.capacity_groups[0].max_size)
+    Ok((saved, cluster.capacity_groups[0].max_size))
+}
+
+/// [`settings`] with this many machines.
+fn settings_with(count: u32) -> StackSettings {
+    let mut settings = settings(SetupManagement::Manual, Some("m7g.xlarge"));
+    let pools = &mut settings.compute.as_mut().unwrap().pools;
+    let Some(ComputePoolSelection::Fixed { machines, .. }) = pools.get_mut("general") else {
+        panic!("the pool is fixed");
+    };
+    *machines = count;
+    settings
 }
 
 #[tokio::test]
 async fn setup_run_again_with_the_kept_machine_count_authorizes_the_update() {
-    assert_eq!(update_after_setup_sends(2).await, Ok(2));
+    let next = release("0.1").add_extra_storage("extras");
+    let kept = settings_with(2);
+    assert_eq!(
+        update_after_setup_runs_again(release("0.1"), kept.clone(), next, kept.clone()).await,
+        Ok((kept, 2))
+    );
 }
 
 #[tokio::test]
 async fn setup_run_again_with_the_count_from_before_a_resize_authorizes_the_update() {
-    assert_eq!(update_after_setup_sends(1).await, Ok(2));
+    let next = release("0.1").add_extra_storage("extras");
+    let kept = settings_with(2);
+    assert_eq!(
+        update_after_setup_runs_again(release("0.1"), kept.clone(), next, settings_with(1)).await,
+        Ok((kept, 2))
+    );
+}
+
+/// The saved size of a container the release removes does not refuse the registration.
+#[tokio::test]
+async fn setup_run_again_for_a_release_without_a_sized_container_authorizes_the_update() {
+    let mut installed = release("0.1");
+    let mut retired = installed.resources["worker"].clone();
+    let container = retired.config.downcast_mut::<Container>().unwrap();
+    container.id = "retired".to_string();
+    installed.resources.insert("retired".to_string(), retired);
+    let mut kept = settings_with(2);
+    kept.compute.as_mut().unwrap().containers.insert(
+        "retired".to_string(),
+        ContainerResourceSelection {
+            memory: Some("2Gi".to_string()),
+            ..Default::default()
+        },
+    );
+    let next = release("0.1").add_extra_storage("extras");
+    assert_eq!(
+        update_after_setup_runs_again(installed, kept.clone(), next, settings_with(1)).await,
+        Ok((kept, 2))
+    );
 }

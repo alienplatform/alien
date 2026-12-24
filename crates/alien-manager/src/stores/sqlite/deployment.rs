@@ -283,7 +283,7 @@ impl SqliteDeploymentStore {
     }
 
     /// Declare that compute is changed outside setup, so a setup registration is prepared with
-    /// the deployment's own compute.
+    /// the deployment's own compute and does not replace it.
     pub fn with_compute_kept_over_setup(mut self) -> Self {
         self.keeps_compute_over_setup = true;
         self
@@ -1060,7 +1060,7 @@ impl DeploymentStore for SqliteDeploymentStore {
         params: UpdateImportedDeploymentParams,
     ) -> Result<DeploymentRecord, AlienError> {
         let UpdateImportedDeploymentParams {
-            stack_settings,
+            mut stack_settings,
             stack_state,
             environment_info,
             runtime_metadata,
@@ -1072,6 +1072,21 @@ impl DeploymentStore for SqliteDeploymentStore {
             expected_updated_at,
             input_values,
         } = params;
+        if self.keeps_compute_over_setup {
+            if let Some(kept) =
+                self.get_deployment(caller, deployment_id)
+                    .await?
+                    .and_then(|existing| {
+                        compute_kept_over_setup(
+                            &existing,
+                            current_release_id.as_deref(),
+                            &stack_settings,
+                        )
+                    })
+            {
+                stack_settings.compute = Some(kept);
+            }
+        }
         // The import route supplies a complete ownership-aware state: freshly
         // imported setup resources plus preserved Live controller state.
         // Re-merging here would resurrect setup-owned resources that the new
