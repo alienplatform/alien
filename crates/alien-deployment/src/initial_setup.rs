@@ -57,8 +57,7 @@ pub async fn handle_initial_setup(
     // before the cluster's controller has started. Selection is a step of its own: the pick
     // and the cleared marker are saved at once, before any resource work, so a failure later
     // cannot persist the marker again and re-pick against quota that half-created machines use.
-    let first_import = runtime_metadata.first_setup_machines_unselected
-        && runtime_metadata.initial_setup_authority == InitialSetupAuthority::ImportedHandoff;
+    let first_import = runtime_metadata.first_setup_machines_unselected;
     if take_first_setup_selection(&mut runtime_metadata, current.platform) {
         let release_stack = current
             .target_release
