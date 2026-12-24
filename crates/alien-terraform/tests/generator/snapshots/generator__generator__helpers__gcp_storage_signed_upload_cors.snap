@@ -77,7 +77,7 @@ variable "advanced_settings_json" {
 
 variable "advanced_settings_overlay_json" {
   type        = string
-  description = "JSON-encoded deployment settings merged over the package defaults. Use this for partial advanced-setting overrides that must preserve generated defaults such as compute selections."
+  description = "JSON-encoded deployment settings merged over the package defaults. Use this for partial advanced-setting overrides. Compute merges per pool and per container, so the ones it does not name keep their generated defaults."
   default     = "{}"
   sensitive   = true
 }
@@ -181,7 +181,9 @@ locals {
   deployment_target            = "gcp"
   deployment_region            = var.gcp_region
   deployment_management_config = null
-  advanced_settings            = merge(jsondecode(var.advanced_settings_json), jsondecode(var.advanced_settings_overlay_json))
+  advanced_settings_defaults   = jsondecode(var.advanced_settings_json)
+  advanced_settings_overlay    = jsondecode(var.advanced_settings_overlay_json)
+  advanced_settings            = merge(local.advanced_settings_defaults, local.advanced_settings_overlay, jsondecode(try(local.advanced_settings_overlay.compute, null) == null ? "{}" : jsonencode({ compute = merge(try(local.advanced_settings_defaults.compute, {}), local.advanced_settings_overlay.compute, { for key in ["containers", "pools"] : key => merge(try(local.advanced_settings_defaults.compute[key], {}), local.advanced_settings_overlay.compute[key]) if can(keys(local.advanced_settings_overlay.compute[key])) }) })))
   deployment_settings          = merge(local.advanced_settings, { deploymentModel = var.deployment_model, updates = var.updates_mode, telemetry = var.telemetry_mode, heartbeats = var.heartbeats_mode, endpointAccess = var.endpoint_access })
   deployment_resources = [
     {
@@ -717,7 +719,7 @@ Common optional settings:
 - `telemetry_mode`: `off`, `auto`, or `approval-required`.
 - `heartbeats_mode`: `off` or `on`.
 - `advanced_settings_json`: complete advanced deployment settings JSON. Most installs should keep the generated default.
-- `advanced_settings_overlay_json`: partial advanced settings merged over package defaults, preserving generated values such as compute selections.
+- `advanced_settings_overlay_json`: partial advanced settings merged over package defaults. Compute merges per pool and per container: an entry here replaces that entry, and the others keep their generated defaults.
 
 GCP settings:
 

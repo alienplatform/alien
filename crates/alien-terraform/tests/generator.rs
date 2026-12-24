@@ -15,6 +15,7 @@ mod generator {
     pub mod remote_queue_tests;
     pub mod sandbox_live_declaration_tests;
 
+    pub mod advanced_settings_overlay_tests;
     pub mod aws_boundary_size_tests;
     pub mod aws_bucket_lifecycle_parity_tests;
     pub mod aws_compute_tests;
