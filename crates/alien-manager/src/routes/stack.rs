@@ -785,15 +785,7 @@ async fn stack_import_as(
         if let Some(mut kept) =
             compute_kept_over_setup(existing, Some(&release.id), &req.stack_settings)
         {
-            // As when the update is prepared: a saved size outlives the container it was for.
-            kept.containers.retain(|id, _| {
-                source_stack.resources.get(id).is_some_and(|entry| {
-                    entry
-                        .config
-                        .downcast_ref::<alien_core::Container>()
-                        .is_some()
-                })
-            });
+            drop_sizes_of_removed_containers(&mut kept, &source_stack);
             prepared_settings.compute = Some(kept);
         }
     }
@@ -2726,6 +2718,19 @@ fn reimport_runtime_metadata(
     Ok(metadata)
 }
 
+/// Drops a saved size whose container the release no longer has, as preparing an update does:
+/// the size stays saved after the container is removed.
+fn drop_sizes_of_removed_containers(compute: &mut alien_core::ComputeSettings, stack: &Stack) {
+    compute.containers.retain(|id, _| {
+        stack.resources.get(id).is_some_and(|entry| {
+            entry
+                .config
+                .downcast_ref::<alien_core::Container>()
+                .is_some()
+        })
+    });
+}
+
 /// Refuses setup choices whose change would alter the management permissions setup installed.
 ///
 /// Settings such as heartbeats remain fixed for an installation. Refusing a change inside
@@ -2740,7 +2745,11 @@ async fn refuse_management_permission_changes(
     if installed_settings == &req.stack_settings {
         return Ok(());
     }
-    let installed = prepare_import_stack(source_stack.clone(), req, installed_settings).await?;
+    let mut comparable = installed_settings.clone();
+    if let Some(compute) = comparable.compute.as_mut() {
+        drop_sizes_of_removed_containers(compute, source_stack);
+    }
+    let installed = prepare_import_stack(source_stack.clone(), req, &comparable).await?;
     let requested = prepare_import_stack(source_stack.clone(), req, &req.stack_settings).await?;
     let result = PermissionProfilesUnchangedCheck
         .check_exact(&installed, &requested)
