@@ -1535,7 +1535,12 @@ fn installed_pool_selections(
 /// The machine and counts a capacity group names, as a selection; `None` without a machine.
 fn installed_selection(group: &CapacityGroup) -> Option<ComputePoolSelection> {
     let machine = Some(group.instance_type.clone()?);
-    Some(if group.min_size == group.max_size {
+    // A fixed pool with everything on it off runs with a minimum of zero; its choice is the maximum.
+    let fixed = matches!(
+        group.scale_policy,
+        Some(CapacityGroupScalePolicy::Fixed { .. })
+    );
+    Some(if fixed || group.min_size == group.max_size {
         ComputePoolSelection::Fixed {
             machines: group.max_size,
             machine,
@@ -5724,6 +5729,38 @@ mod tests {
             Some("m8i.xlarge"),
             "customer-declared instance_type must not be overwritten"
         );
+    }
+
+    #[test]
+    fn a_fixed_pool_at_zero_is_read_back_as_its_chosen_count() {
+        let mut group = CapacityGroup {
+            group_id: "extra".to_string(),
+            instance_type: Some("m7i.large".to_string()),
+            profile: None,
+            min_size: 0,
+            max_size: 2,
+            scale_policy: Some(CapacityGroupScalePolicy::Fixed {
+                machines: ComputeChoiceRange {
+                    min: 0,
+                    max: 5,
+                    default: 0,
+                },
+            }),
+            nested_virtualization: None,
+            data_disk_gib_range: None,
+        };
+        let selection = installed_selection(&group).expect("the pool names a machine");
+        assert!(matches!(
+            selection,
+            ComputePoolSelection::Fixed { machines: 2, .. }
+        ));
+
+        group.scale_policy = None;
+        let selection = installed_selection(&group).expect("the pool names a machine");
+        assert!(matches!(
+            selection,
+            ComputePoolSelection::Autoscale { min: 0, max: 2, .. }
+        ));
     }
 
     #[tokio::test]

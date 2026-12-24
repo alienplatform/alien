@@ -513,6 +513,7 @@ pub async fn handle_update_pending(
     .into_iter()
     .filter(|id| !existing_resource_ids.contains(id))
     .collect::<Vec<_>>();
+    let target_ids: HashSet<String> = mutated_stack.resources.keys().cloned().collect();
     let mut mutated_stack = crate::pending::strip_declined_live_resources(
         mutated_stack,
         &config.input_values,
@@ -521,6 +522,16 @@ pub async fn handle_update_pending(
         current.platform,
     )?;
     alien_core::remove_declined_live_resources(&mut mutated_stack, &unused_identities);
+    crate::idle_pools::lower_idle_pools(
+        &mut mutated_stack,
+        current.platform,
+        Some(crate::idle_pools::InstalledPools {
+            stack: old_stack_for_comparison
+                .as_deref()
+                .unwrap_or(&nothing_installed),
+            target_ids: &target_ids,
+        }),
+    );
     // The update installs nothing for a frozen input reference that resolves to no value; the
     // recorded target must not keep it (a later answer listing values would compare equal).
     alien_preflights::compatibility::resolve_empty_frozen_input_references(
