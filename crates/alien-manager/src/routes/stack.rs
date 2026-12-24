@@ -779,11 +779,25 @@ async fn stack_import_as(
     let installed = existing_deployment
         .as_ref()
         .filter(|existing| !is_pending_setup_reservation(existing, &release.id));
-    let prepared_stack = match prepare_registered_stack(source_stack.clone(), &req, installed).await
+    let mut prepared_settings = req.stack_settings.clone();
+    if let Some(existing) = installed.filter(|_| state.deployment_store.keeps_compute_over_setup())
     {
-        Ok(stack) => stack,
-        Err(e) => return e.into_response(),
-    };
+        if let Some(mut kept) = kept_compute(existing, &release.id, &source_stack, &req) {
+            // The strip above dropped declined containers' choices from what setup sent.
+            kept.containers.retain(|id, _| {
+                source_stack.resources.contains_key(id)
+                    || !declared_stack.resources.contains_key(id)
+            });
+            prepared_settings.compute = Some(kept);
+        }
+    }
+    let prepared_stack =
+        match prepare_registered_stack(source_stack.clone(), &req, &prepared_settings, installed)
+            .await
+        {
+            Ok(stack) => stack,
+            Err(e) => return e.into_response(),
+        };
 
     if let Err(error) = migrate_legacy_remote_bindings_handoff(&mut req, &prepared_stack) {
         return error.into_response();
@@ -2769,6 +2783,56 @@ fn changed_stack_settings(
     Ok(changed)
 }
 
+/// The compute an installed deployment runs its next update with, when its store keeps compute
+/// over setup: its own choices, plus setup's for a pool or container the release adds. Anything
+/// installed without a stored choice stays as it runs. `None` when setup's compute is used as sent.
+fn kept_compute(
+    existing: &DeploymentRecord,
+    release_id: &str,
+    stack: &Stack,
+    req: &StackImportRequest,
+) -> Option<alien_core::ComputeSettings> {
+    existing.import_source.as_ref()?;
+    let settings = existing.stack_settings.as_ref()?;
+    let mut kept = settings.compute.clone()?;
+    let automatic = alien_core::SetupManagement::Automatic;
+    if req.stack_settings.setup_management == automatic && settings.setup_management != automatic {
+        return None;
+    }
+    let (Some(sent), Some(installed), Some(installed_release)) = (
+        req.stack_settings.compute.as_ref(),
+        existing.stack_state.as_ref(),
+        existing.current_release_id.as_deref(),
+    ) else {
+        return Some(kept);
+    };
+    if installed_release == release_id {
+        return Some(kept);
+    }
+    let installed_pools: std::collections::HashSet<&str> = installed
+        .resources
+        .values()
+        .filter_map(|resource| resource.config.downcast_ref::<alien_core::ComputeCluster>())
+        .flat_map(|cluster| &cluster.capacity_groups)
+        .map(|group| group.group_id.as_str())
+        .collect();
+    for (pool, choice) in &sent.pools {
+        if !installed_pools.contains(pool.as_str()) {
+            kept.pools
+                .entry(pool.clone())
+                .or_insert_with(|| choice.clone());
+        }
+    }
+    for (container, choice) in &sent.containers {
+        if stack.resources.contains_key(container) && !installed.resources.contains_key(container) {
+            kept.containers
+                .entry(container.clone())
+                .or_insert_with(|| choice.clone());
+        }
+    }
+    Some(kept)
+}
+
 /// [`prepare_import_stack`] for the deployment being registered, on machines with room for its
 /// daemons, judged by what the deployment has installed and by the deployer's answers.
 ///
@@ -2777,6 +2841,7 @@ fn changed_stack_settings(
 async fn prepare_registered_stack(
     source_stack: Stack,
     req: &StackImportRequest,
+    stack_settings: &StackSettings,
     existing: Option<&DeploymentRecord>,
 ) -> crate::error::Result<Stack> {
     let nothing_installed = StackState::new(req.platform);
@@ -2802,7 +2867,7 @@ async fn prepare_registered_stack(
             })
         }),
     };
-    prepare_import_stack_for(source_stack, req, &req.stack_settings, Some(deployment)).await
+    prepare_import_stack_for(source_stack, req, stack_settings, Some(deployment)).await
 }
 
 async fn prepare_import_stack(
@@ -4175,6 +4240,64 @@ mod setup_update_authorization_tests {
             updated_at: None,
             error: None,
         }
+    }
+
+    #[test]
+    fn kept_compute_takes_setups_choice_only_for_what_the_release_adds() {
+        use alien_core::{CapacityGroup, ComputeCluster, ComputePoolSelection, ComputeSettings};
+        let fixed = |machines| ComputePoolSelection::Fixed {
+            machines,
+            machine: None,
+            failure_domains: None,
+            data_disk_gib: None,
+        };
+        let compute = |pools: &[(&str, u32)]| ComputeSettings {
+            pools: pools
+                .iter()
+                .map(|(pool, machines)| (pool.to_string(), fixed(*machines)))
+                .collect(),
+            containers: Default::default(),
+        };
+        let mut cluster = ComputeCluster::new("compute".to_string()).build();
+        cluster.capacity_groups = ["general", "unsaved"]
+            .map(|pool| CapacityGroup {
+                group_id: pool.to_string(),
+                instance_type: None,
+                profile: None,
+                min_size: 1,
+                max_size: 1,
+                scale_policy: None,
+                nested_virtualization: None,
+                data_disk_gib_range: None,
+            })
+            .to_vec();
+        let release = Stack::new("stack".to_string()).build();
+        let mut existing = record(release.clone());
+        existing.import_source = Some(alien_core::import::ImportSourceKind::Terraform);
+        existing.stack_settings.as_mut().unwrap().compute = Some(compute(&[("general", 2)]));
+        existing.stack_state.as_mut().unwrap().resources.insert(
+            "compute".to_string(),
+            StackResourceState::new_pending(
+                "compute-cluster".to_string(),
+                alien_core::Resource::new(cluster),
+                Some(ResourceLifecycle::Frozen),
+                vec![],
+            ),
+        );
+        let mut req = request();
+        req.stack_settings.compute = Some(compute(&[("general", 1), ("unsaved", 3), ("new", 1)]));
+
+        assert_eq!(
+            kept_compute(&existing, "next", &release, &req),
+            Some(compute(&[("general", 2), ("new", 1)]))
+        );
+        assert_eq!(
+            kept_compute(&existing, "release", &release, &req),
+            Some(compute(&[("general", 2)])),
+            "the installed release adds nothing"
+        );
+        existing.stack_settings.as_mut().unwrap().compute = None;
+        assert_eq!(kept_compute(&existing, "next", &release, &req), None);
     }
 
     fn stack(live_id: &str, frozen_id: &str) -> Stack {

@@ -49,6 +49,8 @@ pub struct SqliteDeploymentStore {
     routing_in_db: bool,
     /// See `DeploymentStore::enforces_endpoint_source_ranges`.
     enforces_endpoint_source_ranges: bool,
+    /// See `DeploymentStore::keeps_compute_over_setup`.
+    keeps_compute_over_setup: bool,
 }
 
 /// A setup reservation whose installer has not registered yet. The manager has
@@ -269,6 +271,7 @@ impl SqliteDeploymentStore {
             db,
             routing_in_db: false,
             enforces_endpoint_source_ranges: false,
+            keeps_compute_over_setup: false,
         }
     }
 
@@ -276,6 +279,13 @@ impl SqliteDeploymentStore {
     /// `endpointSourceRanges`, so the manager accepts a non-empty list.
     pub fn with_endpoint_source_ranges_enforced(mut self) -> Self {
         self.enforces_endpoint_source_ranges = true;
+        self
+    }
+
+    /// Declare that compute is changed outside setup, so a setup registration is prepared with
+    /// the deployment's own compute.
+    pub fn with_compute_kept_over_setup(mut self) -> Self {
+        self.keeps_compute_over_setup = true;
         self
     }
 
@@ -813,6 +823,10 @@ mod tests {
 impl DeploymentStore for SqliteDeploymentStore {
     fn enforces_endpoint_source_ranges(&self) -> bool {
         self.enforces_endpoint_source_ranges
+    }
+
+    fn keeps_compute_over_setup(&self) -> bool {
+        self.keeps_compute_over_setup
     }
 
     fn supports_acquire_exclusions(&self) -> bool {

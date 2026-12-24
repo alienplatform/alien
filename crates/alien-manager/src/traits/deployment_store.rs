@@ -871,6 +871,15 @@ pub trait DeploymentStore: Send + Sync {
         false
     }
 
+    /// Whether this store keeps an installed deployment's compute when setup registers again,
+    /// whatever the setup source sends. Registration then prepares the release with the kept
+    /// compute, which is what the update runs with; the store still gets what setup sent.
+    ///
+    /// Off by default: with no other way to change compute, setup is what changes it.
+    fn keeps_compute_over_setup(&self) -> bool {
+        false
+    }
+
     async fn set_retry_requested(
         &self,
         caller: &crate::auth::Subject,

@@ -1467,7 +1467,9 @@ async fn an_automatic_pool_whose_template_planned_a_smaller_machine_runs_the_big
 /// after setup the count is changed on the host. Returns the pool's planned size.
 async fn update_after_setup_sends(sent: u32) -> Result<u32, String> {
     let kept = settings(SetupManagement::Manual, Some("m7g.xlarge"));
-    let fixture = fixture(release("0.1")).await;
+    let mut fixture = fixture(release("0.1")).await;
+    fixture.state.deployment_store =
+        Arc::new(SqliteDeploymentStore::new(fixture.db.clone()).with_compute_kept_over_setup());
     let mut request = registration(fixture.release_id.clone(), kept.clone()).await;
     let (status, json) = register(&fixture, &request).await;
     assert!(status.is_success(), "{json:#}");
