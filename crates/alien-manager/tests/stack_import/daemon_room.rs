@@ -1461,3 +1461,58 @@ async fn an_automatic_pool_whose_template_planned_a_smaller_machine_runs_the_big
         );
     }
 }
+
+/// Setup runs again for a release that adds a setup-owned bucket, on an install that runs 2
+/// machines. Setup sends `sent` machines; the update is planned on the 2 the host keeps, because
+/// after setup the count is changed on the host. Returns the pool's planned size.
+async fn update_after_setup_sends(sent: u32) -> Result<u32, String> {
+    let kept = settings(SetupManagement::Manual, Some("m7g.xlarge"));
+    let fixture = fixture(release("0.1")).await;
+    let mut request = registration(fixture.release_id.clone(), kept.clone()).await;
+    let (status, json) = register(&fixture, &request).await;
+    assert!(status.is_success(), "{json:#}");
+    let id = serde_json::from_value::<StackImportResponse>(json)
+        .unwrap()
+        .deployment_id;
+    run(
+        &fixture,
+        &id,
+        release("0.1"),
+        request.release_id.as_deref().unwrap(),
+        DeploymentStatus::Running,
+        ResourceStatus::Running,
+    )
+    .await;
+
+    let next = release("0.1").add_extra_storage("extras");
+    let next_id = publish(&fixture, next.clone()).await;
+    let mut from_setup = kept.clone();
+    let pools = &mut from_setup.compute.as_mut().unwrap().pools;
+    let Some(ComputePoolSelection::Fixed { machines, .. }) = pools.get_mut("general") else {
+        panic!("the pool is fixed");
+    };
+    *machines = sent;
+    request = registration_with(Some(next_id), from_setup, next.clone()).await;
+    request.setup_fingerprint = "updated".to_string();
+    let (status, json) = register(&fixture, &request).await;
+    assert_eq!(status, StatusCode::OK, "{json:#}");
+
+    request.stack_settings = kept;
+    let (planned, authorized) = plan_update(&fixture, &id, next, &request).await?;
+    assert!(authorized, "setup authorized the update");
+    let cluster = planned.resources["compute"]
+        .config
+        .downcast_ref::<ComputeCluster>()
+        .unwrap();
+    Ok(cluster.capacity_groups[0].max_size)
+}
+
+#[tokio::test]
+async fn setup_run_again_with_the_kept_machine_count_authorizes_the_update() {
+    assert_eq!(update_after_setup_sends(2).await, Ok(2));
+}
+
+#[tokio::test]
+async fn setup_run_again_with_the_count_from_before_a_resize_authorizes_the_update() {
+    assert_eq!(update_after_setup_sends(1).await, Ok(2));
+}
