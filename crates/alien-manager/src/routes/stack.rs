@@ -56,8 +56,8 @@ use crate::auth::{verified_setup::VerifiedSetupImport, Role, Scope, Subject};
 use crate::error::ErrorData;
 use crate::ids;
 use crate::traits::{
-    compute_kept_over_setup, CreateImportedDeploymentParams, CreateTokenParams, DeploymentRecord,
-    ReleaseRecord, SetupLane, TokenType, UpdateImportedDeploymentParams,
+    compute_kept_over_setup, drop_removed_pools, CreateImportedDeploymentParams, CreateTokenParams,
+    DeploymentRecord, ReleaseRecord, SetupLane, TokenType, UpdateImportedDeploymentParams,
 };
 
 pub fn router() -> Router<AppState> {
@@ -786,7 +786,7 @@ async fn stack_import_as(
             compute_kept_over_setup(existing, Some(&release.id), &req.stack_settings)
         {
             drop_sizes_of_removed_containers(&mut kept, &source_stack);
-            drop_removed_pools(&mut kept, &source_stack);
+            drop_removed_pools(&mut kept, [&source_stack]);
             prepared_settings.compute = Some(kept);
         }
     }
@@ -2735,25 +2735,6 @@ pub(super) fn drop_sizes_of_removed_containers(
     });
 }
 
-/// Drops a saved pool the release no longer has: no cluster of the stack declares it and no
-/// workload runs on it. Kept compute only ever gains pools, so a release that removes one would
-/// otherwise prepare the setup run with a pool its own stack lacks.
-pub(super) fn drop_removed_pools(compute: &mut alien_core::ComputeSettings, stack: &Stack) {
-    let declared: std::collections::HashSet<String> = stack
-        .resources
-        .values()
-        .flat_map(|entry| {
-            entry
-                .config
-                .downcast_ref::<alien_core::ComputeCluster>()
-                .into_iter()
-                .flat_map(|cluster| cluster.capacity_groups.iter().map(|g| g.group_id.clone()))
-                .chain(alien_core::compute_planner::workload_pool(&entry.config))
-        })
-        .collect();
-    compute.pools.retain(|id, _| declared.contains(id));
-}
-
 /// Refuses setup choices whose change would alter the management permissions setup installed.
 ///
 /// Settings such as heartbeats remain fixed for an installation. Refusing a change inside
@@ -4350,7 +4331,7 @@ mod setup_update_authorization_tests {
             containers: Default::default(),
         };
 
-        drop_removed_pools(&mut kept, &release_d);
+        drop_removed_pools(&mut kept, [&release_d]);
 
         let mut pools: Vec<&str> = kept.pools.keys().map(String::as_str).collect();
         pools.sort_unstable();

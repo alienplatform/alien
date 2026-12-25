@@ -289,6 +289,31 @@ impl SqliteDeploymentStore {
         self
     }
 
+    /// The stacks a release holds, one per platform; `None` when the release is unknown.
+    async fn release_stacks(&self, release_id: &str) -> Result<Option<Vec<Stack>>, AlienError> {
+        let query = Query::select()
+            .column(Releases::Stack)
+            .from(Releases::Table)
+            .and_where(Expr::col(Releases::Id).eq(release_id))
+            .to_string(SqliteQueryBuilder);
+        let conn = self.db.conn().lock().await;
+        let mut rows = conn
+            .query(&query, ())
+            .await
+            .into_alien_error()
+            .context(GenericError {
+                message: "Failed to inspect the deployment's release".to_string(),
+            })?;
+        let Some(row) = rows.next().await.into_alien_error().context(GenericError {
+            message: "Failed to read the deployment's release".to_string(),
+        })?
+        else {
+            return Ok(None);
+        };
+        let stacks: HashMap<Platform, Stack> = RowParser::new(&row).json(0, "stack")?;
+        Ok(Some(stacks.into_values().collect()))
+    }
+
     /// Declare that the release channel store keeps routing in this database
     /// (the SQLite channel store on the same `db`). A retarget then checks
     /// routing in the same statement that queues it; otherwise the caller's
@@ -1073,7 +1098,7 @@ impl DeploymentStore for SqliteDeploymentStore {
             input_values,
         } = params;
         if self.keeps_compute_over_setup {
-            if let Some(kept) =
+            if let Some(mut kept) =
                 self.get_deployment(caller, deployment_id)
                     .await?
                     .and_then(|existing| {
@@ -1084,6 +1109,11 @@ impl DeploymentStore for SqliteDeploymentStore {
                         )
                     })
             {
+                if let Some(release_id) = current_release_id.as_deref() {
+                    if let Some(stacks) = self.release_stacks(release_id).await? {
+                        drop_removed_pools(&mut kept, &stacks);
+                    }
+                }
                 stack_settings.compute = Some(kept);
             }
         }

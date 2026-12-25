@@ -310,6 +310,28 @@ pub fn compute_kept_over_setup(
     Some(kept)
 }
 
+/// Drops a kept pool the target release no longer has: no cluster of its stacks declares it and
+/// no workload runs on it. Kept compute only ever gains pools, so a release that removes one
+/// would otherwise be prepared, and saved, with a pool its own stack lacks.
+pub fn drop_removed_pools<'a>(
+    compute: &mut ComputeSettings,
+    stacks: impl IntoIterator<Item = &'a Stack>,
+) {
+    let declared: HashSet<String> = stacks
+        .into_iter()
+        .flat_map(|stack| stack.resources.values())
+        .flat_map(|entry| {
+            entry
+                .config
+                .downcast_ref::<ComputeCluster>()
+                .into_iter()
+                .flat_map(|cluster| cluster.capacity_groups.iter().map(|g| g.group_id.clone()))
+                .chain(alien_core::compute_planner::workload_pool(&entry.config))
+        })
+        .collect();
+    compute.pools.retain(|id, _| declared.contains(id));
+}
+
 /// Import-owned fields replaced when setup re-registers a deployment.
 #[derive(Debug, Clone)]
 pub struct UpdateImportedDeploymentParams {
@@ -927,7 +949,8 @@ pub trait DeploymentStore: Send + Sync {
     /// Whether this store keeps an installed deployment's compute when setup registers again,
     /// whatever the setup source sends. Registration then prepares the release with the kept
     /// compute, which is what the update runs with. The store still gets what setup sent, and
-    /// saves [`compute_kept_over_setup`].
+    /// saves [`compute_kept_over_setup`] without the pools the release removes
+    /// ([`drop_removed_pools`]).
     ///
     /// Off by default: with no other way to change compute, setup is what changes it.
     fn keeps_compute_over_setup(&self) -> bool {

@@ -1560,3 +1560,22 @@ async fn setup_run_again_for_a_release_without_a_sized_container_authorizes_the_
         Ok((kept, 2))
     );
 }
+
+/// A pool the release removes is not saved again from the kept compute (ALIEN-9805).
+#[tokio::test]
+async fn setup_run_again_for_a_release_without_a_pool_saves_no_choice_for_it() {
+    let mut installed = release("0.1");
+    let mut batch = installed.resources["worker"].clone();
+    let container = batch.config.downcast_mut::<Container>().unwrap();
+    container.id = "batch".to_string();
+    container.pool = Some("jobs".to_string());
+    installed.resources.insert("batch".to_string(), batch);
+    let mut kept = settings_with(2);
+    let pools = &mut kept.compute.as_mut().unwrap().pools;
+    pools.insert("jobs".to_string(), pools["general"].clone());
+    let next = release("0.1").add_extra_storage("extras");
+    assert_eq!(
+        update_after_setup_runs_again(installed, kept, next, settings_with(1)).await,
+        Ok((settings_with(2), 2))
+    );
+}
