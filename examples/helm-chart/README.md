@@ -127,7 +127,7 @@ a release is named by its commit.
 
 <!-- verify -->
 ```sh
-alien init --non-interactive
+alien init --chart chart --non-interactive
 git add -A
 git diff --cached --stat
 cat alien.yaml

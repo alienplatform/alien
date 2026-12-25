@@ -38,14 +38,13 @@ and approve the code in your browser.
 alien login
 ```
 
-Return to the project directory. `alien init` finds the chart and the Terraform folder, writes
-`alien.yaml` with both templates and adds the operator to the chart. Read the changes with
-`git status` and `git diff` (or `git show` if `alien init` committed them), and commit them if they
-aren't yet.
+Return to the project directory. `alien init --chart chart` finds the Terraform folder beside the
+chart, writes `alien.yaml` with both templates and adds the operator to the chart. It leaves the
+changes uncommitted: read them with `git status` and `git diff`, then commit them.
 
 <!-- verify -->
 ```sh
-alien init --non-interactive
+alien init --chart chart --non-interactive
 git status --short
 git diff
 cat alien.yaml
