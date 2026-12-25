@@ -83,13 +83,15 @@ git init --quiet && git add -A && git commit --quiet -m "Acme's product"
 Sign in outside the project directory, initialize Alien, and publish the first release.
 `alien.yaml` already declares all six built images, all four third-party images, and `install.yaml`.
 `alien init` replaces the placeholder root key ID with yours, adds the operator subchart dependency
-and pull Secret, and commits the changes.
+and pull Secret, and leaves the changes for you to read and commit.
 
 <!-- verify -->
 ```sh
 (cd .. && alien login)
-alien init --non-interactive --values install.yaml
-git show --stat
+alien init --chart chart --non-interactive
+git add -A
+git diff --cached --stat
+git commit --quiet -m "Add Alien"
 alien check
 alien release --json
 ```
