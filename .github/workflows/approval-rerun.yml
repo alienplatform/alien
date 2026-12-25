@@ -18,7 +18,7 @@ jobs:
   rerun:
     name: Rerun the approval check
     if: github.event.review.state == 'approved' && github.event.review.user.login == 'greptile-apps[bot]'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Rerun the head's approval check
