@@ -1098,23 +1098,27 @@ impl DeploymentStore for SqliteDeploymentStore {
             input_values,
         } = params;
         if self.keeps_compute_over_setup {
-            if let Some(mut kept) =
-                self.get_deployment(caller, deployment_id)
-                    .await?
-                    .and_then(|existing| {
-                        compute_kept_over_setup(
-                            &existing,
-                            current_release_id.as_deref(),
-                            &stack_settings,
-                        )
-                    })
-            {
-                if let Some(release_id) = current_release_id.as_deref() {
-                    if let Some(stacks) = self.release_stacks(release_id).await? {
-                        drop_removed_pools(&mut kept, &stacks);
+            if let Some(existing) = self.get_deployment(caller, deployment_id).await? {
+                if let Some(mut kept) = compute_kept_over_setup(
+                    &existing,
+                    current_release_id.as_deref(),
+                    &stack_settings,
+                ) {
+                    if let Some((installed, target)) = existing
+                        .current_release_id
+                        .as_deref()
+                        .zip(current_release_id.as_deref())
+                        .filter(|(installed, target)| installed != target)
+                    {
+                        if let (Some(installed), Some(target)) = (
+                            self.release_stacks(installed).await?,
+                            self.release_stacks(target).await?,
+                        ) {
+                            drop_removed_pools(&mut kept, &installed, &target);
+                        }
                     }
+                    stack_settings.compute = Some(kept);
                 }
-                stack_settings.compute = Some(kept);
             }
         }
         // The import route supplies a complete ownership-aware state: freshly

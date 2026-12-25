@@ -56,8 +56,8 @@ use crate::auth::{verified_setup::VerifiedSetupImport, Role, Scope, Subject};
 use crate::error::ErrorData;
 use crate::ids;
 use crate::traits::{
-    compute_kept_over_setup, drop_removed_pools, CreateImportedDeploymentParams, CreateTokenParams,
-    DeploymentRecord, ReleaseRecord, SetupLane, TokenType, UpdateImportedDeploymentParams,
+    compute_kept_over_setup, CreateImportedDeploymentParams, CreateTokenParams, DeploymentRecord,
+    ReleaseRecord, SetupLane, TokenType, UpdateImportedDeploymentParams,
 };
 
 pub fn router() -> Router<AppState> {
@@ -786,7 +786,6 @@ async fn stack_import_as(
             compute_kept_over_setup(existing, Some(&release.id), &req.stack_settings)
         {
             drop_sizes_of_removed_containers(&mut kept, &source_stack);
-            drop_removed_pools(&mut kept, [&source_stack]);
             prepared_settings.compute = Some(kept);
         }
     }
@@ -4282,10 +4281,11 @@ mod setup_update_authorization_tests {
         );
     }
 
-    /// Release D drops pool `jobs`: the compute kept over setup must lose it, or the setup run is
-    /// prepared with a pool the release's own stack no longer has (ALIEN-9805).
+    /// Release D drops pool `jobs`, which the installed release C named: the compute kept over
+    /// setup must lose it, or it is saved with a pool the release no longer has (ALIEN-9805).
     #[test]
     fn kept_compute_loses_a_pool_the_release_removes() {
+        use crate::traits::drop_removed_pools;
         use alien_core::{CapacityGroup, ComputeCluster, ComputePoolSelection, ComputeSettings};
         let fixed = |machines| ComputePoolSelection::Fixed {
             machines,
@@ -4319,26 +4319,38 @@ mod setup_update_authorization_tests {
             .permissions("web".to_string())
             .pool("telemetry".to_string())
             .build();
+        let mut batch = collector.clone();
+        batch.id = "batch".to_string();
+        batch.pool = Some("jobs".to_string());
+        let release_c = Stack::new("stack".to_string())
+            .add(cluster.clone(), ResourceLifecycle::Frozen)
+            .add(collector.clone(), ResourceLifecycle::Live)
+            .add(batch, ResourceLifecycle::Live)
+            .build();
         let release_d = Stack::new("stack".to_string())
             .add(cluster, ResourceLifecycle::Frozen)
             .add(collector, ResourceLifecycle::Live)
             .build();
         let mut kept = ComputeSettings {
-            pools: [("general", 2), ("telemetry", 2), ("jobs", 2)]
+            pools: [("general", 2), ("telemetry", 2), ("jobs", 2), ("generated", 1)]
                 .into_iter()
                 .map(|(pool, machines)| (pool.to_string(), fixed(machines)))
                 .collect(),
             containers: Default::default(),
         };
 
-        drop_removed_pools(&mut kept, [&release_d]);
+        let mut same = kept.clone();
+        drop_removed_pools(&mut same, [&release_c], [&release_c]);
+        assert_eq!(same, kept, "the installed release removes nothing");
+
+        drop_removed_pools(&mut kept, [&release_c], [&release_d]);
 
         let mut pools: Vec<&str> = kept.pools.keys().map(String::as_str).collect();
         pools.sort_unstable();
         assert_eq!(
             pools,
-            ["general", "telemetry"],
-            "a cluster's group and a workload's pool stay; the removed pool goes"
+            ["general", "generated", "telemetry"],
+            "the pool only the installed release names goes; one no release names stays"
         );
     }
 

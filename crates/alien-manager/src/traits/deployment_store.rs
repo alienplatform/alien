@@ -310,14 +310,26 @@ pub fn compute_kept_over_setup(
     Some(kept)
 }
 
-/// Drops a kept pool the target release no longer has: no cluster of its stacks declares it and
-/// no workload runs on it. Kept compute only ever gains pools, so a release that removes one
-/// would otherwise be prepared, and saved, with a pool its own stack lacks.
+/// Drops the kept choice of a pool the installed release's stacks name and the target release's
+/// don't: that release removed it. Kept compute only ever gains pools, so the update would
+/// otherwise be prepared, and saved, with a pool its own stack lacks. A pool no release names,
+/// such as one a stack mutation adds, stays.
 pub fn drop_removed_pools<'a>(
     compute: &mut ComputeSettings,
-    stacks: impl IntoIterator<Item = &'a Stack>,
+    installed: impl IntoIterator<Item = &'a Stack>,
+    target: impl IntoIterator<Item = &'a Stack>,
 ) {
-    let declared: HashSet<String> = stacks
+    let target = declared_pools(target);
+    let removed: HashSet<String> = declared_pools(installed)
+        .into_iter()
+        .filter(|pool| !target.contains(pool))
+        .collect();
+    compute.pools.retain(|id, _| !removed.contains(id));
+}
+
+/// The pools a release's stacks name: a cluster's capacity groups and the workloads' pools.
+fn declared_pools<'a>(stacks: impl IntoIterator<Item = &'a Stack>) -> HashSet<String> {
+    stacks
         .into_iter()
         .flat_map(|stack| stack.resources.values())
         .flat_map(|entry| {
@@ -328,8 +340,7 @@ pub fn drop_removed_pools<'a>(
                 .flat_map(|cluster| cluster.capacity_groups.iter().map(|g| g.group_id.clone()))
                 .chain(alien_core::compute_planner::workload_pool(&entry.config))
         })
-        .collect();
-    compute.pools.retain(|id, _| declared.contains(id));
+        .collect()
 }
 
 /// Import-owned fields replaced when setup re-registers a deployment.
