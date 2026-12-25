@@ -786,6 +786,7 @@ async fn stack_import_as(
             compute_kept_over_setup(existing, Some(&release.id), &req.stack_settings)
         {
             drop_sizes_of_removed_containers(&mut kept, &source_stack);
+            drop_removed_pools(&mut kept, &source_stack);
             prepared_settings.compute = Some(kept);
         }
     }
@@ -2734,6 +2735,25 @@ pub(super) fn drop_sizes_of_removed_containers(
     });
 }
 
+/// Drops a saved pool the release no longer has: no cluster of the stack declares it and no
+/// workload runs on it. Kept compute only ever gains pools, so a release that removes one would
+/// otherwise prepare the setup run with a pool its own stack lacks.
+pub(super) fn drop_removed_pools(compute: &mut alien_core::ComputeSettings, stack: &Stack) {
+    let declared: std::collections::HashSet<String> = stack
+        .resources
+        .values()
+        .flat_map(|entry| {
+            entry
+                .config
+                .downcast_ref::<alien_core::ComputeCluster>()
+                .into_iter()
+                .flat_map(|cluster| cluster.capacity_groups.iter().map(|g| g.group_id.clone()))
+                .chain(alien_core::compute_planner::workload_pool(&entry.config))
+        })
+        .collect();
+    compute.pools.retain(|id, _| declared.contains(id));
+}
+
 /// Refuses setup choices whose change would alter the management permissions setup installed.
 ///
 /// Settings such as heartbeats remain fixed for an installation. Refusing a change inside
@@ -4278,6 +4298,66 @@ mod setup_update_authorization_tests {
         assert_eq!(
             compute_kept_over_setup(&existing, Some("next"), &req.stack_settings),
             None
+        );
+    }
+
+    /// Release D drops pool `jobs`: the compute kept over setup must lose it, or the setup run is
+    /// prepared with a pool the release's own stack no longer has (ALIEN-9805).
+    #[test]
+    fn kept_compute_loses_a_pool_the_release_removes() {
+        use alien_core::{CapacityGroup, ComputeCluster, ComputePoolSelection, ComputeSettings};
+        let fixed = |machines| ComputePoolSelection::Fixed {
+            machines,
+            machine: None,
+            failure_domains: None,
+            data_disk_gib: None,
+        };
+        let mut cluster = ComputeCluster::new("compute".to_string()).build();
+        cluster.capacity_groups = vec![CapacityGroup {
+            group_id: "general".to_string(),
+            instance_type: None,
+            profile: None,
+            min_size: 1,
+            max_size: 3,
+            scale_policy: None,
+            nested_virtualization: None,
+            data_disk_gib_range: None,
+        }];
+        let collector = alien_core::Container::new("collector".to_string())
+            .code(alien_core::ContainerCode::Image {
+                image: "collector:latest".to_string(),
+            })
+            .cpu(alien_core::ResourceSpec {
+                min: "1".to_string(),
+                desired: "1".to_string(),
+            })
+            .memory(alien_core::ResourceSpec {
+                min: "1Gi".to_string(),
+                desired: "1Gi".to_string(),
+            })
+            .permissions("web".to_string())
+            .pool("telemetry".to_string())
+            .build();
+        let release_d = Stack::new("stack".to_string())
+            .add(cluster, ResourceLifecycle::Frozen)
+            .add(collector, ResourceLifecycle::Live)
+            .build();
+        let mut kept = ComputeSettings {
+            pools: [("general", 2), ("telemetry", 2), ("jobs", 2)]
+                .into_iter()
+                .map(|(pool, machines)| (pool.to_string(), fixed(machines)))
+                .collect(),
+            containers: Default::default(),
+        };
+
+        drop_removed_pools(&mut kept, &release_d);
+
+        let mut pools: Vec<&str> = kept.pools.keys().map(String::as_str).collect();
+        pools.sort_unstable();
+        assert_eq!(
+            pools,
+            ["general", "telemetry"],
+            "a cluster's group and a workload's pool stay; the removed pool goes"
         );
     }
 
