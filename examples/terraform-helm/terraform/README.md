@@ -35,9 +35,7 @@ to install into, such as `~/.kube/config`. To skip the question next time, put i
 kubeconfig = "~/.kube/config"
 ```
 
-Review the plan before approving. Terraform reports
-`Value for undeclared variable` for `images`, `release_digest` and `enrollment_id`: the page
-writes them for every Terraform install, and this folder does not use them.
+Review the plan before approving.
 
 For a link made with `--runtime eks`, `gke` or `aks`, the page's file also sets `identity_proof = true`.
 The chart passes it to the operator, which proves its cloud identity when it registers.
