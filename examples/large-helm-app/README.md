@@ -62,9 +62,6 @@ The chart's checks render it with every setting below and check each workload (n
 
 ## Release with Alien
 
-Not released yet: the `alien` CLI that does this replaces today's `alien`, whose `alien init`
-starts a new project from a template instead. This section describes it ahead of that release.
-
 Registration runs at Helm hook weight `-80` and creates the pull Secret. Pre-install hooks
 that need it must have a weight greater than `-80`. Acme's migration uses the default weight `0`.
 
@@ -72,15 +69,17 @@ Start in a clean copy of this folder in its own Git repository. Use Bash, Docker
 Helm 3, kubectl, jq and the Alien CLI that supports Helm releases. The cluster needs a default
 StorageClass. For a plain Helm install instead, skip to [Install with Helm](#install-with-helm).
 
-Sign in outside the project and approve the code in your browser. Then initialize the project.
+Sign in outside the project and approve the code in your browser. Then prepare the project.
 `alien.yaml` already lists all six builds, the four images to copy and the values file.
-`alien init` replaces the example root key ID with yours, adds the operator dependency and
-pull secret, removes the archive exclusion from `chart/.helmignore`, and leaves those changes for you to read
-and commit before releasing.
+`alien prepare` makes the project's signing keys outside the repository and writes their root key
+ID in place of the example one, adds the operator dependency and pull secret, removes the archive
+exclusion from `chart/.helmignore`, and leaves those changes for you to read and commit before
+releasing. `alien check` then says that `alien.yaml` and the chart agree.
 
 ```sh
 (cd .. && alien login)
-alien init --chart chart --non-interactive
+alien prepare
+alien check
 git add -A
 git diff --cached --stat
 git commit --quiet -m "Add Alien"
@@ -156,7 +155,7 @@ Continue to [Remove](#remove).
 
 ## Install with Helm
 
-Start from the chart before `alien init`. Set `REGISTRY` to a registry the cluster can pull from
+Start from the chart before `alien prepare`. Set `REGISTRY` to a registry the cluster can pull from
 and `NAMESPACE` to the namespace for this install. Run the following in Bash.
 
 ```sh

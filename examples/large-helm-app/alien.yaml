@@ -1,6 +1,6 @@
 version: 1
 name: acme
-# alien init replaces this example key ID with yours.
+# alien prepare replaces this example key ID with yours.
 root: sha256:0000000000000000000000000000000000000000000000000000000000000000
 cli: acmectl
 templates:
