@@ -310,6 +310,39 @@ pub fn compute_kept_over_setup(
     Some(kept)
 }
 
+/// Drops the kept choice of a pool the installed release's stacks name and the target release's
+/// don't: that release removed it. Kept compute only ever gains pools, so the update would
+/// otherwise be prepared, and saved, with a pool its own stack lacks. A pool no release names,
+/// such as one a stack mutation adds, stays.
+pub fn drop_removed_pools<'a>(
+    compute: &mut ComputeSettings,
+    installed: impl IntoIterator<Item = &'a Stack>,
+    target: impl IntoIterator<Item = &'a Stack>,
+) {
+    let target = declared_pools(target);
+    let removed: HashSet<String> = declared_pools(installed)
+        .into_iter()
+        .filter(|pool| !target.contains(pool))
+        .collect();
+    compute.pools.retain(|id, _| !removed.contains(id));
+}
+
+/// The pools a release's stacks name: a cluster's capacity groups and the workloads' pools.
+fn declared_pools<'a>(stacks: impl IntoIterator<Item = &'a Stack>) -> HashSet<String> {
+    stacks
+        .into_iter()
+        .flat_map(|stack| stack.resources.values())
+        .flat_map(|entry| {
+            entry
+                .config
+                .downcast_ref::<ComputeCluster>()
+                .into_iter()
+                .flat_map(|cluster| cluster.capacity_groups.iter().map(|g| g.group_id.clone()))
+                .chain(alien_core::compute_planner::workload_pool(&entry.config))
+        })
+        .collect()
+}
+
 /// Import-owned fields replaced when setup re-registers a deployment.
 #[derive(Debug, Clone)]
 pub struct UpdateImportedDeploymentParams {
@@ -927,7 +960,8 @@ pub trait DeploymentStore: Send + Sync {
     /// Whether this store keeps an installed deployment's compute when setup registers again,
     /// whatever the setup source sends. Registration then prepares the release with the kept
     /// compute, which is what the update runs with. The store still gets what setup sent, and
-    /// saves [`compute_kept_over_setup`].
+    /// saves [`compute_kept_over_setup`] without the pools the release removes
+    /// ([`drop_removed_pools`]).
     ///
     /// Off by default: with no other way to change compute, setup is what changes it.
     fn keeps_compute_over_setup(&self) -> bool {

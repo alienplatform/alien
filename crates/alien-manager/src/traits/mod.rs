@@ -30,7 +30,7 @@ pub use credential_resolver::{
 };
 pub(crate) use deployment_store::deployment_status_from_record;
 pub use deployment_store::{
-    compute_kept_over_setup, AcquiredDeployment, CreateDeploymentGroupParams,
+    compute_kept_over_setup, drop_removed_pools, AcquiredDeployment, CreateDeploymentGroupParams,
     CreateDeploymentParams, CreateImportedDeploymentParams, DeploymentAcquireMode,
     DeploymentAcquireResult, DeploymentAcquireUnavailableReason, DeploymentFilter,
     DeploymentGroupRecord, DeploymentGroupSetup, DeploymentRecord, DeploymentStore, ReconcileData,
