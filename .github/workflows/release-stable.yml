@@ -94,7 +94,8 @@ jobs:
               qualified-ai-gateway qualified-bindings \
               qualified-client-sdks qualified-crates \
               qualified-image-digests qualified-npm \
-              qualified-python-linux-aarch64 qualified-python-linux-x86_64 \
+              qualified-python-linux-aarch64 qualified-python-linux-riscv64 \
+              qualified-python-linux-x86_64 \
               qualified-python-macos-aarch64 qualified-python-macos-x86_64; do
               if ! jq -e --arg name "$required" 'index($name) != null' \
                 <<< "$available_artifacts" >/dev/null; then
@@ -240,8 +241,8 @@ jobs:
           import urllib.request
 
           wheels = sorted(glob.glob("dist/*.whl"))
-          if len(wheels) != 4:
-              raise SystemExit(f"expected four qualified wheels, found {wheels}")
+          if len(wheels) != 5:
+              raise SystemExit(f"expected five qualified wheels, found {wheels}")
           expected = {
               os.path.basename(path): hashlib.sha256(open(path, "rb").read()).hexdigest()
               for path in wheels
