@@ -1,6 +1,6 @@
 {
   "name": "@alienplatform/core",
-  "version": "3.3.82",
+  "version": "3.3.83",
   "type": "module",
   "files": [
     "dist"
