@@ -123,14 +123,15 @@ for role in roles/serviceusage.serviceUsageAdmin roles/iam.serviceAccountAdmin r
 done
 
 gcloud iam service-accounts keys create target-bootstrap.json --iam-account "$SA" --project "$PROJECT"
-gh secret set TEST_GCP_TARGET_SA_KEY --repo alienplatform/alien < target-bootstrap.json
-gh variable set TEST_GCP_TARGET_PROJECT_ID --repo alienplatform/alien --body "$PROJECT"
+export TF_VAR_google_target_service_account_key="$(cat target-bootstrap.json)"
+export TF_VAR_google_target_project_id="$PROJECT"
 ```
 
 When replacing the target project in the same Terraform Cloud workspace, remove
-the old target-project GCP resources from state before the next apply. The next
-CI setup run will recreate them in the new project and regenerate `.env.test`
-from Terraform outputs.
+the old target-project GCP resources from state before the next apply. Then run
+`terraform apply` in the same shell, which recreates them in the new project, and
+`./scripts/gen-env-test.sh`, which regenerates `.env.test` from the Terraform
+outputs. Both are run by hand. Delete `target-bootstrap.json` afterwards.
 
 ### Generating .env.test and alien-manager.test.toml
 
