@@ -291,6 +291,14 @@ pub async fn handle_update_pending(
         })
     })?;
 
+    if let Some(metadata) = current.runtime_metadata.as_ref() {
+        crate::initial_setup::lower_idle_pools_of_first_rollout(
+            metadata,
+            &mut stack_state,
+            current.platform,
+        );
+    }
+
     // Older deployments may not have saved a prepared stack. Keep release-based
     // compatibility checks and allocation pruning for those deployments.
     let old_stack_for_comparison = current
@@ -522,13 +530,17 @@ pub async fn handle_update_pending(
         current.platform,
     )?;
     alien_core::remove_declined_live_resources(&mut mutated_stack, &unused_identities);
+    let installed_pools = crate::idle_pools::with_pools_at_zero(
+        old_stack_for_comparison
+            .as_deref()
+            .unwrap_or(&nothing_installed),
+        &stack_state,
+    );
     crate::idle_pools::lower_idle_pools(
         &mut mutated_stack,
         current.platform,
         Some(crate::idle_pools::InstalledPools {
-            stack: old_stack_for_comparison
-                .as_deref()
-                .unwrap_or(&nothing_installed),
+            stack: &installed_pools,
             target_ids: &target_ids,
         }),
     );

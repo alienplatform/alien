@@ -9,9 +9,9 @@
 
 use alien_core::{
     compute_planner::workload_pool, CapacityGroup, CapacityGroupScalePolicy, ComputeCluster,
-    Container, Daemon, Platform, Stack,
+    Container, Daemon, Platform, Stack, StackState,
 };
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 
 /// What an update knows about the install it changes.
 pub(crate) struct InstalledPools<'a> {
@@ -61,6 +61,42 @@ pub(crate) fn lower_idle_pools(
         }
     }
     !idle.is_empty()
+}
+
+/// `installed` with the pools its cluster holds at zero. The first rollout of a registered install
+/// lowers only the cluster, and a rollout that fails leaves the stored stack with the counts setup
+/// registered: its retry must not start the machine after all.
+pub(crate) fn with_pools_at_zero<'a>(
+    installed: &'a Stack,
+    stack_state: &StackState,
+) -> Cow<'a, Stack> {
+    let mut installed = Cow::Borrowed(installed);
+    for (cluster_id, resource) in &stack_state.resources {
+        let Some(cluster) = resource.config.downcast_ref::<ComputeCluster>() else {
+            continue;
+        };
+        for pool in cluster
+            .capacity_groups
+            .iter()
+            .filter(|pool| pool.min_size == 0)
+        {
+            if let Some(group) = installed
+                .to_mut()
+                .resources
+                .get_mut(cluster_id)
+                .and_then(|entry| entry.config.downcast_mut::<ComputeCluster>())
+                .and_then(|cluster| {
+                    cluster
+                        .capacity_groups
+                        .iter_mut()
+                        .find(|group| group.group_id == pool.group_id)
+                })
+            {
+                group.min_size = 0;
+            }
+        }
+    }
+    installed
 }
 
 impl InstalledPools<'_> {

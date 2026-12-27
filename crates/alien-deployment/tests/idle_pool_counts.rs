@@ -170,6 +170,18 @@ async fn update_to(
     target: Stack,
     config: DeploymentConfig,
 ) -> alien_deployment::Result<RuntimeMetadata> {
+    let state = running(metadata.prepared_stack.as_ref().unwrap());
+    let updated = update_state(metadata, state, target, config).await?;
+    Ok(updated.runtime_metadata.unwrap())
+}
+
+/// Runs the update step to `target` on an install with these resources.
+async fn update_state(
+    metadata: RuntimeMetadata,
+    stack_state: StackState,
+    target: Stack,
+    config: DeploymentConfig,
+) -> alien_deployment::Result<DeploymentState> {
     let release = |stack| ReleaseInfo {
         release_id: Some("release".into()),
         version: None,
@@ -183,7 +195,7 @@ async fn update_to(
         platform: Platform::Aws,
         current_release: Some(release(declared())),
         target_release: Some(release(target)),
-        stack_state: Some(running(metadata.prepared_stack.as_ref().unwrap())),
+        stack_state: Some(stack_state),
         error: None,
         environment_info: None,
         runtime_metadata: Some(metadata),
@@ -194,7 +206,7 @@ async fn update_to(
         .await?
         .state;
     assert_eq!(updated.status, DeploymentStatus::Updating);
-    Ok(updated.runtime_metadata.unwrap())
+    Ok(updated)
 }
 
 /// The same release again, its target saved as the next baseline without running cloud
@@ -241,10 +253,8 @@ async fn a_plain_release_keeps_the_idle_machine_an_older_install_runs() {
     assert_eq!((min, max), (1, 1));
 }
 
-/// A release that adds a pool needs setup again. Setup prepares every count as chosen and records
-/// the installed stack, where the idle pool is already at zero. The update must accept that record.
-#[tokio::test]
-async fn setup_run_again_for_a_new_pool_is_accepted_while_another_pool_is_at_zero() {
+/// The release with a second pool, `added`, and the choice setup sends for it.
+fn with_an_added_pool() -> (Stack, DeploymentConfig) {
     let mut target = declared();
     let cluster = target
         .resources
@@ -265,7 +275,26 @@ async fn setup_run_again_for_a_new_pool_is_accepted_while_another_pool_is_at_zer
     let pools = &mut config.stack_settings.compute.as_mut().unwrap().pools;
     let chosen = pools["extra"].clone();
     pools.insert("added".into(), chosen);
+    (target, config)
+}
 
+fn authorized(before: &Stack, registered: &Stack) -> SetupUpdateAuthorization {
+    SetupUpdateAuthorization {
+        nonce: "rerun".into(),
+        baseline_frozen_digest: before.setup_update_digest(),
+        target_frozen_digest: registered.setup_update_digest(),
+        release_id: "release".into(),
+        setup_target: "target".into(),
+        setup_fingerprint: "fingerprint".into(),
+        setup_fingerprint_version: 1,
+    }
+}
+
+/// A release that adds a pool needs setup again. Setup prepares every count as chosen and records
+/// the installed stack, where the idle pool is already at zero. The update must accept that record.
+#[tokio::test]
+async fn setup_run_again_for_a_new_pool_is_accepted_while_another_pool_is_at_zero() {
+    let (target, config) = with_an_added_pool();
     let mut metadata = installed(false).await;
     let before = metadata.prepared_stack.clone().unwrap();
     assert_eq!(pool(&before).0, 0);
@@ -278,15 +307,7 @@ async fn setup_run_again_for_a_new_pool_is_accepted_while_another_pool_is_at_zer
         .await
         .expect("setup prepares the release");
     alien_core::remove_declined_live_resources(&mut registered, &["telemetry".to_string()]);
-    metadata.setup_update_authorization = Some(SetupUpdateAuthorization {
-        nonce: "rerun".into(),
-        baseline_frozen_digest: before.setup_update_digest(),
-        target_frozen_digest: registered.setup_update_digest(),
-        release_id: "release".into(),
-        setup_target: "target".into(),
-        setup_fingerprint: "fingerprint".into(),
-        setup_fingerprint_version: 1,
-    });
+    metadata.setup_update_authorization = Some(authorized(&before, &registered));
     let updated = update_to(metadata, target, config)
         .await
         .expect("setup ran again for this release");
@@ -340,4 +361,97 @@ async fn the_first_setup_step_of_a_registered_install_lowers_its_idle_pool() {
         let stack = metadata.prepared_stack.as_ref().unwrap();
         assert_eq!(pool(stack).0, 0, "{authority:?}");
     }
+}
+
+/// What a setup import records for `stack` with the input off, before anything is created.
+async fn registered_by_setup(stack: Stack, config: &DeploymentConfig) -> RuntimeMetadata {
+    let mut registered = alien_preflights::runner::PreflightRunner::new()
+        .apply_mutations(stack, &StackState::new(Platform::Aws), config)
+        .await
+        .expect("registration prepares the release");
+    alien_core::remove_declined_live_resources(&mut registered, &["telemetry".to_string()]);
+    RuntimeMetadata {
+        prepared_stack: Some(registered),
+        first_setup_machines_unselected: true,
+        initial_setup_authority: InitialSetupAuthority::ImportedHandoff,
+        ..Default::default()
+    }
+}
+
+/// An embedding platform that records the imported release as current starts the first rollout at
+/// UpdatePending, so the setup step above never runs. The registered cluster has no machines yet:
+/// it is still a new install, and its idle pool starts at zero.
+#[tokio::test]
+async fn the_first_rollout_of_a_registered_install_lowers_its_idle_pool() {
+    let config = config(false);
+    let metadata = registered_by_setup(declared(), &config).await;
+    let registered = metadata.prepared_stack.clone().unwrap();
+    assert_eq!(pool(&registered).0, 1, "registration prepares every count");
+
+    // The marker stays on an install that never ran the setup step, so the cluster decides.
+    for (cluster_status, expected) in [
+        (ResourceStatus::Provisioning, 0),
+        (ResourceStatus::Running, 1),
+    ] {
+        let mut state = running(&registered);
+        state.resources.get_mut("compute").unwrap().status = cluster_status;
+        let updated = update_state(metadata.clone(), state, declared(), config.clone())
+            .await
+            .expect("the first rollout needs no more setup");
+        let stack_state = updated.stack_state.as_ref().unwrap();
+        let metadata = updated.runtime_metadata.as_ref().unwrap();
+        let target = metadata.pending_prepared_stack.as_ref().unwrap();
+        assert_eq!(pool(target).0, expected, "{cluster_status:?}: the target");
+        let cluster = stack_state.resources["compute"]
+            .config
+            .downcast_ref::<ComputeCluster>()
+            .expect("the cluster");
+        assert_eq!(
+            cluster.capacity_groups[0].min_size, expected,
+            "{cluster_status:?}: the registered cluster"
+        );
+    }
+}
+
+/// The stored stack keeps the counts setup registered until a rollout succeeds. The retry of one
+/// that failed after it created the cluster must leave the idle pool at zero.
+#[tokio::test]
+async fn a_retry_of_a_failed_first_rollout_leaves_the_idle_pool_at_zero() {
+    let config = config(false);
+    let metadata = registered_by_setup(declared(), &config).await;
+    let mut state = running(metadata.prepared_stack.as_ref().unwrap());
+    state.resources.get_mut("compute").unwrap().status = ResourceStatus::Provisioning;
+    let mut failed = update_state(metadata, state, declared(), config.clone())
+        .await
+        .expect("the first rollout");
+    let mut state = failed.stack_state.take().unwrap();
+    state.resources.get_mut("compute").unwrap().status = ResourceStatus::Running;
+
+    let retried = update_state(failed.runtime_metadata.unwrap(), state, declared(), config)
+        .await
+        .expect("the retry");
+    let target = retried.runtime_metadata.unwrap().pending_prepared_stack;
+    assert_eq!(pool(&target.unwrap()).0, 0);
+}
+
+/// Setup that runs again before the first rollout created the cluster is authorized for the digest
+/// of the registered stack, counts included.
+#[tokio::test]
+async fn setup_run_again_before_the_first_rollout_is_accepted() {
+    let (target, target_config) = with_an_added_pool();
+    let mut metadata = registered_by_setup(declared(), &config(false)).await;
+    let before = metadata.prepared_stack.clone().unwrap();
+    let registered = registered_by_setup(target.clone(), &target_config)
+        .await
+        .prepared_stack
+        .unwrap();
+    metadata.setup_update_authorization = Some(authorized(&before, &registered));
+    let mut state = running(&before);
+    state.resources.get_mut("compute").unwrap().status = ResourceStatus::Provisioning;
+
+    let updated = update_state(metadata, state, target, target_config)
+        .await
+        .expect("setup ran again for this release");
+    let stack = updated.runtime_metadata.unwrap().pending_prepared_stack;
+    assert_eq!(pool(&stack.unwrap()).0, 0, "the idle pool starts at zero");
 }
