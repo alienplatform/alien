@@ -170,6 +170,18 @@ async fn update_to(
     target: Stack,
     config: DeploymentConfig,
 ) -> alien_deployment::Result<RuntimeMetadata> {
+    let state = running(metadata.prepared_stack.as_ref().unwrap());
+    let updated = update_state(metadata, state, target, config).await?;
+    Ok(updated.runtime_metadata.unwrap())
+}
+
+/// Runs the update step to `target` on an install with these resources.
+async fn update_state(
+    metadata: RuntimeMetadata,
+    stack_state: StackState,
+    target: Stack,
+    config: DeploymentConfig,
+) -> alien_deployment::Result<DeploymentState> {
     let release = |stack| ReleaseInfo {
         release_id: Some("release".into()),
         version: None,
@@ -183,7 +195,7 @@ async fn update_to(
         platform: Platform::Aws,
         current_release: Some(release(declared())),
         target_release: Some(release(target)),
-        stack_state: Some(running(metadata.prepared_stack.as_ref().unwrap())),
+        stack_state: Some(stack_state),
         error: None,
         environment_info: None,
         runtime_metadata: Some(metadata),
@@ -194,7 +206,7 @@ async fn update_to(
         .await?
         .state;
     assert_eq!(updated.status, DeploymentStatus::Updating);
-    Ok(updated.runtime_metadata.unwrap())
+    Ok(updated)
 }
 
 /// The same release again, its target saved as the next baseline without running cloud
@@ -339,5 +351,52 @@ async fn the_first_setup_step_of_a_registered_install_lowers_its_idle_pool() {
         let metadata = stepped.runtime_metadata.unwrap();
         let stack = metadata.prepared_stack.as_ref().unwrap();
         assert_eq!(pool(stack).0, 0, "{authority:?}");
+    }
+}
+
+/// An embedding platform that records the imported release as current starts the first rollout at
+/// UpdatePending, so the setup step above never runs. The registered cluster has no machines yet:
+/// it is still a new install, and its idle pool starts at zero.
+#[tokio::test]
+async fn the_first_rollout_of_a_registered_install_lowers_its_idle_pool() {
+    let config = config(false);
+    let mut registered = alien_preflights::runner::PreflightRunner::new()
+        .apply_mutations(declared(), &StackState::new(Platform::Aws), &config)
+        .await
+        .expect("registration prepares the release");
+    alien_core::remove_declined_live_resources(&mut registered, &["telemetry".to_string()]);
+    assert_eq!(pool(&registered).0, 1, "registration prepares every count");
+    let metadata = RuntimeMetadata {
+        prepared_stack: Some(registered.clone()),
+        first_setup_machines_unselected: true,
+        initial_setup_authority: InitialSetupAuthority::ImportedHandoff,
+        ..Default::default()
+    };
+
+    // The marker stays on an install that never ran the setup step, so the cluster decides.
+    for (cluster_status, expected) in [
+        (ResourceStatus::Provisioning, 0),
+        (ResourceStatus::Running, 1),
+    ] {
+        let mut state = running(&registered);
+        state.resources.get_mut("compute").unwrap().status = cluster_status;
+        let updated = update_state(metadata.clone(), state, declared(), config.clone())
+            .await
+            .expect("the first rollout needs no more setup");
+        let stack_state = updated.stack_state.as_ref().unwrap();
+        let metadata = updated.runtime_metadata.as_ref().unwrap();
+        let target = metadata.pending_prepared_stack.as_ref().unwrap();
+        assert_eq!(pool(target).0, expected, "{cluster_status:?}: the target");
+        // A retry compares with this stack; at one machine it would start the machine after all.
+        let baseline = metadata.prepared_stack.as_ref().unwrap();
+        assert_eq!(pool(baseline).0, expected, "{cluster_status:?}: the baseline");
+        let cluster = stack_state.resources["compute"]
+            .config
+            .downcast_ref::<ComputeCluster>()
+            .expect("the cluster");
+        assert_eq!(
+            cluster.capacity_groups[0].min_size, expected,
+            "{cluster_status:?}: the registered cluster"
+        );
     }
 }
