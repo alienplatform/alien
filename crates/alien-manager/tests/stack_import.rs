@@ -2478,6 +2478,103 @@ async fn a_rollback_after_the_update_was_applied_returns_to_the_previous_setup()
     );
 }
 
+/// C is installed, D's setup is applied, and `next` is released and waits. C's setup registers
+/// again within the rollback window. Returns the deployment before and after, C's release and
+/// `next`'s.
+async fn register_the_first_setup_while_a_release_waits(
+    next: Stack,
+) -> (DeploymentRecord, DeploymentRecord, String, String) {
+    let (fixture, deployment_id, mut installed, update) = install_then_register_update().await;
+    let (fingerprint, _) = alien_cli_common::setup_fingerprint::setup_fingerprint(
+        &serde_json::to_value(stack_with_storage("assets")).unwrap(),
+        "aws",
+    );
+    installed.setup_fingerprint = fingerprint.clone();
+    report_deployment(
+        &fixture,
+        &deployment_id,
+        DeploymentStatus::Running,
+        update.release_id.as_deref().unwrap(),
+        |metadata| {
+            metadata.setup_update_authorization = None;
+            metadata.prepared_stack =
+                Some(stack_with_storage("assets").add_extra_storage("extras"));
+            metadata.previous_setup.as_mut().unwrap().setup_fingerprint = fingerprint;
+        },
+    )
+    .await;
+    let next_release_id = fixture
+        .state
+        .release_store
+        .create_release(
+            &alien_manager::auth::Subject::system(),
+            CreateReleaseParams {
+                project_id: "default".to_string(),
+                stacks: HashMap::from([(Platform::Aws, next)]),
+                git_commit_sha: None,
+                git_commit_ref: None,
+                git_commit_message: None,
+                signed_stacks: Default::default(),
+                setup_templates: Default::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    fixture
+        .deployment_store
+        .set_deployment_desired_release(
+            &alien_manager::auth::Subject::system(),
+            &deployment_id,
+            &next_release_id,
+        )
+        .await
+        .expect("the release waits");
+    installed.release_id = Some(next_release_id.clone());
+    let before = stored(&fixture, &deployment_id).await;
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let after = stored(&fixture, &deployment_id).await;
+    (before, after, fixture.release_id.unwrap(), next_release_id)
+}
+
+/// ALIEN-9805. A release that takes out what the last one added has the setup from before it.
+/// Registering it within the rollback window installs that release, not the older one.
+#[tokio::test]
+async fn a_waiting_release_with_the_setup_before_the_last_update_is_not_a_rollback() {
+    let (before, after, _, next_release) =
+        register_the_first_setup_while_a_release_waits(stack_with_storage("assets")).await;
+    let metadata = after.runtime_metadata.as_ref().unwrap();
+    let authorization = metadata
+        .setup_update_authorization
+        .as_ref()
+        .expect("the waiting release's setup is authorized");
+    assert_eq!(authorization.release_id, next_release);
+    let previous = metadata.previous_setup.as_ref().expect("one step back");
+    assert!(!previous.restored, "taken as a rollback");
+    assert_eq!(previous.update_release_id, next_release);
+    assert_eq!(
+        previous.restore_release_id(),
+        before.current_release_id.as_deref()
+    );
+}
+
+/// A stack that rolls back while a release with another setup waits still returns to the setup
+/// and release from before the update.
+#[tokio::test]
+async fn a_rollback_while_a_release_with_another_setup_waits_returns_to_the_previous_setup() {
+    let (_, after, first_release, _) = register_the_first_setup_while_a_release_waits(
+        stack_with_storage("assets").add_extra_storage("reports"),
+    )
+    .await;
+    assert_eq!(
+        after.current_release_id.as_deref(),
+        Some(first_release.as_str())
+    );
+    let metadata = after.runtime_metadata.as_ref().unwrap();
+    assert!(metadata.previous_setup.as_ref().is_some_and(|p| p.restored));
+}
+
 fn applied_setup_fingerprint(request: &StackImportRequest) -> Option<String> {
     Some(request.setup_fingerprint.clone())
 }

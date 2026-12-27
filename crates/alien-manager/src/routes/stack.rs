@@ -366,8 +366,14 @@ async fn stack_import_as(
                 .as_ref()
                 .is_some_and(|condition| !req.input_values.contains_key(&condition.input))
     });
+    // A waiting release can have the setup from before the last update, for example one that takes
+    // a pool out again. Registering it installs that release; it is not a rollback.
+    let installs_waiting_release = existing_deployment
+        .as_ref()
+        .is_some_and(|existing| registers_waiting_release(existing, &release, &req));
     let rollback_candidate = existing_deployment.as_ref().is_some_and(|existing| {
-        existing.import_source.is_some()
+        !installs_waiting_release
+            && existing.import_source.is_some()
             && previous_setup_to_restore(existing, &req)
                 .is_some_and(|previous| update_setup_was_imported(existing, previous))
     });
@@ -434,7 +440,8 @@ async fn stack_import_as(
     // A cloud stack that rolls back a setup update after its setup was imported registers the
     // setup it had before. The deployment returns to that setup and its release.
     if let Some(existing) = existing_deployment.as_ref().filter(|existing| {
-        existing.import_source.is_some()
+        !installs_waiting_release
+            && existing.import_source.is_some()
             && state.authz.can_import_setup(&subject, existing)
             && previous_setup_to_restore(existing, &req)
                 .is_some_and(|previous| update_setup_was_imported(existing, previous))
@@ -553,7 +560,8 @@ async fn stack_import_as(
             .into_response();
     }
     if existing_deployment.as_ref().is_some_and(|existing| {
-        existing.import_source.is_some()
+        !installs_waiting_release
+            && existing.import_source.is_some()
             && state.authz.can_import_setup(&subject, existing)
             && refuses_replaced_setup(existing, &req)
     }) {
@@ -597,7 +605,8 @@ async fn stack_import_as(
     // installation is already that setup, so nothing is imported: refusing it would fail the
     // rollback and leave the customer's stack in a failed state.
     if let Some(existing) = existing_deployment.as_ref().filter(|existing| {
-        existing.import_source.is_some()
+        !installs_waiting_release
+            && existing.import_source.is_some()
             && state.authz.can_import_setup(&subject, existing)
             && is_rollback_to_installed_setup(existing, &req)
     }) {
@@ -1729,6 +1738,38 @@ fn is_rollback_to_installed_setup(existing: &DeploymentRecord, req: &StackImport
             ))
         && req.setup_fingerprint != authorization.setup_fingerprint
         && validate_import_handoff(req, baseline).is_ok()
+}
+
+/// Whether `req` installs `release`, the one `existing` waits to move to, with that release's own
+/// setup.
+///
+/// The recorded previous setup, the release it ran and the update that replaced it are the two
+/// ends of a rollback, so a registration that names either of those releases is never this. A
+/// waiting release with another setup is not this either: then `req` is an older setup.
+pub fn registers_waiting_release(
+    existing: &DeploymentRecord,
+    release: &crate::traits::ReleaseRecord,
+    req: &StackImportRequest,
+) -> bool {
+    let Some(previous) = existing
+        .runtime_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.previous_setup.as_ref())
+    else {
+        return false;
+    };
+    existing.desired_release_id.as_deref() == Some(release.id.as_str())
+        && existing.current_release_id.as_deref() != Some(release.id.as_str())
+        && previous.restore_release_id() != Some(release.id.as_str())
+        && previous.update_release_id != release.id
+        && release
+            .stacks
+            .get(&req.platform)
+            .and_then(|stack| serde_json::to_value(stack).ok())
+            .is_some_and(|stack| {
+                alien_cli_common::setup_fingerprint::setup_fingerprint(&stack, &req.setup_target)
+                    == (req.setup_fingerprint.clone(), req.setup_fingerprint_version)
+            })
 }
 
 /// The previous setup `req` returns to: the rollback of a setup update whose setup was already
