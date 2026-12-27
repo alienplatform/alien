@@ -32,7 +32,7 @@ export function EncryptionIndicator({ agentEnvironment }: EncryptionIndicatorPro
           />
           <div className="flex items-center gap-1.5 px-3 py-2 text-xs text-gray-600 dark:text-muted-foreground relative z-10">
             <IconLock className="h-3.5 w-3.5 text-green-600 dark:text-green-500" />
-            <span className="whitespace-nowrap font-medium">End-to-end encrypted</span>
+            <span className="whitespace-nowrap font-medium">Encrypted in transit</span>
             <IconInfoCircle className="h-3.5 w-3.5" />
           </div>
         </button>
@@ -51,7 +51,7 @@ export function EncryptionIndicator({ agentEnvironment }: EncryptionIndicatorPro
 
             <div className="text-sm mb-3 space-y-2">
               <p className="font-medium text-gray-800 dark:text-foreground">
-                Your browser connects directly to your agent:
+                Your browser connects directly to your agent over HTTPS. The agent reads this data:
               </p>
               <ul className="space-y-1.5 text-gray-600 dark:text-muted-foreground ml-2">
                 <li className="flex items-start gap-2">

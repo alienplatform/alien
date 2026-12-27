@@ -378,7 +378,7 @@ export default function PullRequestsPage() {
                 Make sure your agent is running
               </p>
               <p className="text-xs text-muted-foreground text-center">
-                The browser connects directly to your agent for end-to-end encryption.
+                The browser connects directly to your agent over HTTPS.
               </p>
             </CardContent>
           </Card>

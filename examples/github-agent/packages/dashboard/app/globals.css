@@ -136,7 +136,7 @@
   }
 }
 
-/* Shine border animation for E2E encryption badge */
+/* Shine border animation for the encryption badge */
 @keyframes shine {
   0% {
     background-position: 0% 0%;

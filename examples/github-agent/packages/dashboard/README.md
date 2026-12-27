@@ -48,7 +48,7 @@ Use the demo credentials:
 │  1. GET /api/agents → List agents via Alien SDK              │
 │  2. POST /api/integrations → Send creds to agent vault       │
 │  3. Workflow syncs metrics periodically via commands          │
-│  4. Browser fetches PRs directly from agent (E2E encrypted)  │
+│  4. Browser fetches PRs directly from agent over HTTPS       │
 └─────────────────────────────────────────────────────────────┘
                               │
                               ▼
@@ -65,7 +65,7 @@ Use the demo credentials:
 
 - **Privacy-first**: GitHub tokens are stored only in the agent's vault. Source code never touches the control plane.
 - **Real-time metrics**: Workflow syncs metrics from agent every 5 seconds
-- **E2E encryption**: Browser connects directly to agent for PR data
+- **Direct connection**: Browser fetches PR data from the agent over HTTPS
 - **Beautiful UI**: Modern dashboard with shadcn/ui components and charts
 
 ## Environment Variables
