@@ -301,7 +301,9 @@ privilege escalation, and every container's root filesystem is read-only (Acme's
 four third-party ones; each writes only to its volume or an `emptyDir`). Acme's images run as uid
 1000 (`acme/model`: 65532) and the chart sets no user for them. The third-party images need one:
 Postgres 999, RabbitMQ 100, Valkey 999, Dex 1001, with `fsGroup` on the two volumes so the user owns
-them.
+them, and `fsGroupChangePolicy: OnRootMismatch` so a restart keeps their files' rights: without it,
+on storage that applies `fsGroup` (EBS), every start makes the files group-readable, and RabbitMQ
+refuses its cookie and Postgres its data folder after the first restart.
 
 ### Network policies
 

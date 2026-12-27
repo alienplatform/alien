@@ -134,6 +134,17 @@ test("every pod meets Pod Security restricted, and Acme's containers have read-o
   }
 })
 
+test("the two pods with a volume keep its files' rights through a restart", () => {
+  const objects = render(...BASE)
+  const owners = workloads(objects).filter(w => template(w).spec.securityContext.fsGroup !== undefined)
+  assert.deepEqual(
+    owners.map(w => w.metadata.name),
+    ["acme-postgres", "acme-rabbitmq"],
+  )
+  for (const w of owners)
+    assert.equal(template(w).spec.securityContext.fsGroupChangePolicy, "OnRootMismatch", w.metadata.name)
+})
+
 test("openshift.enabled leaves every pod's user and group to the cluster", () => {
   const objects = render(...BASE, "--set", "openshift.enabled=true")
   for (const w of workloads(objects)) {
