@@ -447,14 +447,20 @@ fn lower_idle_pools_of_import(
 /// at UpdatePending, and InitialSetup never runs. The marker stays set on such an install, so what
 /// tells a first rollout apart is a cluster that was registered and not created yet. An install
 /// whose cluster runs keeps its machines. An automatic setup goes on to InitialSetup.
+///
+/// Only the registered cluster changes. A setup update is authorized for the digest of the stored
+/// stack, which includes its counts.
 pub(crate) fn lower_idle_pools_of_first_rollout(
-    metadata: &mut alien_core::RuntimeMetadata,
+    metadata: &alien_core::RuntimeMetadata,
     stack_state: &mut StackState,
     platform: alien_core::Platform,
 ) {
     if !metadata.first_setup_machines_unselected || metadata.automatic_setup {
         return;
     }
+    let Some(mut prepared) = metadata.prepared_stack.clone() else {
+        return;
+    };
     let created = stack_state.resources.values().any(|resource| {
         resource
             .config
@@ -465,8 +471,8 @@ pub(crate) fn lower_idle_pools_of_first_rollout(
                 ResourceStatus::Pending | ResourceStatus::Provisioning
             )
     });
-    if !created {
-        lower_idle_pools_of_import(metadata, stack_state, platform);
+    if !created && crate::idle_pools::lower_idle_pools(&mut prepared, platform, None) {
+        carry_selection_into_imported_state(stack_state, &prepared);
     }
 }
 

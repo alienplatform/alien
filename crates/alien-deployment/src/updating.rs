@@ -273,7 +273,7 @@ fn stack_has_converged(
 /// 3. Runs runtime checks to verify environment is ready for update
 /// 4. Transitions to Updating status
 pub async fn handle_update_pending(
-    mut current: DeploymentState,
+    current: DeploymentState,
     target_stack: Stack,
     mut config: DeploymentConfig,
     client_config: alien_core::ClientConfig,
@@ -291,7 +291,7 @@ pub async fn handle_update_pending(
         })
     })?;
 
-    if let Some(metadata) = current.runtime_metadata.as_mut() {
+    if let Some(metadata) = current.runtime_metadata.as_ref() {
         crate::initial_setup::lower_idle_pools_of_first_rollout(
             metadata,
             &mut stack_state,
@@ -530,13 +530,17 @@ pub async fn handle_update_pending(
         current.platform,
     )?;
     alien_core::remove_declined_live_resources(&mut mutated_stack, &unused_identities);
+    let installed_pools = crate::idle_pools::with_pools_at_zero(
+        old_stack_for_comparison
+            .as_deref()
+            .unwrap_or(&nothing_installed),
+        &stack_state,
+    );
     crate::idle_pools::lower_idle_pools(
         &mut mutated_stack,
         current.platform,
         Some(crate::idle_pools::InstalledPools {
-            stack: old_stack_for_comparison
-                .as_deref()
-                .unwrap_or(&nothing_installed),
+            stack: &installed_pools,
             target_ids: &target_ids,
         }),
     );
