@@ -6,11 +6,11 @@ name: Tests
 #   typecheck, generated-file drift, `cargo check` of the whole workspace and its tests, and
 #   the tests of only the crates the change touches. It runs on GitHub-hosted runners and is
 #   meant to finish in a few minutes.
-# - The full tier runs nightly (only when main changed since the last green nightly run), at
+# - The full tier runs at
 #   release qualification (`workflow_call` with `full: true`) and on demand
 #   (`workflow_dispatch`): every crate's tests, Worker integration, the whole TypeScript suite,
 #   the Node addon portability builds, and the Python bindings and TPM suites.
-# - Pushes to main do not run this workflow: the nightly run covers main.
+# - Pushes to main do not run this workflow: release qualification covers main before a release.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -31,7 +31,7 @@ permissions:
   contents: read
 
 # A new push to a PR makes the previous run's result useless. Any other run (a merge group, or a
-# call from the nightly run, release qualification or a deploy gate) gets a group of its own: the
+# call from release qualification or a deploy gate) gets a group of its own: the
 # commit it tests plus the run, so overlapping calls never cancel each other's pending run.
 concurrency:
   group: ci-fast-${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}-{1}', inputs.ref || github.sha, github.run_id) }}
@@ -134,7 +134,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           FULL_INPUT: ${{ inputs.full }}
         run: |
-          # Pull requests and the merge queue run the fast tier. The nightly run, manual runs
+          # Pull requests and the merge queue run the fast tier. Manual runs
           # and callers that ask for `full` run both tiers on the whole workspace.
           full_tier=false
           run_all=false
@@ -151,8 +151,7 @@ jobs:
 
       # Pull requests and the merge queue test only the crates they changed (and compile the
       # whole workspace in `Rust check`). Any change outside the packages (other than docs) is
-      # only checked there. The nightly run, release qualification and manual runs test the
-      # whole workspace.
+      # only checked there. Release qualification and manual runs test the whole workspace.
       - name: Select Rust packages to test
         id: rust_selection
         env:
