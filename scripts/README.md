@@ -10,8 +10,8 @@ Small operational scripts used by root `package.json` commands and GitHub Action
 
 ## Test environment
 
-- **`gen-env-test.sh`** — Used by cloud test workflows and local test-infra setup to regenerate `.env.test` and `alien-manager.test.toml` from `infra/test` Terraform outputs. Requires Terraform outputs, `jq`, `AXIOM_TOKEN`, and optionally `NGROK_AUTHTOKEN` for push-mode E2E tests.
-- **`select-e2e-targets.sh`** — Used by cloud test workflows after `gen-env-test.sh` to rewrite `.env.test` with canonical AWS, GCP, and Azure target aliases. Pass `--aws`, `--gcp`, and `--azure` to select non-default targets.
+- **`gen-env-test.sh`** — Used by local test-infra setup to regenerate `.env.test` and `alien-manager.test.toml` from `infra/test` Terraform outputs. Requires Terraform outputs, `jq`, `AXIOM_TOKEN`, and optionally `NGROK_AUTHTOKEN` for push-mode E2E tests.
+- **`select-e2e-targets.sh`** — Used after `gen-env-test.sh` to rewrite `.env.test` with canonical AWS, GCP, and Azure target aliases. Pass `--aws`, `--gcp`, and `--azure` to select non-default targets.
 - **`validate-test-config.sh`** — Local validation helper documented in `infra/README.md`. It sources `.env.test`, starts `alien-manager` with `alien-manager.test.toml`, waits for `/health`, and stops the manager.
 
 ## AWS permissions boundary validation

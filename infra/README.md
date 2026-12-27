@@ -103,7 +103,7 @@ terraform init
 terraform apply
 ```
 
-In CI, `cloud-tests.yml` runs `terraform apply` automatically. Variables are injected from GitHub secrets.
+Run it by hand: no CI workflow applies it.
 
 ### Rotating the GCP target project
 
