@@ -75,7 +75,11 @@ pub(crate) fn with_pools_at_zero<'a>(
         let Some(cluster) = resource.config.downcast_ref::<ComputeCluster>() else {
             continue;
         };
-        for pool in cluster.capacity_groups.iter().filter(|pool| pool.min_size == 0) {
+        for pool in cluster
+            .capacity_groups
+            .iter()
+            .filter(|pool| pool.min_size == 0)
+        {
             if let Some(group) = installed
                 .to_mut()
                 .resources

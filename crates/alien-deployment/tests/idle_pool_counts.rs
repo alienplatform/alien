@@ -427,14 +427,9 @@ async fn a_retry_of_a_failed_first_rollout_leaves_the_idle_pool_at_zero() {
     let mut state = failed.stack_state.take().unwrap();
     state.resources.get_mut("compute").unwrap().status = ResourceStatus::Running;
 
-    let retried = update_state(
-        failed.runtime_metadata.unwrap(),
-        state,
-        declared(),
-        config,
-    )
-    .await
-    .expect("the retry");
+    let retried = update_state(failed.runtime_metadata.unwrap(), state, declared(), config)
+        .await
+        .expect("the retry");
     let target = retried.runtime_metadata.unwrap().pending_prepared_stack;
     assert_eq!(pool(&target.unwrap()).0, 0);
 }
