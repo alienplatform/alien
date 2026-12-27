@@ -471,8 +471,8 @@ jobs:
             'not package(alien-test-server)'
 
             # Cloud client and bindings crates: their `tests/` targets only — the unit
-            # tests under `src/` still run here. cloud-tests.yml runs these targets
-            # with real cloud credentials.
+            # tests under `src/` still run here. These targets need real cloud
+            # credentials and are run by hand.
             'and not (package(alien-aws-clients) and kind(test))'
             'and not (package(alien-gcp-clients) and kind(test))'
             'and not (package(alien-azure-clients) and kind(test))'
@@ -494,7 +494,7 @@ jobs:
             'and not binary_id(alien-test::pull)'
             'and not binary_id(alien-test::push)'
 
-            # Manager registry proxy against a real cloud registry: cloud-tests.yml.
+            # Manager registry proxy against a real cloud registry: run by hand.
             'and not binary_id(alien-manager::registry_proxy_cloud_test)'
 
             # AI gateway suites that hit real model endpoints: they need .env.test creds.
