@@ -273,7 +273,7 @@ fn stack_has_converged(
 /// 3. Runs runtime checks to verify environment is ready for update
 /// 4. Transitions to Updating status
 pub async fn handle_update_pending(
-    current: DeploymentState,
+    mut current: DeploymentState,
     target_stack: Stack,
     mut config: DeploymentConfig,
     client_config: alien_core::ClientConfig,
@@ -290,6 +290,14 @@ pub async fn handle_update_pending(
             message: "Stack state required for update".to_string(),
         })
     })?;
+
+    if let Some(metadata) = current.runtime_metadata.as_mut() {
+        crate::initial_setup::lower_idle_pools_of_first_rollout(
+            metadata,
+            &mut stack_state,
+            current.platform,
+        );
+    }
 
     // Older deployments may not have saved a prepared stack. Keep release-based
     // compatibility checks and allocation pruning for those deployments.
