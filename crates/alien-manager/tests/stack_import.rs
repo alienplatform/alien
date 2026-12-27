@@ -2478,12 +2478,12 @@ async fn a_rollback_after_the_update_was_applied_returns_to_the_previous_setup()
     );
 }
 
-/// C is installed, D's setup is applied, and `next` is released and waits. C's setup registers
-/// again within the rollback window. Returns the deployment before and after, C's release and
-/// `next`'s.
-async fn register_the_first_setup_while_a_release_waits(
+/// C is installed, D's setup is registered and the deployment on it is `status` (not begun when
+/// `UpdatePending`), and `next` is released and waits. Returns the fixture, the deployment id, C's request and `next`'s release.
+async fn first_setup_while_a_release_waits(
     next: Stack,
-) -> (DeploymentRecord, DeploymentRecord, String, String) {
+    status: DeploymentStatus,
+) -> (Fixture, String, StackImportRequest, String) {
     let (fixture, deployment_id, mut installed, update) = install_then_register_update().await;
     let (fingerprint, _) = alien_cli_common::setup_fingerprint::setup_fingerprint(
         &serde_json::to_value(stack_with_storage("assets")).unwrap(),
@@ -2493,12 +2493,14 @@ async fn register_the_first_setup_while_a_release_waits(
     report_deployment(
         &fixture,
         &deployment_id,
-        DeploymentStatus::Running,
+        status,
         update.release_id.as_deref().unwrap(),
         |metadata| {
-            metadata.setup_update_authorization = None;
-            metadata.prepared_stack =
-                Some(stack_with_storage("assets").add_extra_storage("extras"));
+            if status != DeploymentStatus::UpdatePending {
+                metadata.setup_update_authorization = None;
+                metadata.prepared_stack =
+                    Some(stack_with_storage("assets").add_extra_storage("extras"));
+            }
             metadata.previous_setup.as_mut().unwrap().setup_fingerprint = fingerprint;
         },
     )
@@ -2530,6 +2532,17 @@ async fn register_the_first_setup_while_a_release_waits(
         )
         .await
         .expect("the release waits");
+    (fixture, deployment_id, installed, next_release_id)
+}
+
+/// `first_setup_while_a_release_waits` with D's setup applied. C's setup registers again within
+/// the rollback window, for `next`. Returns the deployment before and after, C's release and
+/// `next`'s.
+async fn register_the_first_setup_while_a_release_waits(
+    next: Stack,
+) -> (DeploymentRecord, DeploymentRecord, String, String) {
+    let (fixture, deployment_id, mut installed, next_release_id) =
+        first_setup_while_a_release_waits(next, DeploymentStatus::Running).await;
     installed.release_id = Some(next_release_id.clone());
     let before = stored(&fixture, &deployment_id).await;
     let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
@@ -2621,6 +2634,48 @@ async fn a_rollback_while_the_update_is_applying_waits_for_the_step() {
         fixture.release_id.as_deref()
     );
     assert!(!after.stack_state.unwrap().resources.contains_key("extras"));
+}
+
+/// The same while a release with the first setup waits. CloudFormation's registration names no
+/// release, so it can be that release's or the rollback: either waits for the step. After it, the
+/// waiting release is installed, which has the setup the stack returned to.
+#[tokio::test]
+async fn a_rollback_while_the_update_is_applying_waits_also_when_a_release_has_that_setup() {
+    let (fixture, deployment_id, installed, next_release) =
+        first_setup_while_a_release_waits(stack_with_storage("assets"), DeploymentStatus::Updating)
+            .await;
+    assert_eq!(installed.release_id, None);
+    let before = stored(&fixture, &deployment_id).await;
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body = {json:#}");
+    assert_eq!(json["code"], "IMPORTED_DEPLOYMENT_BUSY");
+    assert_eq!(json["retryable"], true);
+    let after = stored(&fixture, &deployment_id).await;
+    assert_eq!(after.runtime_metadata, before.runtime_metadata);
+    assert_eq!(after.desired_release_id, before.desired_release_id);
+
+    let running = before.current_release_id.unwrap();
+    report_deployment(
+        &fixture,
+        &deployment_id,
+        DeploymentStatus::Running,
+        &running,
+        |_| {},
+    )
+    .await;
+    assert_eq!(
+        stored(&fixture, &deployment_id).await.status,
+        "update-pending"
+    );
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let after = stored(&fixture, &deployment_id).await;
+    assert_eq!(after.current_release_id.as_ref(), Some(&next_release));
+    let metadata = after.runtime_metadata.unwrap();
+    assert_eq!(
+        metadata.setup_update_authorization.unwrap().release_id,
+        next_release
+    );
 }
 
 /// Only the update and provisioning states wait: a deployment being deleted keeps the immediate
@@ -6915,3 +6970,6 @@ async fn the_installed_setup_registered_again_while_the_update_applies_is_asked_
     assert_eq!(after.status, "updating");
     assert_eq!(after.updated_at, before.updated_at);
 }
+
+#[path = "stack_import/queued_update.rs"]
+mod queued_update;
