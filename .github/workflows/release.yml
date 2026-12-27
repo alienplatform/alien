@@ -26,16 +26,26 @@ on:
         type: boolean
         required: false
         default: false
+    # Explicit, so a caller hands over only what this run needs. Qualification (which runs for
+    # pull requests) is called without CRATES_IO_TOKEN. No npm token exists: npm publishing
+    # uses GitHub OIDC trusted publishing in the top-level jobs of release-stable.yml.
+    secrets:
+      REPO_ACCESS_TOKEN:
+        required: true
+      AXIOM_CI_API_KEY:
+        required: false
+      CRATES_IO_TOKEN:
+        required: false
     outputs:
       version:
         value: ${{ jobs.prepare.outputs.version }}
   workflow_dispatch:
     inputs:
       mode:
-        description: Publication channel
+        description: Publication channel (dev npm packages are published by release-stable.yml)
         type: choice
         default: stable
-        options: [stable, dev]
+        options: [stable]
       stable_action:
         description: Prepare a version PR
         type: choice
@@ -46,7 +56,7 @@ on:
         type: string
         default: ""
       source_ref:
-        description: Exact 40-character source commit for dev npm packages
+        description: Source commit (qualification only)
         type: string
         default: main
       dry_run:
@@ -78,14 +88,6 @@ env:
   SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
 
 jobs:
-  publish-npm-dev:
-    if: inputs.mode == 'dev'
-    uses: ./.github/workflows/publish-npm-dev.yml
-    with:
-      source_ref: ${{ inputs.source_ref }}
-      dry_run: ${{ inputs.dry_run }}
-    secrets: inherit
-
   prepare:
     if: inputs.mode == 'stable'
     runs-on: ubuntu-24.04-arm
@@ -526,8 +528,6 @@ jobs:
     if: ${{ inputs.mode == 'stable' && needs.prepare.outputs.ready == 'true' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 100
-    env:
-      CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -578,6 +578,9 @@ jobs:
       - name: Publish crates
         env:
           CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+          # Only a publish run holds the registry token; qualification, which also runs for
+          # pull requests, never sees it.
+          CARGO_REGISTRY_TOKEN: ${{ inputs.stable_action == 'publish' && secrets.CRATES_IO_TOKEN || '' }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           mkdir -p qualified/crates
@@ -763,9 +766,9 @@ jobs:
           CARGO_NET_GIT_FETCH_WITH_CLI: "true"
         run: scripts/check-published-crates.sh
 
-  publish-npm:
+  pack-npm:
     needs: [prepare]
-    if: ${{ inputs.mode == 'stable' && needs.prepare.outputs.ready == 'true' }}
+    if: ${{ inputs.mode == 'stable' && needs.prepare.outputs.ready == 'true' && inputs.stable_action == 'qualification' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -792,13 +795,12 @@ jobs:
           install_args: node pnpm
           cache_key: "{{default}}-${{ hashFiles('.ci-tool-versions/package.json') }}"
 
-      # Only qualification installs dependencies here. Publishing uploads the qualified
-      # tarballs, so it has no pnpm store, and a pnpm cache would fail the job's post step.
-      - name: Cache pnpm dependencies and configure npm registry
+      # Publishing is not done here: the top-level publish-npm job of release-stable.yml
+      # publishes these packed tarballs with npm trusted publishing.
+      - name: Cache pnpm dependencies
         uses: actions/setup-node@v7
         with:
-          cache: ${{ inputs.stable_action == 'qualification' && 'pnpm' || '' }}
-          registry-url: https://registry.npmjs.org
+          cache: pnpm
 
       - if: ${{ inputs.stable_action == 'qualification' }}
         name: Install development tools
@@ -813,12 +815,6 @@ jobs:
           install_args: bun
           cache_key: "{{default}}-${{ hashFiles('.ci-tool-versions/package.json') }}"
 
-      - name: Validate npm auth
-        if: ${{ inputs.stable_action == 'publish' }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm whoami
-
       - name: Install dependencies
         if: ${{ inputs.stable_action == 'qualification' }}
         run: pnpm install --frozen-lockfile
@@ -829,49 +825,12 @@ jobs:
         env:
           NODE_OPTIONS: "--max-old-space-size=12288"
 
-      - name: Download qualified npm packages
-        if: ${{ inputs.stable_action == 'publish' }}
-        uses: actions/download-artifact@v8
-        with:
-          run-id: ${{ needs.prepare.outputs.qualification_run_id }}
-          github-token: ${{ secrets.REPO_ACCESS_TOKEN }}
-          name: qualified-npm
-          path: qualified/npm
-
-      - name: Publish npm packages
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Pack qualified npm packages
         run: |
-          if [ "${{ inputs.stable_action }}" = "qualification" ]; then
-            mkdir -p qualified/npm
-            for package in core permissions commands sdk testing; do
-              pnpm --filter "@alienplatform/${package}" pack --pack-destination qualified/npm
-            done
-            exit 0
-          fi
-
-          publish_tarball() {
-            local tarball="$1" package="$2"
-            local integrity
-            integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
-            local published
-            published=$(npm view "${package}@${{ needs.prepare.outputs.version }}" dist.integrity 2>/dev/null || true)
-            if [ -n "$published" ]; then
-              if [ "$published" != "$integrity" ]; then
-                echo "::error::${package}@${{ needs.prepare.outputs.version }} exists with different contents"
-                exit 1
-              fi
-              echo "${package}@${{ needs.prepare.outputs.version }} already matches the qualified package"
-            else
-              npm publish "$tarball" --access public
-            fi
-          }
-
-          publish_tarball qualified/npm/alienplatform-core-${{ needs.prepare.outputs.version }}.tgz @alienplatform/core
-          publish_tarball qualified/npm/alienplatform-permissions-${{ needs.prepare.outputs.version }}.tgz @alienplatform/permissions
-          publish_tarball qualified/npm/alienplatform-commands-${{ needs.prepare.outputs.version }}.tgz @alienplatform/commands
-          publish_tarball qualified/npm/alienplatform-sdk-${{ needs.prepare.outputs.version }}.tgz @alienplatform/sdk
-          publish_tarball qualified/npm/alienplatform-testing-${{ needs.prepare.outputs.version }}.tgz @alienplatform/testing
+          mkdir -p qualified/npm
+          for package in core permissions commands sdk testing; do
+            pnpm --filter "@alienplatform/${package}" pack --pack-destination qualified/npm
+          done
 
       - uses: ./.ci-tool-versions/.github/actions/scan-artifact
         if: ${{ inputs.stable_action == 'qualification' }}
@@ -887,9 +846,9 @@ jobs:
           if-no-files-found: error
           path: qualified/npm/
 
-  publish-client-sdks:
+  pack-client-sdks:
     needs: [prepare]
-    if: ${{ inputs.mode == 'stable' && needs.prepare.outputs.ready == 'true' }}
+    if: ${{ inputs.mode == 'stable' && needs.prepare.outputs.ready == 'true' && inputs.stable_action == 'qualification' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -915,17 +874,10 @@ jobs:
           install_args: node
           cache_key: "{{default}}-${{ hashFiles('.ci-tool-versions/package.json') }}"
         id: mise
-      - name: Configure npm registry
+      - name: Set up Node
         uses: actions/setup-node@v7
         with:
-          registry-url: https://registry.npmjs.org
           package-manager-cache: false
-
-      - name: Validate npm auth
-        if: ${{ inputs.stable_action == 'publish' }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm whoami
 
       - name: Build platform API SDK
         if: ${{ inputs.stable_action == 'qualification' }}
@@ -964,41 +916,6 @@ jobs:
           retention-days: 30
           if-no-files-found: error
           path: qualified/client-sdks/
-
-      - name: Download qualified client SDKs
-        if: ${{ inputs.stable_action == 'publish' }}
-        uses: actions/download-artifact@v8
-        with:
-          run-id: ${{ needs.prepare.outputs.qualification_run_id }}
-          github-token: ${{ secrets.REPO_ACCESS_TOKEN }}
-          name: qualified-client-sdks
-          path: qualified/client-sdks
-
-      - name: Publish qualified client SDKs
-        if: ${{ inputs.stable_action == 'publish' }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          publish_tarball() {
-            local tarball="$1" package="$2"
-            local integrity
-            integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
-            local published
-            published=$(npm view "${package}@${VERSION}" dist.integrity 2>/dev/null || true)
-            if [ -n "$published" ]; then
-              if [ "$published" != "$integrity" ]; then
-                echo "::error::${package}@${VERSION} exists with different contents"
-                exit 1
-              fi
-              echo "${package}@${VERSION} already matches the qualified package"
-            else
-              npm publish "$tarball" --access public
-            fi
-          }
-
-          publish_tarball "qualified/client-sdks/alienplatform-platform-api-${VERSION}.tgz" "@alienplatform/platform-api"
-          publish_tarball "qualified/client-sdks/alienplatform-manager-api-${VERSION}.tgz" "@alienplatform/manager-api"
 
   # Python distributions are built during qualification and those exact wheels
   # are promoted during publication. abi3-py310 covers supported CPython 3.10+.
@@ -1431,10 +1348,10 @@ jobs:
           bash scripts/smoke-addon-prebuild.sh "${args[@]}"
 
   qualify-bindings:
-    needs: [prepare, smoke-addon, publish-npm]
+    needs: [prepare, smoke-addon, pack-npm]
     # The wrapper pins @alienplatform/core, so qualify it only after the core
     # package has been packed successfully and every native smoke test passes.
-    if: inputs.mode == 'stable' && needs.prepare.outputs.ready == 'true' && inputs.stable_action == 'qualification' && always() && needs.smoke-addon.result == 'success' && needs.publish-npm.result == 'success'
+    if: inputs.mode == 'stable' && needs.prepare.outputs.ready == 'true' && inputs.stable_action == 'qualification' && always() && needs.smoke-addon.result == 'success' && needs.pack-npm.result == 'success'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -1478,11 +1395,10 @@ jobs:
           install_args: node pnpm
           cache_key: "{{default}}-${{ hashFiles('.ci-tool-versions/package.json') }}"
 
-      - name: Cache pnpm dependencies and configure npm registry
+      - name: Cache pnpm dependencies
         uses: actions/setup-node@v7
         with:
           cache: pnpm
-          registry-url: https://registry.npmjs.org
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -1536,82 +1452,11 @@ jobs:
           if-no-files-found: error
           path: qualified/bindings/
 
-  publish-bindings:
-    needs: [prepare, publish-npm]
-    if: ${{ inputs.mode == 'stable' && needs.prepare.outputs.ready == 'true' && inputs.stable_action == 'publish' }}
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          path: .ci-tool-versions
-          persist-credentials: false
-      - name: Install development tools
-        uses: jdx/mise-action@v5
-        env:
-          MISE_DATA_DIR: ${{ runner.temp }}/mise-tools
-          MISE_DISABLE_TOOLS: rust
-        with:
-          version: 2026.10.1
-          add_shims_to_path: false
-          install_args: node
-          working_directory: .ci-tool-versions
-          cache_key: "{{default}}-${{ hashFiles('.ci-tool-versions/package.json') }}"
-        id: mise
-      - name: Configure npm registry
-        uses: actions/setup-node@v7
-        with:
-          registry-url: https://registry.npmjs.org
-
-      - name: Validate npm auth
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm whoami
-
-      - name: Download qualified bindings packages
-        uses: actions/download-artifact@v8
-        with:
-          run-id: ${{ needs.prepare.outputs.qualification_run_id }}
-          github-token: ${{ secrets.REPO_ACCESS_TOKEN }}
-          name: qualified-bindings
-          path: qualified/bindings
-
-      - name: Publish qualified bindings packages
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          publish_tarball() {
-            local tarball="$1" package="$2"
-            local integrity
-            integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
-            local published
-            published=$(npm view "${package}@${VERSION}" dist.integrity 2>/dev/null || true)
-            if [ -n "$published" ]; then
-              if [ "$published" != "$integrity" ]; then
-                echo "::error::${package}@${VERSION} exists with different contents"
-                exit 1
-              fi
-              echo "${package}@${VERSION} already matches the qualified package"
-            else
-              npm publish "$tarball" --access public
-            fi
-          }
-
-          for triple in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu; do
-            publish_tarball \
-              "qualified/bindings/alienplatform-bindings-${triple}-${VERSION}.tgz" \
-              "@alienplatform/bindings-${triple}"
-          done
-          publish_tarball \
-            "qualified/bindings/alienplatform-bindings-${VERSION}.tgz" \
-            "@alienplatform/bindings"
-
   qualify-ai-gateway:
-    needs: [prepare, build-addon, publish-npm]
+    needs: [prepare, build-addon, pack-npm]
     # Same ordering rules as qualify-bindings: the wrapper pins
     # `@alienplatform/core: ^<release>`, so it is qualified only after core packs.
-    if: inputs.mode == 'stable' && needs.prepare.outputs.ready == 'true' && inputs.stable_action == 'qualification' && always() && needs.build-addon.result == 'success' && needs.publish-npm.result == 'success'
+    if: inputs.mode == 'stable' && needs.prepare.outputs.ready == 'true' && inputs.stable_action == 'qualification' && always() && needs.build-addon.result == 'success' && needs.pack-npm.result == 'success'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -1650,11 +1495,10 @@ jobs:
           install_args: node pnpm
           cache_key: "{{default}}-${{ hashFiles('.ci-tool-versions/package.json') }}"
 
-      - name: Cache pnpm dependencies and configure npm registry
+      - name: Cache pnpm dependencies
         uses: actions/setup-node@v7
         with:
           cache: pnpm
-          registry-url: https://registry.npmjs.org
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -1720,80 +1564,6 @@ jobs:
           retention-days: 30
           if-no-files-found: error
           path: qualified/ai-gateway/
-
-  publish-ai-gateway:
-    needs: [prepare, publish-npm]
-    # Skipped on a dry run: publishing is permanent and there is no qualification run to download from.
-    if: ${{ inputs.mode == 'stable' && needs.prepare.outputs.ready == 'true' && inputs.stable_action == 'publish' && !inputs.dry_run }}
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          path: .ci-tool-versions
-          persist-credentials: false
-      - name: Install development tools
-        uses: jdx/mise-action@v5
-        env:
-          MISE_DATA_DIR: ${{ runner.temp }}/mise-tools
-          MISE_DISABLE_TOOLS: rust
-        with:
-          version: 2026.10.1
-          add_shims_to_path: false
-          install_args: node
-          working_directory: .ci-tool-versions
-          cache_key: "{{default}}-${{ hashFiles('.ci-tool-versions/package.json') }}"
-        id: mise
-      - name: Configure npm registry
-        uses: actions/setup-node@v7
-        with:
-          registry-url: https://registry.npmjs.org
-
-      - name: Validate npm auth
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm whoami
-
-      - name: Download qualified ai-gateway packages
-        uses: actions/download-artifact@v8
-        with:
-          run-id: ${{ needs.prepare.outputs.qualification_run_id }}
-          github-token: ${{ secrets.REPO_ACCESS_TOKEN }}
-          name: qualified-ai-gateway
-          path: qualified/ai-gateway
-
-      # Prebuild packages publish FIRST so an install of the wrapper can never
-      # race ahead of the optionalDependencies it pins.
-      - name: Publish qualified ai-gateway packages
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          publish_tarball() {
-            local tarball="$1" package="$2"
-            local integrity
-            integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
-            local published
-            published=$(npm view "${package}@${VERSION}" dist.integrity 2>/dev/null || true)
-            if [ -n "$published" ]; then
-              if [ "$published" != "$integrity" ]; then
-                echo "::error::${package}@${VERSION} exists with different contents"
-                exit 1
-              fi
-              echo "${package}@${VERSION} already matches the qualified package"
-            else
-              npm publish "$tarball" --access public
-            fi
-          }
-
-          for triple in darwin-arm64 darwin-x64 linux-x64-gnu linux-x64-musl linux-arm64-gnu linux-arm64-musl; do
-            publish_tarball \
-              "qualified/ai-gateway/alienplatform-ai-gateway-${triple}-${VERSION}.tgz" \
-              "@alienplatform/ai-gateway-${triple}"
-          done
-          publish_tarball \
-            "qualified/ai-gateway/alienplatform-ai-gateway-${VERSION}.tgz" \
-            "@alienplatform/ai-gateway"
 
   # ─── Binary builds (4 targets, all parallel) ───────────────────────
 
@@ -2707,10 +2477,6 @@ jobs:
     needs:
       - prepare
       - publish-crates
-      - publish-npm
-      - publish-client-sdks
-      - publish-bindings
-      - publish-ai-gateway
       - upload-binaries
       - publish-images
     if: ${{ inputs.mode == 'stable' && needs.prepare.outputs.ready == 'true' && inputs.stable_action == 'publish' }}

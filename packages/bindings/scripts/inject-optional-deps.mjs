@@ -3,7 +3,7 @@
  * `optionalDependencies` of the `@alienplatform/bindings` wrapper, pinned to the
  * wrapper's own version.
  *
- * Run by the release pipeline (publish-bindings) after the wrapper's version has
+ * Run by the release pipeline (the bindings qualification job) after the wrapper's version has
  * been rewritten to the release version and before the wrapper is published.
  * Chosen over `napi prepublish`, which rewrites/regenerates more than we need —
  * an explicit, exact pin is deterministic and reviewable, and guarantees a
