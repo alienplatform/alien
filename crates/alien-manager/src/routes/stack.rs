@@ -439,13 +439,14 @@ async fn stack_import_as(
     // setup's resources only, which a gate shared with an added resource would contradict.
     // A cloud stack that rolls back a setup update after its setup was imported registers the
     // setup it had before. The deployment returns to that setup and its release.
-    if let Some(existing) = existing_deployment.as_ref().filter(|existing| {
-        !installs_waiting_release
-            && existing.import_source.is_some()
+    let previous_setup_registered = existing_deployment.as_ref().filter(|existing| {
+        existing.import_source.is_some()
             && state.authz.can_import_setup(&subject, existing)
             && previous_setup_to_restore(existing, &req)
                 .is_some_and(|previous| update_setup_was_imported(existing, previous))
-    }) {
+    });
+    // A waiting release can have that setup too. Neither can be written under a running step.
+    if let Some(existing) = previous_setup_registered {
         if !(can_reconcile_after_import(existing) || existing.status == "update-pending") {
             if !is_update_or_provisioning_status(&existing.status) {
                 // Deleting and the other states keep the immediate refusal.
@@ -467,6 +468,14 @@ async fn stack_import_as(
             })
             .into_response();
         }
+    }
+    // The stack is back on its previous setup, so that setup's gate answers count again, also for
+    // the waiting release that is installed on it. The update's never do.
+    let returned_gate_answers = previous_setup_registered
+        .filter(|_| installs_waiting_release)
+        .and_then(|existing| previous_setup_to_restore(existing, &req))
+        .map(|previous| previous.persisted_gate_answers.clone());
+    if let Some(existing) = previous_setup_registered.filter(|_| !installs_waiting_release) {
         let Some(previous) = previous_setup_to_restore(existing, &req) else {
             return ErrorData::internal("previous setup disappeared").into_response();
         };
@@ -1062,7 +1071,14 @@ async fn stack_import_as(
                 };
             }
         }
+        // The setup of the release that waits, once no step runs, from a rollback or a plain setup
+        // run: it replaces the queued update, and is written only if the row hasn't changed since
+        // it was read. A row that can't tell isn't written.
+        let installs_over_queued_update = installs_waiting_release
+            && existing.status == "update-pending"
+            && existing.updated_at.is_some();
         if !activates_setup_reservation
+            && !installs_over_queued_update
             && !can_accept_reimport(&existing, &stack_state, &release.id, &req)
         {
             // The installed setup and release registered again while an update applies, with the
@@ -1087,7 +1103,10 @@ async fn stack_import_as(
                 })
                 .into_response();
         }
-        if !activates_setup_reservation && !can_reconcile_after_import(&existing) {
+        if !activates_setup_reservation
+            && !installs_over_queued_update
+            && !can_reconcile_after_import(&existing)
+        {
             // The same setup and release as the installed ones, such as a rollback registration
             // CloudFormation sends again after one that already returned the deployment: it
             // settles into an unchanged import, so it waits (a 5xx is retried) instead of failing.
@@ -1114,11 +1133,13 @@ async fn stack_import_as(
         // roll the whole stack update back: the custom resource fails,
         // and CloudFormation restores whatever its conditionals just
         // created or deleted.
-        let persisted_answers = existing
-            .runtime_metadata
-            .as_ref()
-            .map(|metadata| metadata.persisted_gate_answers.clone())
-            .unwrap_or_default();
+        let persisted_answers = returned_gate_answers.clone().unwrap_or_else(|| {
+            existing
+                .runtime_metadata
+                .as_ref()
+                .map(|metadata| metadata.persisted_gate_answers.clone())
+                .unwrap_or_default()
+        });
         for (input_id, imported_answer) in &imported_gate_answers {
             if automatic {
                 continue;
@@ -1136,6 +1157,12 @@ async fn stack_import_as(
                 }
             }
         }
+        let returned_gate_answers = returned_gate_answers.map(|mut answers| {
+            for (input_id, imported_answer) in &imported_gate_answers {
+                *answers.entry(input_id.clone()).or_insert(false) |= *imported_answer;
+            }
+            answers
+        });
         let mut runtime_metadata = if activates_setup_reservation {
             import_runtime_metadata(&prepared_stack, imported_gate_answers)
         } else {
@@ -1151,6 +1178,9 @@ async fn stack_import_as(
                 Err(error) => return error.into_response(),
             }
         };
+        if let Some(answers) = returned_gate_answers {
+            runtime_metadata.persisted_gate_answers = answers;
+        }
         if automatic {
             runtime_metadata.automatic_setup = true;
             runtime_metadata.initial_setup_authority =
@@ -1184,7 +1214,9 @@ async fn stack_import_as(
             }),
             activation_status,
             schedule_reconciliation: should_reconcile,
-            expected_updated_at: None,
+            expected_updated_at: installs_over_queued_update
+                .then_some(existing.updated_at)
+                .flatten(),
             input_values: req.input_values.clone(),
         };
         let update = if let Some(authority) = &verified {
@@ -1204,6 +1236,18 @@ async fn stack_import_as(
         };
         let updated = match update {
             Ok(d) => d,
+            Err(error)
+                if installs_over_queued_update
+                    && error.code == "DEPLOYMENT_CHANGED_CONCURRENTLY" =>
+            {
+                return AlienError::new(ErrorData::ImportedDeploymentBusy {
+                    reason: format!(
+                        "Imported deployment '{}' changed while its setup registered; retry",
+                        existing.id
+                    ),
+                })
+                .into_response();
+            }
             Err(e) => return e.into_response(),
         };
 
