@@ -128,14 +128,15 @@ export TF_VAR_google_target_project_id="$PROJECT"
 ```
 
 When replacing the target project in the same Terraform Cloud workspace, remove
-the old target-project GCP resources from state before the next apply. Then run
-`terraform apply` in the same shell, which recreates them in the new project, and
+the old target-project GCP resources from state before the next apply. Then, by
+hand and in the same shell, run `terraform apply` in `infra/test`, which recreates
+them in the new project. Go back to the repository root and run
 `./scripts/gen-env-test.sh`, which regenerates `.env.test` from the Terraform
-outputs. Both are run by hand. Delete `target-bootstrap.json` afterwards.
+outputs. Delete `target-bootstrap.json` afterwards.
 
 ### Generating .env.test and alien-manager.test.toml
 
-After applying, generate the test configuration files from live Terraform outputs:
+After applying, generate the test configuration files from live Terraform outputs. Run it from the repository root, with the variables listed at the top of the script set:
 
 ```bash
 ./scripts/gen-env-test.sh
