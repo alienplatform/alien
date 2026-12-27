@@ -469,6 +469,12 @@ async fn stack_import_as(
             .into_response();
         }
     }
+    // The stack is back on its previous setup, so that setup's gate answers count again, also for
+    // the waiting release that is installed on it. The update's never do.
+    let returned_gate_answers = previous_setup_registered
+        .filter(|_| installs_waiting_release)
+        .and_then(|existing| previous_setup_to_restore(existing, &req))
+        .map(|previous| previous.persisted_gate_answers.clone());
     if let Some(existing) = previous_setup_registered.filter(|_| !installs_waiting_release) {
         let Some(previous) = previous_setup_to_restore(existing, &req) else {
             return ErrorData::internal("previous setup disappeared").into_response();
@@ -1127,11 +1133,13 @@ async fn stack_import_as(
         // roll the whole stack update back: the custom resource fails,
         // and CloudFormation restores whatever its conditionals just
         // created or deleted.
-        let persisted_answers = existing
-            .runtime_metadata
-            .as_ref()
-            .map(|metadata| metadata.persisted_gate_answers.clone())
-            .unwrap_or_default();
+        let persisted_answers = returned_gate_answers.clone().unwrap_or_else(|| {
+            existing
+                .runtime_metadata
+                .as_ref()
+                .map(|metadata| metadata.persisted_gate_answers.clone())
+                .unwrap_or_default()
+        });
         for (input_id, imported_answer) in &imported_gate_answers {
             if automatic {
                 continue;
@@ -1149,6 +1157,12 @@ async fn stack_import_as(
                 }
             }
         }
+        let returned_gate_answers = returned_gate_answers.map(|mut answers| {
+            for (input_id, imported_answer) in &imported_gate_answers {
+                *answers.entry(input_id.clone()).or_insert(false) |= *imported_answer;
+            }
+            answers
+        });
         let mut runtime_metadata = if activates_setup_reservation {
             import_runtime_metadata(&prepared_stack, imported_gate_answers)
         } else {
@@ -1164,6 +1178,9 @@ async fn stack_import_as(
                 Err(error) => return error.into_response(),
             }
         };
+        if let Some(answers) = returned_gate_answers {
+            runtime_metadata.persisted_gate_answers = answers;
+        }
         if automatic {
             runtime_metadata.automatic_setup = true;
             runtime_metadata.initial_setup_authority =

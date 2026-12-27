@@ -44,6 +44,109 @@ async fn the_waiting_releases_setup_replaces_a_queued_update() {
     }
 }
 
+/// C declined a gated resource and D turned it on. The stack returns to C's setup while a release
+/// with that setup waits: that release is installed and the gate is declined again. Without the way
+/// back, a setup run still never turns a yes into a no.
+#[tokio::test]
+async fn the_way_back_to_the_previous_setup_returns_its_gate_answers() {
+    for way_back in [true, false] {
+        let gated = stack_with_gated_storage("assets", "extras");
+        let fixture = make_fixture(Some(gated.clone())).await;
+        let mut installed =
+            aws_s3_import_request("acme-prod", "us-east-1", "assets", "acme-imports");
+        installed.setup_fingerprint = alien_cli_common::setup_fingerprint::setup_fingerprint(
+            &serde_json::to_value(&gated).unwrap(),
+            "aws",
+        )
+        .0;
+        installed.input_values =
+            HashMap::from([("extrasEnabled".to_string(), serde_json::json!(false))]);
+        let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+        assert_eq!(status, StatusCode::CREATED, "body = {json:#}");
+        let deployment_id = serde_json::from_value::<StackImportResponse>(json)
+            .unwrap()
+            .deployment_id;
+        let prepared = stored(&fixture, &deployment_id)
+            .await
+            .runtime_metadata
+            .and_then(|metadata| metadata.prepared_stack)
+            .unwrap();
+        mark_imported_deployment_running(&fixture, &deployment_id, prepared).await;
+
+        let mut update = aws_two_store_import_request("acme-prod", "us-east-1", "assets", "extras");
+        update.release_id = Some(release(&fixture, gated.clone()).await);
+        update.setup_fingerprint = "updated".to_string();
+        update.input_values =
+            HashMap::from([("extrasEnabled".to_string(), serde_json::json!(true))]);
+        let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &update).await;
+        assert_eq!(status, StatusCode::OK, "body = {json:#}");
+        assert_eq!(answer(&fixture, &deployment_id).await, Some(true));
+
+        let next_release = release(&fixture, gated).await;
+        fixture
+            .deployment_store
+            .set_deployment_desired_release(&Subject::system(), &deployment_id, &next_release)
+            .await
+            .expect("the release waits");
+        if !way_back {
+            report_deployment(
+                &fixture,
+                &deployment_id,
+                DeploymentStatus::UpdatePending,
+                update.release_id.as_deref().unwrap(),
+                |metadata| metadata.previous_setup.as_mut().unwrap().restored = true,
+            )
+            .await;
+        }
+        let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+        if way_back {
+            assert_eq!(status, StatusCode::OK, "body = {json:#}");
+            assert_eq!(answer(&fixture, &deployment_id).await, Some(false));
+            let after = stored(&fixture, &deployment_id).await;
+            assert_eq!(after.current_release_id, Some(next_release));
+            assert_eq!(
+                after.input_values.get("extrasEnabled"),
+                Some(&serde_json::json!(false))
+            );
+            assert!(!after.stack_state.unwrap().resources.contains_key("extras"));
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "body = {json:#}");
+            assert_eq!(json["code"], "FROZEN_GATE_ANSWER_CHANGED");
+            assert_eq!(answer(&fixture, &deployment_id).await, Some(true));
+        }
+    }
+}
+
+/// The recorded answer of the gate `stack_with_gated_storage` declares.
+async fn answer(fixture: &Fixture, deployment_id: &str) -> Option<bool> {
+    let metadata = stored(fixture, deployment_id).await.runtime_metadata?;
+    metadata
+        .persisted_gate_answers
+        .get("extrasEnabled")
+        .copied()
+}
+
+async fn release(fixture: &Fixture, stack: Stack) -> String {
+    fixture
+        .state
+        .release_store
+        .create_release(
+            &Subject::system(),
+            CreateReleaseParams {
+                project_id: "default".to_string(),
+                stacks: HashMap::from([(Platform::Aws, stack)]),
+                git_commit_sha: None,
+                git_commit_ref: None,
+                git_commit_message: None,
+                signed_stacks: Default::default(),
+                setup_templates: Default::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .id
+}
+
 /// A step takes the queued update between the read and the write: the registration is answered as
 /// retryable and writes nothing.
 #[tokio::test]
