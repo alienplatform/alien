@@ -39,4 +39,21 @@ pub trait ResourceImporter: Send + Sync {
     ) -> Result<StackResourceState> {
         Ok(imported)
     }
+
+    /// The state of this resource after the deployment returns to the setup it had before an
+    /// update. `current` is the state now, `previous` the copy taken before that update, or
+    /// `None` when the update added the resource.
+    ///
+    /// Most imported resources are wholly setup-owned, so the copy is the safe default.
+    /// Importers for resources whose controller creates cloud resources of its own must override
+    /// this: a record of something created since the copy was taken is the only way to delete it.
+    /// An override takes every setup-owned fact, identities above all, from `previous`, and
+    /// leaves the config as it is in `current`, so the next reconcile sees the difference.
+    fn return_to_previous_setup(
+        &self,
+        _current: StackResourceState,
+        previous: Option<StackResourceState>,
+    ) -> Result<Option<StackResourceState>> {
+        Ok(previous)
+    }
 }

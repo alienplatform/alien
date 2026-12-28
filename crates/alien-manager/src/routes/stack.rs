@@ -484,7 +484,14 @@ async fn stack_import_as(
                 Ok(values) => values,
                 Err(error) => return error.into_response(),
             };
+        // Only the importers built in here and by the host keep a record of their own over a
+        // rollback, so the extension bundles aren't needed, and one that can't be loaded doesn't
+        // hold a rollback up.
+        let mut importers = alien_infra::ImporterRegistry::built_in();
+        (state.host_registrations.importers)(&mut importers);
         let (runtime_metadata, stack_state) = match restore_previous_setup(
+            &importers,
+            &req,
             existing,
             previous,
             restore_request_digest(&req, &previous.prepared_stack.inputs),
@@ -2115,8 +2122,11 @@ fn previous_frozen_configs(
 }
 
 /// The runtime metadata and stack state of a deployment returned to its previous setup. Live
-/// resource state stays as it is; the previous setup's frozen resources replace the update's.
+/// resource state stays as it is; the previous setup's frozen resources replace the update's,
+/// except for what a resource's importer keeps of the controller's own record.
 fn restore_previous_setup(
+    importers: &alien_infra::ImporterRegistry,
+    req: &StackImportRequest,
     existing: &DeploymentRecord,
     previous: &alien_core::PreviousSetup,
     request_digest: String,
@@ -2138,17 +2148,50 @@ fn restore_previous_setup(
             reason: format!("Imported deployment '{}' has no stack state", existing.id),
         })
     })?;
-    stack_state
-        .resources
-        .retain(|_, resource| resource.lifecycle != Some(ResourceLifecycle::Frozen));
+    let mut restored = BTreeMap::new();
     for (id, value) in &previous.frozen_resources {
-        let resource = serde_json::from_value(value.clone()).map_err(|error| {
+        let resource: StackResourceState = serde_json::from_value(value.clone()).map_err(|error| {
             AlienError::new(ErrorData::InternalError {
                 message: format!("Recorded setup resource '{id}' is unreadable: {error}"),
             })
         })?;
-        stack_state.resources.insert(id.clone(), resource);
+        restored.insert(id.clone(), resource);
     }
+    for (id, current) in &stack_state.resources {
+        if current.lifecycle != Some(ResourceLifecycle::Frozen) {
+            continue;
+        }
+        let resource_type = current.config.resource_type();
+        let platform = current
+            .controller_platform
+            .unwrap_or_else(|| import_platform_for_resource(importers, req, &resource_type));
+        let Some(importer) = importers.importer(&resource_type, platform) else {
+            continue;
+        };
+        // A copy of another type is another resource: this one was added by the update.
+        let same_type = restored
+            .get(id)
+            .is_some_and(|copy| copy.config.resource_type() == resource_type);
+        let copy = if same_type { restored.remove(id) } else { None };
+        let returned = importer
+            .return_to_previous_setup(current.clone(), copy)
+            .map_err(|error| {
+                AlienError::new(ErrorData::ImportedDeploymentConflict {
+                    reason: format!(
+                        "Imported deployment '{}' cannot return to the setup before its last \
+                         update because of resource '{id}': {}. Nothing was changed",
+                        existing.id, error.message
+                    ),
+                })
+            })?;
+        if let Some(returned) = returned {
+            restored.insert(id.clone(), returned);
+        }
+    }
+    stack_state
+        .resources
+        .retain(|_, resource| resource.lifecycle != Some(ResourceLifecycle::Frozen));
+    stack_state.resources.extend(restored);
     Ok((metadata, stack_state))
 }
 
@@ -5205,9 +5248,90 @@ mod setup_update_authorization_tests {
         assert!(previous_setup_to_restore(&none, &rollback).is_none());
     }
 
+    /// An importer whose controller has a record of its own: the way back marks the record it
+    /// keeps, and refuses to drop one the previous setup doesn't have.
+    struct KeepsItsRecord;
+
+    impl alien_core::import::ResourceImporter for KeepsItsRecord {
+        type ImportData = serde_json::Value;
+
+        fn import(
+            &self,
+            _: serde_json::Value,
+            _: &ImportContext<'_>,
+        ) -> alien_core::Result<StackResourceState> {
+            unreachable!("nothing is imported here")
+        }
+
+        fn return_to_previous_setup(
+            &self,
+            current: StackResourceState,
+            previous: Option<StackResourceState>,
+        ) -> alien_core::Result<Option<StackResourceState>> {
+            let Some(previous) = previous else {
+                return Err(AlienError::new(alien_core::ErrorData::GenericError {
+                    message: "pool-1 still runs".to_string(),
+                }));
+            };
+            Ok(Some(StackResourceState {
+                display_name: previous.display_name,
+                ..current
+            }))
+        }
+    }
+
+    /// What a controller recorded since the update survives the way back, and a record that
+    /// would be lost refuses it, naming the resource and what still runs.
+    #[test]
+    fn restoring_the_previous_setup_keeps_what_an_importer_keeps() {
+        let mut importers = alien_infra::ImporterRegistry::built_in();
+        importers.register(Storage::RESOURCE_TYPE, Platform::Aws, KeepsItsRecord);
+        let (mut existing, req) = previous_setup_record();
+        let mut current = StackResourceState::new_pending(
+            "storage".into(),
+            alien_core::Resource::new(Storage::new("data".to_string()).build()),
+            Some(ResourceLifecycle::Frozen),
+            Vec::new(),
+        );
+        current.status = ResourceStatus::UpdateFailed;
+        current.internal_state = Some(serde_json::json!({ "pools": ["pool-0", "pool-1"] }));
+        let mut copy = current.clone();
+        copy.status = ResourceStatus::Running;
+        copy.internal_state = Some(serde_json::json!({ "pools": ["pool-0"] }));
+        copy.display_name = Some("from the copy".to_string());
+        let mut state = StackState::new(Platform::Aws);
+        state.resources.insert("data".into(), current.clone());
+        existing.stack_state = Some(state);
+        let mut previous = existing
+            .runtime_metadata
+            .as_ref()
+            .unwrap()
+            .previous_setup
+            .clone()
+            .unwrap();
+        previous
+            .frozen_resources
+            .insert("data".into(), serde_json::to_value(&copy).unwrap());
+
+        let (_, restored) =
+            restore_previous_setup(&importers, &req, &existing, &previous, "digest".into())
+                .unwrap();
+        let data = &restored.resources["data"];
+        assert_eq!(data.internal_state, current.internal_state);
+        assert_eq!(data.status, ResourceStatus::UpdateFailed);
+        assert_eq!(data.display_name.as_deref(), Some("from the copy"));
+
+        previous.frozen_resources.clear();
+        let error = restore_previous_setup(&importers, &req, &existing, &previous, "digest".into())
+            .expect_err("the record of pool-1 would be lost");
+        assert_eq!(error.code, "IMPORTED_DEPLOYMENT_CONFLICT");
+        assert!(error.message.contains("'data'"), "{error}");
+        assert!(error.message.contains("pool-1 still runs"), "{error}");
+    }
+
     #[test]
     fn restoring_the_previous_setup_replaces_the_updates_frozen_state() {
-        let (mut existing, _) = previous_setup_record();
+        let (mut existing, req) = previous_setup_record();
         let mut state = StackState::new(Platform::Aws);
         for (id, lifecycle) in [
             ("data", ResourceLifecycle::Frozen),
@@ -5247,8 +5371,14 @@ mod setup_update_authorization_tests {
             .previous_setup
             .clone()
             .unwrap();
-        let (metadata, restored) =
-            restore_previous_setup(&existing, &previous, "digest".into()).unwrap();
+        let (metadata, restored) = restore_previous_setup(
+            &alien_infra::ImporterRegistry::built_in(),
+            &req,
+            &existing,
+            &previous,
+            "digest".into(),
+        )
+        .unwrap();
         assert!(metadata.previous_setup.as_ref().is_some_and(|p| p.restored));
         assert!(metadata.pending_prepared_release_id.is_none());
         assert_eq!(

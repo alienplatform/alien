@@ -47,6 +47,54 @@ fn on_merge(r: &mut alien_infra::ImporterRegistry) {
     r.register(Storage::RESOURCE_TYPE, Platform::Aws, PanicsOnMerge);
 }
 
+struct RefusesToForget;
+
+impl alien_core::import::ResourceImporter for RefusesToForget {
+    type ImportData = AwsStorageImportData;
+    fn import(
+        &self,
+        data: AwsStorageImportData,
+        ctx: &ImportContext<'_>,
+    ) -> alien_core::Result<StackResourceState> {
+        alien_core::import::ResourceImporter::import(&AwsStorageImporter, data, ctx)
+    }
+    fn return_to_previous_setup(
+        &self,
+        _: StackResourceState,
+        previous: Option<StackResourceState>,
+    ) -> alien_core::Result<Option<StackResourceState>> {
+        previous.map(Some).ok_or_else(|| {
+            alien_error::AlienError::new(alien_core::ErrorData::GenericError {
+                message: "pool-1 was made since".to_string(),
+            })
+        })
+    }
+}
+
+fn on_way_back(r: &mut alien_infra::ImporterRegistry) {
+    r.register(Storage::RESOURCE_TYPE, Platform::Aws, RefusesToForget);
+}
+
+/// The importers the host registers decide on the way back too, and a refusal writes nothing.
+#[tokio::test]
+async fn a_way_back_an_importer_refuses_changes_nothing() {
+    let (mut fixture, deployment_id, mut installed, update) = install_then_register_update().await;
+    installed.release_id = update.release_id;
+    fixture.state.host_registrations = alien_infra::HostRegistrations {
+        importers: on_way_back,
+        ..alien_infra::HostRegistrations::NONE
+    };
+    let before = stored(&fixture, &deployment_id).await;
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{json:#}");
+    let text = json.to_string();
+    assert!(text.contains("extras"), "{json:#}");
+    assert!(text.contains("pool-1 was made since"), "{json:#}");
+    let after = stored(&fixture, &deployment_id).await;
+    assert_eq!(after.updated_at, before.updated_at);
+    assert_eq!(after.setup_fingerprint, before.setup_fingerprint);
+}
+
 #[tokio::test]
 async fn an_importer_that_panics_answers_500_without_its_message() {
     let mut fixture = make_fixture(Some(stack_with_storage("assets"))).await;
