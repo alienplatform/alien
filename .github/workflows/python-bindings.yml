@@ -42,9 +42,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS only nightly and on demand: its minutes are the slow, expensive part.
+        # macOS only nightly and on demand: its minutes are the slow, expensive part, so one job there builds the wheel once
+        # and tests it under both versions (it is an abi3 wheel: one file for every Python). Linux, which the merge queue
+        # waits for, runs them side by side.
         os: ${{ fromJSON(inputs.linux_only && '["ubuntu-latest"]' || '["ubuntu-latest","macos-15"]') }}
-        python: ["3.10", "3.13"]
+        python: ["3.10", "3.13", "3.10 3.13"]
+        exclude:
+          - { os: ubuntu-latest, python: "3.10 3.13" }
+          - { os: macos-15, python: "3.10" }
+          - { os: macos-15, python: "3.13" }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -60,12 +66,26 @@ jobs:
           add_shims_to_path: false
           install_args: rust
           cache: false
+      - name: List the Python versions, one a line
+        id: python
+        run: |
+          {
+            echo "versions<<EOF"
+            printf '%s\n' ${{ matrix.python }}
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python }}
+          python-version: ${{ steps.python.outputs.versions }}
           cache: pip
+      # Each version gets its own environment, .venv-<version>; maturin runs from the last one.
       - name: Install test tools
-        run: python -m pip install 'maturin>=1.9,<2' 'mypy>=1.18,<2' 'pytest>=8,<10' 'pytest-asyncio>=1,<2' 'redis>=5,<8' 'ruff>=0.13,<1' types-grpcio types-protobuf
+        run: |
+          for python in ${{ matrix.python }}; do
+            "python$python" -m venv ".venv-$python"
+            ".venv-$python/bin/python" -m pip install 'maturin>=1.9,<2' 'mypy>=1.18,<2' 'pytest>=8,<10' 'pytest-asyncio>=1,<2' 'redis>=5,<8' 'ruff>=0.13,<1' types-grpcio types-protobuf
+          done
+          echo "$PWD/.venv-$python/bin" >> "$GITHUB_PATH"
       - name: Install protoc for the real local queue owner fixture
         uses: arduino/setup-protoc@v3
         with:
@@ -74,17 +94,29 @@ jobs:
       - name: Build and install local-provider wheel
         run: |
           maturin build --manifest-path crates/alien-bindings-python/Cargo.toml --no-default-features --features local --out dist
-          for wheel in dist/*.whl; do
-            python -m pip install --force-reinstall "${wheel}[worker]"
+          for python in ${{ matrix.python }}; do
+            for wheel in dist/*.whl; do
+              ".venv-$python/bin/python" -m pip install --force-reinstall "${wheel}[worker]"
+            done
           done
       - name: Check Python sources
         run: |
           ruff check crates/alien-bindings-python/python crates/alien-bindings-python/tests examples/python-bindings
-          mypy crates/alien-bindings-python/python examples/python-bindings
+          failed=
+          for python in ${{ matrix.python }}; do
+            ".venv-$python/bin/python" -m mypy crates/alien-bindings-python/python examples/python-bindings || failed+=" $python"
+          done
+          [[ -z $failed ]] || { echo "::error::mypy failed under Python$failed"; exit 1; }
           cargo fmt -p alien-bindings-python --check
           cargo clippy -p alien-bindings-python --no-default-features --features local --no-deps -- -D warnings
       - name: Test Python bindings
-        run: pytest -q crates/alien-bindings-python/tests
+        run: |
+          failed=
+          for python in ${{ matrix.python }}; do # every version runs, so a failure shows whether it is one version's own
+            echo "Python $python"
+            PATH="$PWD/.venv-$python/bin:$PATH" python -m pytest -q crates/alien-bindings-python/tests || failed+=" $python"
+          done
+          [[ -z $failed ]] || { echo "::error::the tests failed under Python$failed"; exit 1; }
 
   # The release wheels matrix: nightly and on demand only.
   wheels:
