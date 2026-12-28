@@ -271,11 +271,6 @@ pub async fn run_loop(state: Arc<OperatorState>, config: PodLogCollectionConfig)
             return;
         }
     };
-    if !state.config.is_telemetry_enabled() {
-        warn!("Pod log collection is enabled but deployment telemetry is off");
-        state.cancel.cancelled().await;
-        return;
-    }
 
     let mut tasks = HashMap::<Source, StreamTask>::new();
     let mut completed = HashSet::<Source>::new();

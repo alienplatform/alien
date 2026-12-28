@@ -497,16 +497,18 @@ pub enum UpdatesMode {
 #[serde(rename_all = "kebab-case")]
 pub enum TelemetryMode {
     /// No telemetry permissions. Data will not be collected.
+    ///
+    /// `approval-required` is accepted as an alias: that mode never asked for an
+    /// approval, and older stored settings or Helm values that name it now mean off.
+    #[serde(alias = "approval-required")]
     Off,
     /// Telemetry flows automatically (default).
     #[default]
     Auto,
-    /// Telemetry requires explicit approval before collection begins.
-    ApprovalRequired,
 }
 
 impl TelemetryMode {
-    /// Returns true if telemetry is enabled (Auto or ApprovalRequired).
+    /// Returns true if telemetry is enabled.
     pub fn is_enabled(&self) -> bool {
         !matches!(self, TelemetryMode::Off)
     }
@@ -1534,5 +1536,28 @@ mod endpoint_source_range_tests {
             private_without_list.validate_endpoint_source_ranges(),
             Ok(())
         );
+    }
+}
+
+#[cfg(test)]
+mod telemetry_mode_tests {
+    use super::*;
+
+    #[test]
+    fn the_removed_approval_mode_reads_as_off() {
+        let mode: TelemetryMode = serde_json::from_str("\"approval-required\"").unwrap();
+        assert_eq!(mode, TelemetryMode::Off);
+        assert!(!mode.is_enabled());
+
+        let settings: StackSettings =
+            serde_json::from_value(serde_json::json!({ "telemetry": "approval-required" }))
+                .unwrap();
+        assert_eq!(settings.telemetry, TelemetryMode::Off);
+    }
+
+    #[test]
+    fn telemetry_modes_serialize_as_off_and_auto_only() {
+        assert_eq!(serde_json::to_string(&TelemetryMode::Off).unwrap(), "\"off\"");
+        assert_eq!(serde_json::to_string(&TelemetryMode::Auto).unwrap(), "\"auto\"");
     }
 }

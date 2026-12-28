@@ -3246,7 +3246,7 @@ fn variables_body(
                 "telemetry_mode",
                 "How logs, metrics, and traces are collected.",
                 telemetry_mode(stack_settings.telemetry),
-                &["off", "auto", "approval-required"],
+                &["off", "auto"],
             )));
             blocks.push(nested(string_enum_variable_block(
                 "heartbeats_mode",
@@ -5265,7 +5265,6 @@ fn telemetry_mode(mode: TelemetryMode) -> &'static str {
     match mode {
         TelemetryMode::Off => "off",
         TelemetryMode::Auto => "auto",
-        TelemetryMode::ApprovalRequired => "approval-required",
     }
 }
 
@@ -6632,7 +6631,7 @@ fn readme_common_inputs(
         ),
         Some("- `deployment_model`: `push` or `pull`."),
         Some("- `updates_mode`: `auto` or `approval-required`."),
-        Some("- `telemetry_mode`: `off`, `auto`, or `approval-required`."),
+        Some("- `telemetry_mode`: `off` or `auto`."),
         Some("- `heartbeats_mode`: `off` or `on`."),
         Some(
             "- `advanced_settings_json`: complete advanced deployment settings JSON. Most installs should keep the generated default.",

@@ -640,7 +640,6 @@ fn platform_onboard_deployment_setup_config(
                     vec![
                         types::DeploymentSetupStackSettingsPolicyAllowedTelemetryModesItem::Off,
                         types::DeploymentSetupStackSettingsPolicyAllowedTelemetryModesItem::Auto,
-                        types::DeploymentSetupStackSettingsPolicyAllowedTelemetryModesItem::ApprovalRequired,
                     ]
                 } else {
                     vec![types::DeploymentSetupStackSettingsPolicyAllowedTelemetryModesItem::Off]

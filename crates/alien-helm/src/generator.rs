@@ -5280,7 +5280,6 @@ fn telemetry_mode_value(mode: alien_core::TelemetryMode) -> &'static str {
     match mode {
         alien_core::TelemetryMode::Off => "off",
         alien_core::TelemetryMode::Auto => "auto",
-        alien_core::TelemetryMode::ApprovalRequired => "approval-required",
     }
 }
 
@@ -9909,6 +9908,27 @@ mod tests {
             Some(r#"{"endpointAccess":"internet","updates":"approval-required"}"#)
         );
         assert!(docs_by_kind(&docs, "DaemonSet").is_empty());
+    }
+
+    /// A values file written while telemetry had an approval mode still passes the
+    /// chart's schema; the Operator reads that value as off.
+    #[test]
+    fn the_values_schema_still_accepts_the_removed_telemetry_value() {
+        let stack = alien_core::Stack::new("telemetry-schema".to_string()).build();
+        let schema: serde_json::Value =
+            serde_json::from_str(&values_schema_json(&stack).unwrap()).unwrap();
+        let allowed: Vec<&str> = schema["properties"]["management"]["properties"]["telemetry"]
+            ["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|value| value.as_str())
+            .collect();
+        assert!(allowed.contains(&"approval-required"));
+        assert_eq!(
+            serde_json::from_str::<alien_core::TelemetryMode>("\"approval-required\"").unwrap(),
+            alien_core::TelemetryMode::Off
+        );
     }
 
     #[test]

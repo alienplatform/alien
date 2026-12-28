@@ -163,6 +163,8 @@ pub struct Approval {
 // Database
 // =============================================================================
 
+const POD_LOG_OFFSET_UPSERT: &str = "INSERT INTO pod_log_offsets (pod_uid, container, restart_count, timestamp, ordinal) VALUES (?, ?, ?, ?, ?) ON CONFLICT(pod_uid, container, restart_count) DO UPDATE SET timestamp = excluded.timestamp, ordinal = excluded.ordinal";
+
 /// Operator database for persisting state across restarts
 pub struct OperatorDb {
     conn: Arc<Mutex<Connection>>,
@@ -193,6 +195,9 @@ pub struct OperatorDb {
     /// Most bytes of telemetry that may wait to be sent while connected; 0 means
     /// no limit, which is how every existing install behaves.
     telemetry_queue_cap: std::sync::atomic::AtomicI64,
+    /// Telemetry setting of the installation, used until a deployment config
+    /// has been synced from the manager.
+    install_telemetry_enabled: std::sync::atomic::AtomicBool,
 }
 
 impl OperatorDb {
@@ -466,6 +471,7 @@ impl OperatorDb {
             identity_store: None,
             queued_telemetry_bytes: std::sync::Mutex::new(None),
             telemetry_queue_cap: std::sync::atomic::AtomicI64::new(0),
+            install_telemetry_enabled: std::sync::atomic::AtomicBool::new(true),
         })
     }
 
@@ -1705,6 +1711,9 @@ impl OperatorDb {
     ) -> Result<()> {
         let conn = self.conn.lock().await;
         Self::ensure_telemetry_writable(&conn).await?;
+        if !self.telemetry_enabled(&conn).await? {
+            return Ok(());
+        }
         if let Some(limit) = max_queued_bytes {
             let cached = *self.queued_telemetry_bytes.lock().expect("queue size");
             let queued = match cached {
@@ -1749,6 +1758,32 @@ impl OperatorDb {
         self.queue_grew(data.len());
 
         Ok(())
+    }
+
+    /// Set the telemetry setting the installation was given. It applies until the
+    /// manager has synced a deployment config.
+    pub fn set_install_telemetry_enabled(&self, enabled: bool) {
+        self.install_telemetry_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether telemetry may be collected now: the telemetry setting of the
+    /// latest deployment config synced from the manager, so a switch made while
+    /// the deployment runs takes effect, or the installation's own setting before
+    /// any config has been synced.
+    async fn telemetry_enabled(&self, conn: &Connection) -> Result<bool> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SyncedSettings {
+            stack_settings: Option<alien_core::StackSettings>,
+        }
+        let synced = read_json::<SyncedSettings>(conn, Self::KEY_DEPLOYMENT_CONFIG).await?;
+        Ok(match synced.and_then(|config| config.stack_settings) {
+            Some(settings) => settings.telemetry.is_enabled(),
+            None => self
+                .install_telemetry_enabled
+                .load(std::sync::atomic::Ordering::Relaxed),
+        })
     }
 
     /// Limit the telemetry that may wait to be sent while connected. `None`
@@ -2095,6 +2130,26 @@ impl OperatorDb {
     ) -> Result<()> {
         let conn = self.conn.lock().await;
         Self::ensure_telemetry_writable(&conn).await?;
+        if !self.telemetry_enabled(&conn).await? {
+            // Telemetry is off: the batch is dropped, and the cursor moves past it so
+            // logs written while it was off are not collected when it is turned on.
+            conn.execute(
+                POD_LOG_OFFSET_UPSERT,
+                (
+                    pod_uid.to_string(),
+                    container.to_string(),
+                    i64::from(restart_count),
+                    offset.timestamp.clone(),
+                    offset.ordinal,
+                ),
+            )
+            .await
+            .into_alien_error()
+            .context(ErrorData::DatabaseError {
+                message: "Failed to save Pod log cursor".to_string(),
+            })?;
+            return Ok(());
+        }
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .into_alien_error()
@@ -2132,7 +2187,7 @@ impl OperatorDb {
                 message: "Failed to queue Pod logs".to_string(),
             })?;
                         conn.execute(
-                "INSERT INTO pod_log_offsets (pod_uid, container, restart_count, timestamp, ordinal) VALUES (?, ?, ?, ?, ?) ON CONFLICT(pod_uid, container, restart_count) DO UPDATE SET timestamp = excluded.timestamp, ordinal = excluded.ordinal",
+                POD_LOG_OFFSET_UPSERT,
                 (
                     pod_uid.to_string(),
                     container.to_string(),
@@ -3511,6 +3566,61 @@ mod tests {
             .allow_frozen_changes(false)
             .external_bindings(Default::default())
             .build()
+    }
+
+    fn config_with_telemetry(telemetry: alien_core::TelemetryMode) -> alien_core::DeploymentConfig {
+        let mut config = empty_config();
+        config.stack_settings.telemetry = telemetry;
+        config
+    }
+
+    /// The latest synced telemetry setting decides what is stored, not the
+    /// installation's: turning it off while running stops logs and traces, and
+    /// the log cursor still moves so nothing written meanwhile is collected later.
+    #[tokio::test]
+    async fn synced_telemetry_setting_gates_what_is_stored() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let db = OperatorDb::new(data_dir.path().to_str().unwrap(), TEST_ENCRYPTION_KEY)
+            .await
+            .unwrap();
+        let offset = |ordinal| PodLogOffset {
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            ordinal,
+        };
+
+        // Nothing synced yet: the installation's own setting applies.
+        db.set_install_telemetry_enabled(false);
+        db.store_telemetry("logs", b"before sync").await.unwrap();
+        assert!(db.get_pending_telemetry(10).await.unwrap().is_empty());
+
+        // The manager says on: it wins over an installation that started off.
+        db.set_deployment_config(&config_with_telemetry(alien_core::TelemetryMode::Auto))
+            .await
+            .unwrap();
+        db.store_telemetry("logs", b"on").await.unwrap();
+        db.store_pod_log_batch("pod", "app", 0, &offset(1), b"on")
+            .await
+            .unwrap();
+        assert_eq!(db.get_pending_telemetry(10).await.unwrap().len(), 2);
+
+        // Switched off while running.
+        db.set_deployment_config(&config_with_telemetry(alien_core::TelemetryMode::Off))
+            .await
+            .unwrap();
+        db.store_telemetry("traces", b"off").await.unwrap();
+        db.store_pod_log_batch("pod", "app", 0, &offset(2), b"off")
+            .await
+            .unwrap();
+        assert_eq!(db.get_pending_telemetry(10).await.unwrap().len(), 2);
+        let saved = db.get_pod_log_offset("pod", "app", 0).await.unwrap();
+        assert_eq!(saved.map(|saved| saved.ordinal), Some(2));
+
+        // And on again.
+        db.set_deployment_config(&config_with_telemetry(alien_core::TelemetryMode::Auto))
+            .await
+            .unwrap();
+        db.store_telemetry("logs", b"on again").await.unwrap();
+        assert_eq!(db.get_pending_telemetry(10).await.unwrap().len(), 3);
     }
 
     /// Finishing a consumed target must not delete the config of a target the

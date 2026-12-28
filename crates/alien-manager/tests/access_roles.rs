@@ -108,6 +108,10 @@ fn token(role: Role) -> String {
 /// deployment-scoped for the deployment roles, project-scoped for the pull
 /// roles. Returns the state and the deployment's ID.
 async fn state() -> (AppState, String, tempfile::TempDir) {
+    state_with(StackSettings::default()).await
+}
+
+async fn state_with(stack_settings: StackSettings) -> (AppState, String, tempfile::TempDir) {
     let tmp = tempfile::tempdir().unwrap();
     let db = Arc::new(
         SqliteDatabase::new(&tmp.path().join("manager.db").to_string_lossy())
@@ -139,7 +143,7 @@ async fn state() -> (AppState, String, tempfile::TempDir) {
                 deployment_group_id: group.id.clone(),
                 platform: Platform::Kubernetes,
                 base_platform: None,
-                stack_settings: StackSettings::default(),
+                stack_settings,
                 stack_state: StackState::new(Platform::Kubernetes),
                 environment_info: None,
                 runtime_metadata: RuntimeMetadata::default(),
@@ -1027,6 +1031,36 @@ mod runtime_credentials {
             .unwrap()
             .token;
         assert_eq!(logs(&state, &fresh).await, StatusCode::OK);
+    }
+
+    /// A deployment with telemetry off sends nothing the customer agreed to. The
+    /// manager acknowledges the batch and stores none of it, which also keeps an
+    /// older Operator honest.
+    #[tokio::test]
+    async fn telemetry_from_a_deployment_with_telemetry_off_is_dropped() {
+        let (mut state, deployment_id, _tmp) = super::state_with(StackSettings {
+            telemetry: alien_core::TelemetryMode::Off,
+            ..Default::default()
+        })
+        .await;
+        let clock = Arc::new(AtomicI64::new(1_800_000_000));
+        let credentials = credentials("manager-a", clock.clone());
+        state.auth_validator = Arc::new(RuntimeAuthValidator::new(
+            credentials.clone(),
+            state.auth_validator,
+        ));
+        state.telemetry_backend = Arc::new(
+            alien_manager::providers::in_memory_telemetry::InMemoryTelemetryBackend::new(
+                state.log_buffer.clone(),
+            ),
+        );
+        let now = Utc.timestamp_opt(clock.load(Ordering::SeqCst), 0).unwrap();
+        let bearer = credentials
+            .issue(grant(&deployment_id), now + chrono::Duration::hours(4))
+            .unwrap()
+            .token;
+        assert_eq!(logs(&state, &bearer).await, StatusCode::OK);
+        assert!(state.log_buffer.get_entries(None, 100).await.is_empty());
     }
 
     #[tokio::test]

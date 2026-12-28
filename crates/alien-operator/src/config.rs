@@ -221,14 +221,6 @@ impl OperatorConfig {
             .unwrap_or(false)
     }
 
-    /// Check if telemetry collection requires manual approval.
-    pub fn requires_telemetry_approval(&self) -> bool {
-        self.stack_settings
-            .as_ref()
-            .map(|s| s.telemetry == TelemetryMode::ApprovalRequired)
-            .unwrap_or(false)
-    }
-
     /// Check if telemetry collection is enabled.
     pub fn is_telemetry_enabled(&self) -> bool {
         self.stack_settings
@@ -301,7 +293,6 @@ mod tests {
         assert_eq!(config.sync_interval_seconds, 60);
         assert_eq!(config.otlp_server_host, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         assert!(config.requires_deployment_approval());
-        assert!(!config.requires_telemetry_approval());
         assert!(config.is_telemetry_enabled());
         assert_eq!(config.api_server_port, Some(8080));
         assert_eq!(config.agent_name.as_deref(), Some("local-runner"));
@@ -380,37 +371,6 @@ mod tests {
             .build();
 
         assert!(config.requires_deployment_approval());
-        assert!(!config.requires_telemetry_approval());
-        assert!(config.is_telemetry_enabled());
-    }
-
-    #[test]
-    fn test_telemetry_approval_required() {
-        let config = OperatorConfig::builder()
-            .platform(Platform::Kubernetes)
-            .encryption_key("key")
-            .maybe_stack_settings(Some(alien_core::StackSettings {
-                airgapped: false,
-                updates: alien_core::UpdatesMode::Auto,
-                telemetry: alien_core::TelemetryMode::ApprovalRequired,
-                heartbeats: alien_core::HeartbeatsMode::On,
-                deployment_model: alien_core::DeploymentModel::Pull,
-                network: None,
-                domains: None,
-                kubernetes: None,
-                external_bindings: None,
-                compute: None,
-                public_endpoints: None,
-                quota_warning_overrides: Vec::new(),
-                endpoint_access: alien_core::EndpointAccess::Internet,
-                endpoint_source_ranges: Vec::new(),
-                setup_management: alien_core::SetupManagement::Manual,
-                signing: None,
-            }))
-            .build();
-
-        assert!(!config.requires_deployment_approval());
-        assert!(config.requires_telemetry_approval());
         assert!(config.is_telemetry_enabled());
     }
 
@@ -439,7 +399,6 @@ mod tests {
             }))
             .build();
 
-        assert!(!config.requires_telemetry_approval());
         assert!(!config.is_telemetry_enabled());
     }
 
@@ -451,7 +410,6 @@ mod tests {
             .build();
 
         assert!(!config.requires_deployment_approval());
-        assert!(!config.requires_telemetry_approval());
         assert!(config.is_telemetry_enabled());
     }
 }

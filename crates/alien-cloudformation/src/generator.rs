@@ -4605,7 +4605,6 @@ fn telemetry_mode(mode: TelemetryMode) -> &'static str {
     match mode {
         TelemetryMode::Off => "off",
         TelemetryMode::Auto => "auto",
-        TelemetryMode::ApprovalRequired => "approval-required",
     }
 }
 

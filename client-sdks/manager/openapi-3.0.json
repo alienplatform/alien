@@ -21149,8 +21149,7 @@
         "description": "How telemetry (logs, metrics, traces) is handled.",
         "enum": [
           "off",
-          "auto",
-          "approval-required"
+          "auto"
         ]
       },
       "TokenResponse": {

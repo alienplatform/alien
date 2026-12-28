@@ -8,6 +8,6 @@ import * as z from "zod";
 /**
  * @description How telemetry (logs, metrics, traces) is handled.
  */
-export const TelemetryModeSchema = z.enum(["off", "auto", "approval-required"]).describe("How telemetry (logs, metrics, traces) is handled.")
+export const TelemetryModeSchema = z.enum(["off", "auto"]).describe("How telemetry (logs, metrics, traces) is handled.")
 
 export type TelemetryMode = z.infer<typeof TelemetryModeSchema>
