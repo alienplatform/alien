@@ -195,10 +195,9 @@ impl LocalPostgresManager {
 
     /// Stops the server but keeps its data and metadata so it can be recovered.
     ///
-    /// Drops the tracking entry only after `stop()` succeeds, re-inserting the handle on
-    /// failure. `boot()` runs with `temporary: false`, so a dropped handle leaves a live
-    /// process; if it also left the id untracked, a `delete_postgres` retry would skip the
-    /// stop and `remove_dir_all` the data dir out from under the running server.
+    /// Keep the handle tracked when a stop fails, so health checks and later stop/delete calls
+    /// can still manage it. Dropping a `PostgreSQL` handle attempts its own stop without reporting
+    /// errors; a deletion must not remove the data directory until the explicit stop succeeds.
     pub async fn stop_postgres(&self, id: &str) -> Result<()> {
         let mut runtimes = self.runtimes.lock().await;
         let Some(postgres) = runtimes.remove(id) else {
@@ -297,7 +296,7 @@ impl LocalPostgresManager {
 
     // ───────────────────────── internals ─────────────────────────
 
-    /// Builds + starts a `PostgreSQL` from metadata and ensures the database exists.
+    /// Opens the persisted cluster, adopting a surviving server or starting a stopped one.
     async fn boot(&self, metadata: &PostgresMetadata) -> Result<PostgreSQL> {
         let version = VersionReq::parse(&format!("^{}", metadata.version))
             .into_alien_error()
@@ -363,15 +362,19 @@ impl LocalPostgresManager {
         // initdb (run by setup()) has created pg_hba.conf; this must land before start() reads it.
         append_docker_bridge_hba_rule(&metadata.data_dir, &metadata.resource_id).await?;
 
-        postgres
-            .start()
-            .await
-            .into_alien_error()
-            .context(ErrorData::LocalProcessError {
-                process_id: metadata.resource_id.clone(),
-                operation: "start".to_string(),
-                reason: "Failed to start embedded Postgres".to_string(),
-            })?;
+        // pg_ctl detaches the server from its manager. After a manager crash it can still be
+        // running; keep this handle as its new owner without starting or stopping that server.
+        if postgres.status() != Status::Started {
+            postgres
+                .start()
+                .await
+                .into_alien_error()
+                .context(ErrorData::LocalProcessError {
+                    process_id: metadata.resource_id.clone(),
+                    operation: "start".to_string(),
+                    reason: "Failed to start embedded Postgres".to_string(),
+                })?;
+        }
 
         let exists = postgres
             .database_exists(&metadata.database)
