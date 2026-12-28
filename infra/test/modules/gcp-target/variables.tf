@@ -13,12 +13,3 @@ variable "target_region" {
 variable "target_provider_email" {
   type = string
 }
-
-variable "e2e_gke_cluster_name" {
-  type    = string
-  default = ""
-}
-
-variable "e2e_gke_release_channel" {
-  type = string
-}

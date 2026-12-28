@@ -26,9 +26,6 @@ module "gcp" {
   target_project_id     = var.google_target_project_id
   target_region         = var.google_target_region
   target_provider_email = nonsensitive(try(jsondecode(var.google_target_service_account_key).client_email, ""))
-
-  e2e_gke_cluster_name    = var.e2e_gke_cluster_name
-  e2e_gke_release_channel = var.e2e_gke_release_channel
 }
 
 module "gcp_target_1" {
@@ -43,9 +40,6 @@ module "gcp_target_1" {
   target_project_id     = var.google_target_1_project_id
   target_region         = var.google_target_1_region
   target_provider_email = nonsensitive(try(jsondecode(var.google_target_1_service_account_key).client_email, ""))
-
-  e2e_gke_cluster_name    = var.e2e_gke_cluster_name
-  e2e_gke_release_channel = var.e2e_gke_release_channel
 }
 
 module "gcp_target_3" {
@@ -60,9 +54,6 @@ module "gcp_target_3" {
   target_project_id     = var.google_target_3_project_id
   target_region         = var.google_target_3_region
   target_provider_email = nonsensitive(try(jsondecode(var.google_target_3_service_account_key).client_email, ""))
-
-  e2e_gke_cluster_name    = var.e2e_gke_cluster_name
-  e2e_gke_release_channel = var.e2e_gke_release_channel
 }
 
 module "azure" {

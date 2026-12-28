@@ -205,21 +205,6 @@ output "target_gcp_region" {
   sensitive = true
 }
 
-output "e2e_gcp_network_name" {
-  value     = module.gcp.e2e_network_name
-  sensitive = true
-}
-
-output "e2e_gcp_subnet_name" {
-  value     = module.gcp.e2e_subnet_name
-  sensitive = true
-}
-
-output "e2e_gcp_network_region" {
-  value     = module.gcp.e2e_network_region
-  sensitive = true
-}
-
 output "gcp_management_identity_email" {
   value     = module.gcp.management_identity_email
   sensitive = true
@@ -263,121 +248,18 @@ output "gcp_target_options" {
       GOOGLE_TARGET_SERVICE_ACCOUNT_KEY = module.gcp_target_1.target_service_account_key
       GOOGLE_TARGET_PROJECT_ID          = module.gcp_target_1.target_project_id
       GOOGLE_TARGET_REGION              = module.gcp_target_1.target_region
-      ALIEN_E2E_GCP_NETWORK_NAME        = module.gcp_target_1.e2e_network_name
-      ALIEN_E2E_GCP_SUBNET_NAME         = module.gcp_target_1.e2e_subnet_name
-      ALIEN_E2E_GCP_REGION              = module.gcp_target_1.e2e_network_region
-      ALIEN_TEST_K8S_NAMESPACE_PREFIX   = var.e2e_k8s_namespace_prefix
-      ALIEN_TEST_K8S_INGRESS_CLASS      = var.e2e_k8s_ingress_class
-      ALIEN_TEST_K8S_INGRESS_ANNOTATIONS = jsonencode({
-        "kubernetes.io/ingress.class"                 = "gce"
-        "kubernetes.io/ingress.global-static-ip-name" = module.gcp_target_1.e2e_ingress_ip_name
-      })
-      ALIEN_TEST_K8S_PUBLIC_HOST_SUFFIX = var.e2e_k8s_public_host_suffix != "" ? var.e2e_k8s_public_host_suffix : module.gcp_target_1.e2e_k8s_public_host_suffix
-      ALIEN_TEST_K8S_TLS_SECRET_NAME    = var.e2e_k8s_tls_secret_name
-      ALIEN_TEST_GKE_INGRESS_CLASS      = var.e2e_k8s_ingress_class
-      ALIEN_TEST_GKE_INGRESS_ANNOTATIONS = jsonencode({
-        "kubernetes.io/ingress.class"                 = "gce"
-        "kubernetes.io/ingress.global-static-ip-name" = module.gcp_target_1.e2e_ingress_ip_name
-      })
-      ALIEN_TEST_GKE_PUBLIC_HOST_SUFFIX = var.e2e_k8s_public_host_suffix != "" ? var.e2e_k8s_public_host_suffix : module.gcp_target_1.e2e_k8s_public_host_suffix
-      ALIEN_TEST_GKE_TLS_SECRET_NAME    = var.e2e_k8s_tls_secret_name
-      ALIEN_TEST_GKE_CLUSTER_NAME       = module.gcp_target_1.e2e_gke_cluster_name
-      ALIEN_TEST_GKE_CLUSTER_LOCATION   = var.e2e_gke_cluster_location != "" ? var.e2e_gke_cluster_location : module.gcp_target_1.e2e_gke_cluster_location
-      ALIEN_TEST_GKE_KUBE_CONTEXT       = var.e2e_gke_kube_context != "" ? var.e2e_gke_kube_context : module.gcp_target_1.e2e_gke_kube_context
     }
     gcp-target-2 = {
       GOOGLE_TARGET_SERVICE_ACCOUNT_KEY = module.gcp.target_service_account_key
       GOOGLE_TARGET_PROJECT_ID          = var.google_target_project_id
       GOOGLE_TARGET_REGION              = var.google_target_region
-      ALIEN_E2E_GCP_NETWORK_NAME        = module.gcp.e2e_network_name
-      ALIEN_E2E_GCP_SUBNET_NAME         = module.gcp.e2e_subnet_name
-      ALIEN_E2E_GCP_REGION              = module.gcp.e2e_network_region
-      ALIEN_TEST_K8S_NAMESPACE_PREFIX   = var.e2e_k8s_namespace_prefix
-      ALIEN_TEST_K8S_INGRESS_CLASS      = var.e2e_k8s_ingress_class
-      ALIEN_TEST_K8S_INGRESS_ANNOTATIONS = jsonencode({
-        "kubernetes.io/ingress.class"                 = "gce"
-        "kubernetes.io/ingress.global-static-ip-name" = module.gcp.e2e_ingress_ip_name
-      })
-      ALIEN_TEST_K8S_PUBLIC_HOST_SUFFIX = var.e2e_k8s_public_host_suffix != "" ? var.e2e_k8s_public_host_suffix : module.gcp.e2e_k8s_public_host_suffix
-      ALIEN_TEST_K8S_TLS_SECRET_NAME    = var.e2e_k8s_tls_secret_name
-      ALIEN_TEST_GKE_INGRESS_CLASS      = var.e2e_k8s_ingress_class
-      ALIEN_TEST_GKE_INGRESS_ANNOTATIONS = jsonencode({
-        "kubernetes.io/ingress.class"                 = "gce"
-        "kubernetes.io/ingress.global-static-ip-name" = module.gcp.e2e_ingress_ip_name
-      })
-      ALIEN_TEST_GKE_PUBLIC_HOST_SUFFIX = var.e2e_k8s_public_host_suffix != "" ? var.e2e_k8s_public_host_suffix : module.gcp.e2e_k8s_public_host_suffix
-      ALIEN_TEST_GKE_TLS_SECRET_NAME    = var.e2e_k8s_tls_secret_name
-      ALIEN_TEST_GKE_CLUSTER_NAME       = module.gcp.e2e_gke_cluster_name
-      ALIEN_TEST_GKE_CLUSTER_LOCATION   = var.e2e_gke_cluster_location != "" ? var.e2e_gke_cluster_location : module.gcp.e2e_gke_cluster_location
-      ALIEN_TEST_GKE_KUBE_CONTEXT       = var.e2e_gke_kube_context != "" ? var.e2e_gke_kube_context : module.gcp.e2e_gke_kube_context
     }
     gcp-target-3 = {
       GOOGLE_TARGET_SERVICE_ACCOUNT_KEY = module.gcp_target_3.target_service_account_key
       GOOGLE_TARGET_PROJECT_ID          = module.gcp_target_3.target_project_id
       GOOGLE_TARGET_REGION              = module.gcp_target_3.target_region
-      ALIEN_E2E_GCP_NETWORK_NAME        = module.gcp_target_3.e2e_network_name
-      ALIEN_E2E_GCP_SUBNET_NAME         = module.gcp_target_3.e2e_subnet_name
-      ALIEN_E2E_GCP_REGION              = module.gcp_target_3.e2e_network_region
-      ALIEN_TEST_K8S_NAMESPACE_PREFIX   = var.e2e_k8s_namespace_prefix
-      ALIEN_TEST_K8S_INGRESS_CLASS      = var.e2e_k8s_ingress_class
-      ALIEN_TEST_K8S_INGRESS_ANNOTATIONS = jsonencode({
-        "kubernetes.io/ingress.class"                 = "gce"
-        "kubernetes.io/ingress.global-static-ip-name" = module.gcp_target_3.e2e_ingress_ip_name
-      })
-      ALIEN_TEST_K8S_PUBLIC_HOST_SUFFIX = var.e2e_k8s_public_host_suffix != "" ? var.e2e_k8s_public_host_suffix : module.gcp_target_3.e2e_k8s_public_host_suffix
-      ALIEN_TEST_K8S_TLS_SECRET_NAME    = var.e2e_k8s_tls_secret_name
-      ALIEN_TEST_GKE_INGRESS_CLASS      = var.e2e_k8s_ingress_class
-      ALIEN_TEST_GKE_INGRESS_ANNOTATIONS = jsonencode({
-        "kubernetes.io/ingress.class"                 = "gce"
-        "kubernetes.io/ingress.global-static-ip-name" = module.gcp_target_3.e2e_ingress_ip_name
-      })
-      ALIEN_TEST_GKE_PUBLIC_HOST_SUFFIX = var.e2e_k8s_public_host_suffix != "" ? var.e2e_k8s_public_host_suffix : module.gcp_target_3.e2e_k8s_public_host_suffix
-      ALIEN_TEST_GKE_TLS_SECRET_NAME    = var.e2e_k8s_tls_secret_name
-      ALIEN_TEST_GKE_CLUSTER_NAME       = module.gcp_target_3.e2e_gke_cluster_name
-      ALIEN_TEST_GKE_CLUSTER_LOCATION   = var.e2e_gke_cluster_location != "" ? var.e2e_gke_cluster_location : module.gcp_target_3.e2e_gke_cluster_location
-      ALIEN_TEST_GKE_KUBE_CONTEXT       = var.e2e_gke_kube_context != "" ? var.e2e_gke_kube_context : module.gcp_target_3.e2e_gke_kube_context
     }
   }
-  sensitive = true
-}
-
-output "e2e_gke_kubeconfig" {
-  value     = module.gcp_target_3.e2e_gke_kubeconfig
-  sensitive = true
-}
-
-output "e2e_gke_target_1_kubeconfig" {
-  value     = module.gcp_target_1.e2e_gke_kubeconfig
-  sensitive = true
-}
-
-output "e2e_gke_target_2_kubeconfig" {
-  value     = module.gcp.e2e_gke_kubeconfig
-  sensitive = true
-}
-
-output "e2e_gke_target_3_kubeconfig" {
-  value     = module.gcp_target_3.e2e_gke_kubeconfig
-  sensitive = true
-}
-
-output "e2e_gke_cluster_name" {
-  value     = module.gcp_target_3.e2e_gke_cluster_name
-  sensitive = true
-}
-
-output "e2e_gke_cluster_location" {
-  value     = module.gcp_target_3.e2e_gke_cluster_location
-  sensitive = true
-}
-
-output "e2e_gke_kube_context" {
-  value     = var.e2e_gke_kube_context != "" ? var.e2e_gke_kube_context : module.gcp_target_3.e2e_gke_kube_context
-  sensitive = true
-}
-
-output "e2e_gke_public_host_suffix" {
-  value     = var.e2e_k8s_public_host_suffix != "" ? var.e2e_k8s_public_host_suffix : module.gcp_target_3.e2e_k8s_public_host_suffix
   sensitive = true
 }
 
@@ -607,35 +489,5 @@ output "e2e_eks_ingress_eip_allocation_ids" {
 
 output "e2e_aks_ingress_public_ip_name" {
   value     = module.azure.e2e_ingress_public_ip_name
-  sensitive = true
-}
-
-output "e2e_gke_target_1_ingress_ip_address" {
-  value     = module.gcp_target_1.e2e_ingress_ip_address
-  sensitive = true
-}
-
-output "e2e_gke_target_1_ingress_ip_name" {
-  value     = module.gcp_target_1.e2e_ingress_ip_name
-  sensitive = true
-}
-
-output "e2e_gke_target_2_ingress_ip_address" {
-  value     = module.gcp.e2e_ingress_ip_address
-  sensitive = true
-}
-
-output "e2e_gke_target_2_ingress_ip_name" {
-  value     = module.gcp.e2e_ingress_ip_name
-  sensitive = true
-}
-
-output "e2e_gke_target_3_ingress_ip_address" {
-  value     = module.gcp_target_3.e2e_ingress_ip_address
-  sensitive = true
-}
-
-output "e2e_gke_target_3_ingress_ip_name" {
-  value     = module.gcp_target_3.e2e_ingress_ip_name
   sensitive = true
 }
