@@ -102,17 +102,21 @@ jobs:
       - name: Check Python sources
         run: |
           ruff check crates/alien-bindings-python/python crates/alien-bindings-python/tests examples/python-bindings
+          failed=
           for python in ${{ matrix.python }}; do
-            ".venv-$python/bin/python" -m mypy crates/alien-bindings-python/python examples/python-bindings
+            ".venv-$python/bin/python" -m mypy crates/alien-bindings-python/python examples/python-bindings || failed+=" $python"
           done
+          [[ -z $failed ]] || { echo "::error::mypy failed under Python$failed"; exit 1; }
           cargo fmt -p alien-bindings-python --check
           cargo clippy -p alien-bindings-python --no-default-features --features local --no-deps -- -D warnings
       - name: Test Python bindings
         run: |
-          for python in ${{ matrix.python }}; do
+          failed=
+          for python in ${{ matrix.python }}; do # every version runs, so a failure shows whether it is one version's own
             echo "Python $python"
-            PATH="$PWD/.venv-$python/bin:$PATH" python -m pytest -q crates/alien-bindings-python/tests
+            PATH="$PWD/.venv-$python/bin:$PATH" python -m pytest -q crates/alien-bindings-python/tests || failed+=" $python"
           done
+          [[ -z $failed ]] || { echo "::error::the tests failed under Python$failed"; exit 1; }
 
   # The release wheels matrix: nightly and on demand only.
   wheels:
