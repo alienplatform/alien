@@ -533,7 +533,7 @@ impl BearerTokenCred {
                     .client_config()
                     .gcp_config()
                     .and_then(|g| match &g.credentials {
-                        GcpCredentials::AccessToken { token } => Some(token.clone()),
+                        GcpCredentials::AccessToken { token, .. } => Some(token.clone()),
                         _ => None,
                     })
             }

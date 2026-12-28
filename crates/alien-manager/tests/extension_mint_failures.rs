@@ -382,6 +382,7 @@ async fn mint_gcp_at(
         region: "us-central1".to_string(),
         credentials: GcpCredentials::AccessToken {
             token: "source-token".to_string(),
+            quota_project_id: None,
         },
         service_overrides: Some(GcpServiceOverrides {
             endpoints: HashMap::from([

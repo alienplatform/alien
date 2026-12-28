@@ -133,6 +133,7 @@ impl GcsClient {
             .await?;
         Ok(GcpAuthConfig {
             bearer_token: token,
+            quota_project_id: self.cfg.quota_project_id(),
             service: "storage".to_string(),
             interceptors: self.interceptors.clone(),
         })

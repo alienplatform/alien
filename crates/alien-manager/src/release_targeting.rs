@@ -299,9 +299,7 @@ mod tests {
     #[tokio::test]
     async fn a_standalone_store_still_uses_the_latest_release() {
         let mut store = MockReleaseStore::new();
-        store
-            .expect_routes_deployment_releases()
-            .return_const(false);
+        store.expect_routes_deployment_releases().return_const(false);
         store
             .expect_latest_release_id()
             .returning(|_| Ok(Some("rel_b".to_string())));

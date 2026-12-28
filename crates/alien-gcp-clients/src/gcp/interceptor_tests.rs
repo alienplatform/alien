@@ -56,6 +56,7 @@ async fn cloud_sql_insert_carries_database_flags() {
             region: "us-central1".into(),
             credentials: GcpCredentials::AccessToken {
                 token: "gcp-test-token".into(),
+                quota_project_id: None,
             },
             service_overrides: Some(ServiceOverrides {
                 endpoints: HashMap::from([("cloudsql".to_string(), server.base_url.clone())]),
@@ -114,6 +115,7 @@ async fn a_cloud_storage_upload_is_never_offered() {
                 region: "us-central1".into(),
                 credentials: GcpCredentials::AccessToken {
                     token: "gcp-test-token".into(),
+                    quota_project_id: None,
                 },
                 service_overrides: Some(ServiceOverrides {
                     endpoints: HashMap::from([("storage".to_string(), server.base_url.clone())]),
@@ -174,6 +176,7 @@ fn cloud_run(server: &capture::Server, interceptor: TestInterceptor) -> CloudRun
             region: "us-central1".into(),
             credentials: GcpCredentials::AccessToken {
                 token: "gcp-test-token".into(),
+                quota_project_id: None,
             },
             service_overrides: Some(ServiceOverrides {
                 endpoints: HashMap::from([("cloudrun".to_string(), server.base_url.clone())]),

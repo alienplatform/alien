@@ -18,6 +18,7 @@ async fn settings_patch_preserves_omitted_fields_and_returns_conflicts_without_r
             region: "us-central1".into(),
             credentials: GcpCredentials::AccessToken {
                 token: "test-token".into(),
+                quota_project_id: None,
             },
             service_overrides: Some(ServiceOverrides {
                 endpoints: HashMap::from([("cloudsql".into(), server.base_url())]),
@@ -71,6 +72,7 @@ async fn pending_operations_scan_all_pages_and_only_return_unfinished_work() {
             region: "us-central1".into(),
             credentials: GcpCredentials::AccessToken {
                 token: "test-token".into(),
+                quota_project_id: None,
             },
             service_overrides: Some(ServiceOverrides {
                 endpoints: HashMap::from([("cloudsql".into(), server.base_url())]),

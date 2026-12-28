@@ -355,6 +355,7 @@ mod tests {
             region: "us-east4".into(),
             credentials: alien_core::GcpCredentials::AccessToken {
                 token: "unused".into(),
+                quota_project_id: None,
             },
             project_number: Some("123456".into()),
             service_overrides: None,

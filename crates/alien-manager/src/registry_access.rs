@@ -4611,6 +4611,7 @@ mod tests {
                 project_number: None,
                 credentials: GcpCredentials::AccessToken {
                     token: "local".to_string(),
+                    quota_project_id: None,
                 },
                 service_overrides: Some(GcpServiceOverrides {
                     endpoints: HashMap::from([("artifactregistry".to_string(), endpoint)]),
@@ -4721,6 +4722,7 @@ mod tests {
                 project_number: None,
                 credentials: GcpCredentials::AccessToken {
                     token: "local".to_string(),
+                    quota_project_id: None,
                 },
                 service_overrides: Some(GcpServiceOverrides {
                     endpoints: HashMap::from([("artifactregistry".to_string(), endpoint)]),
@@ -4842,6 +4844,7 @@ mod tests {
             project_number: None,
             credentials: GcpCredentials::AccessToken {
                 token: "local".to_string(),
+                quota_project_id: None,
             },
             service_overrides: Some(GcpServiceOverrides {
                 endpoints: HashMap::from([("artifactregistry".to_string(), endpoint)]),
@@ -4965,6 +4968,7 @@ mod tests {
             project_number: None,
             credentials: GcpCredentials::AccessToken {
                 token: "local".to_string(),
+                quota_project_id: None,
             },
             service_overrides: Some(GcpServiceOverrides {
                 endpoints: HashMap::from([("artifactregistry".to_string(), endpoint)]),

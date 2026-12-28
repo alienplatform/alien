@@ -5,11 +5,18 @@ use reqwest::RequestBuilder;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
+/// Endpoint keys of the APIs used to turn on other APIs and to look a project up. They never
+/// carry `x-goog-user-project`; see `auth_gcp_request`.
+const BOOTSTRAP_SERVICES: &[&str] = &["serviceusage", "resourcemanager"];
+
 /// Configuration needed to add Bearer authentication to a GCP request.
 #[derive(Debug, Clone)]
 pub struct GcpAuthConfig {
     /// A valid OAuth 2.0 bearer token (e.g. generated from a service account JWT).
     pub bearer_token: String,
+    /// Project to bill and check API enablement against (`x-goog-user-project`). Set only for
+    /// a signed-in user's OAuth token; see `GcpCredentials::AccessToken`.
+    pub quota_project_id: Option<String>,
     /// The client's endpoint key (`cloudsql`, `storage`), the service interceptors match on.
     pub service: String,
     /// The deployment's interceptors.
@@ -123,6 +130,27 @@ impl GcpRequestAuthenticator for reqwest::RequestBuilder {
                     errors: None,
                 })?,
         );
+
+        // Added after the interceptors ran, which may not change it.
+        //
+        // With this header Google requires the called API to be enabled in the quota
+        // project. Setup reaches Service Usage (to enable the other APIs) and Cloud Resource
+        // Manager (project number, IAM policy) before the target project has enabled them,
+        // and Cloud Resource Manager is off in a new project. These two bootstrap APIs are
+        // sent without the header, so they are checked against the OAuth client's project,
+        // where they are enabled.
+        let bootstrap_api = BOOTSTRAP_SERVICES.contains(&config.service.as_str());
+        if let (Some(project), false) = (&config.quota_project_id, bootstrap_api) {
+            reqwest_request.headers_mut().insert(
+                reqwest::header::HeaderName::from_static("x-goog-user-project"),
+                reqwest::header::HeaderValue::from_str(project)
+                    .into_alien_error()
+                    .context(ErrorData::InvalidClientConfig {
+                        message: "Invalid quota project id".to_string(),
+                        errors: None,
+                    })?,
+            );
+        }
 
         // debug!(
         //     "GCP Request - Method: {}, URL: {}, Headers: {:?}, Body: {:?}",
@@ -381,6 +409,7 @@ mod iam_policy_write_error_tests {
                 region: "us-central1".into(),
                 credentials: GcpCredentials::AccessToken {
                     token: "test-token".into(),
+                    quota_project_id: None,
                 },
                 service_overrides: Some(ServiceOverrides {
                     endpoints: HashMap::from([("storage".into(), server.base_url())]),

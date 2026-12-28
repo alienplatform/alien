@@ -784,6 +784,7 @@ mod tests {
             region: "us-central1".to_string(),
             credentials: GcpCredentials::AccessToken {
                 token: "token".to_string(),
+                quota_project_id: None,
             },
             service_overrides: None,
             project_number: None,
@@ -891,6 +892,7 @@ mod tests {
             region: "us-central1".to_string(),
             credentials: GcpCredentials::AccessToken {
                 token: "source-token".to_string(),
+                quota_project_id: None,
             },
             service_overrides: Some(GcpServiceOverrides {
                 endpoints: HashMap::from([(
@@ -996,6 +998,7 @@ mod tests {
             region: "us-central1".to_string(),
             credentials: GcpCredentials::AccessToken {
                 token: "synthetic-source".to_string(),
+                quota_project_id: None,
             },
             service_overrides: Some(GcpServiceOverrides {
                 endpoints: HashMap::from([("iamcredentials".to_string(), server.base_url())]),
@@ -1736,6 +1739,7 @@ mod tests {
             region: "us-central1".to_string(),
             credentials: GcpCredentials::AccessToken {
                 token: "source-token".to_string(),
+                quota_project_id: None,
             },
             service_overrides: Some(GcpServiceOverrides {
                 endpoints: HashMap::from([
@@ -1809,6 +1813,7 @@ mod tests {
             region: "us-central1".to_string(),
             credentials: GcpCredentials::AccessToken {
                 token: "source-token".to_string(),
+                quota_project_id: None,
             },
             service_overrides: Some(GcpServiceOverrides {
                 endpoints: HashMap::from([

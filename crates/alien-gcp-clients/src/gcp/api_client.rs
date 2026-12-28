@@ -105,6 +105,7 @@ impl GcpClientBase {
                 .await?;
             return Ok(GcpAuthConfig {
                 bearer_token: token,
+                quota_project_id: self.cfg.quota_project_id(),
                 service: self.svc_cfg.service_key().to_string(),
                 interceptors: self.interceptors.clone(),
             });
@@ -117,6 +118,7 @@ impl GcpClientBase {
                 if Instant::now() < cached.expires_at {
                     return Ok(GcpAuthConfig {
                         bearer_token: cached.token.clone(),
+                        quota_project_id: self.cfg.quota_project_id(),
                         service: self.svc_cfg.service_key().to_string(),
                         interceptors: self.interceptors.clone(),
                     });
@@ -159,6 +161,7 @@ impl GcpClientBase {
 
         Ok(GcpAuthConfig {
             bearer_token: token,
+            quota_project_id: self.cfg.quota_project_id(),
             service: self.svc_cfg.service_key().to_string(),
             interceptors: self.interceptors.clone(),
         })

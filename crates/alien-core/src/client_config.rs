@@ -210,7 +210,16 @@ pub struct GcpServiceOverrides {
 #[serde(rename_all = "camelCase", tag = "type")]
 pub enum GcpCredentials {
     /// Use an already-minted OAuth2 access token.
-    AccessToken { token: String },
+    AccessToken {
+        token: String,
+        /// Project billed and checked for API enablement and quota (sent as
+        /// `x-goog-user-project`). Only for a signed-in user's OAuth token: Google
+        /// otherwise bills the OAuth client's project, not the target project.
+        /// Leave unset for tokens of service identities, which may lack
+        /// `serviceusage.services.use` on the target project.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quota_project_id: Option<String>,
+    },
 
     /// Use a refreshable service account impersonation source.
     ImpersonatedServiceAccount {
@@ -277,9 +286,12 @@ pub enum GcpCredentials {
 impl std::fmt::Debug for GcpCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            GcpCredentials::AccessToken { .. } => f
+            GcpCredentials::AccessToken {
+                quota_project_id, ..
+            } => f
                 .debug_struct("GcpCredentials::AccessToken")
                 .field("token", &"[REDACTED]")
+                .field("quota_project_id", &quota_project_id)
                 .finish(),
             GcpCredentials::ImpersonatedServiceAccount { source, config } => f
                 .debug_struct("GcpCredentials::ImpersonatedServiceAccount")
@@ -905,6 +917,7 @@ mod tests {
                 region: "us-central1".to_string(),
                 credentials: GcpCredentials::AccessToken {
                     token: "token".to_string(),
+                    quota_project_id: None,
                 },
                 service_overrides: None,
                 project_number: None,

@@ -1001,6 +1001,7 @@ fn remote_lease_validation_rejects_refreshable_or_overbroad_credentials() {
         region: "us-central1".to_string(),
         credentials: alien_core::GcpCredentials::AccessToken {
             token: String::new(),
+            quota_project_id: None,
         },
         service_overrides: None,
         project_number: None,
