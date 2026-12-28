@@ -1795,8 +1795,13 @@ fn is_rollback_to_installed_setup(existing: &DeploymentRecord, req: &StackImport
 /// setup.
 ///
 /// The recorded previous setup, the release it ran and the update that replaced it are the two
-/// ends of a rollback, so a registration that names either of those releases is never this. A
+/// ends of a rollback, so a registration that names either of those releases is not this. A
 /// waiting release with another setup is not this either: then `req` is an older setup.
+///
+/// The exception is CloudFormation, for the release the recorded setup ran. A stack that rolls back
+/// does so while the update is still the wanted release, so when the older one is wanted, a stack
+/// update installs it, and that update needs its own way back. Terraform goes back by pinning the
+/// older release and applying again, which looks the same, so there it stays a rollback.
 pub fn registers_waiting_release(
     existing: &DeploymentRecord,
     release: &crate::traits::ReleaseRecord,
@@ -1811,7 +1816,8 @@ pub fn registers_waiting_release(
     };
     existing.desired_release_id.as_deref() == Some(release.id.as_str())
         && existing.current_release_id.as_deref() != Some(release.id.as_str())
-        && previous.restore_release_id() != Some(release.id.as_str())
+        && (previous.restore_release_id() != Some(release.id.as_str())
+            || req.source_kind == Some(alien_core::ImportSourceKind::CloudFormation))
         && previous.update_release_id != release.id
         && release
             .stacks

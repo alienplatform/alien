@@ -2572,6 +2572,114 @@ async fn a_waiting_release_with_the_setup_before_the_last_update_is_not_a_rollba
     );
 }
 
+/// C is installed, D's setup is applied, and C is the wanted release again. Its setup registers
+/// from `source`. Returns the fixture, the deployment id, D's request and C's release.
+async fn return_to_the_first_release(
+    source: ImportSourceKind,
+) -> (Fixture, String, StackImportRequest, String) {
+    let (fixture, deployment_id, mut installed, mut update) = install_then_register_update().await;
+    let first_release = fixture.release_id.clone().unwrap();
+    let update_release = update.release_id.clone().unwrap();
+    (installed.setup_fingerprint, _) = alien_cli_common::setup_fingerprint::setup_fingerprint(
+        &serde_json::to_value(stack_with_storage("assets")).unwrap(),
+        "aws",
+    );
+    installed.release_id = Some(first_release.clone());
+    installed.source_kind = Some(source);
+    update.source_kind = Some(source);
+    // What the manager prepares for D's setup, read from a deployment that installs it fresh.
+    let mut fresh = aws_two_store_import_request("acme-fresh", "us-east-1", "assets", "extras");
+    fresh.release_id = Some(update_release.clone());
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &fresh).await;
+    assert_eq!(status, StatusCode::CREATED, "body = {json:#}");
+    let fresh_id = serde_json::from_value::<StackImportResponse>(json)
+        .unwrap()
+        .deployment_id;
+    let prepared_update = stored(&fixture, &fresh_id)
+        .await
+        .runtime_metadata
+        .and_then(|metadata| metadata.prepared_stack)
+        .expect("a fresh import records its prepared stack");
+    report_deployment(
+        &fixture,
+        &deployment_id,
+        DeploymentStatus::Running,
+        &update_release,
+        |metadata| {
+            metadata.setup_update_authorization = None;
+            metadata.prepared_stack = Some(prepared_update);
+            metadata.previous_setup.as_mut().unwrap().setup_fingerprint =
+                installed.setup_fingerprint.clone();
+        },
+    )
+    .await;
+    fixture
+        .deployment_store
+        .set_deployment_desired_release(
+            &alien_manager::auth::Subject::system(),
+            &deployment_id,
+            &first_release,
+        )
+        .await
+        .expect("the first release is wanted again");
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &installed).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    (fixture, deployment_id, update, first_release)
+}
+
+/// ALIEN-11663. A CloudFormation stack updated to the release from before the last update is an
+/// update of its own: when it fails, the stack's rollback returns to the release it replaced.
+#[tokio::test]
+async fn a_cloudformation_update_to_the_release_before_the_last_one_can_be_rolled_back() {
+    let (fixture, deployment_id, update, first_release) =
+        return_to_the_first_release(ImportSourceKind::CloudFormation).await;
+    let update_release = update.release_id.clone().unwrap();
+
+    let metadata = stored(&fixture, &deployment_id)
+        .await
+        .runtime_metadata
+        .unwrap();
+    assert_eq!(
+        metadata
+            .setup_update_authorization
+            .expect("the older release's setup is authorized as an update")
+            .release_id,
+        first_release
+    );
+    let previous = metadata.previous_setup.expect("one step back");
+    assert!(!previous.restored, "taken as a rollback");
+    assert_eq!(previous.update_release_id, first_release);
+    assert_eq!(previous.restore_release_id(), Some(update_release.as_str()));
+
+    let (status, json) = post_import(&fixture, Some(&fixture.dg_token), &update).await;
+    assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    let after = stored(&fixture, &deployment_id).await;
+    assert_eq!(
+        after.current_release_id.as_deref(),
+        Some(update_release.as_str())
+    );
+    assert!(after
+        .runtime_metadata
+        .unwrap()
+        .previous_setup
+        .is_some_and(|previous| previous.restored));
+}
+
+/// Terraform goes back by pinning the older release and applying again: a rollback, as before.
+#[tokio::test]
+async fn a_terraform_apply_of_the_release_before_the_last_one_is_a_rollback() {
+    let (fixture, deployment_id, _, first_release) =
+        return_to_the_first_release(ImportSourceKind::Terraform).await;
+    let after = stored(&fixture, &deployment_id).await;
+    assert_eq!(
+        after.current_release_id.as_deref(),
+        Some(first_release.as_str())
+    );
+    let metadata = after.runtime_metadata.unwrap();
+    assert!(metadata.setup_update_authorization.is_none());
+    assert!(metadata.previous_setup.is_some_and(|p| p.restored));
+}
+
 /// A stack that rolls back while a release with another setup waits still returns to the setup
 /// and release from before the update.
 #[tokio::test]
