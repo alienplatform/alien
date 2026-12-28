@@ -36,6 +36,12 @@ pub trait ErasedImporter: Send + Sync {
         imported: StackResourceState,
         ctx: &ImportContext<'_>,
     ) -> Result<StackResourceState>;
+
+    fn return_to_previous_setup(
+        &self,
+        current: StackResourceState,
+        previous: Option<StackResourceState>,
+    ) -> Result<Option<StackResourceState>>;
 }
 
 impl<I> ErasedImporter for I
@@ -67,6 +73,14 @@ where
         ctx: &ImportContext<'_>,
     ) -> Result<StackResourceState> {
         ResourceImporter::merge_reimport(self, existing, imported, ctx)
+    }
+
+    fn return_to_previous_setup(
+        &self,
+        current: StackResourceState,
+        previous: Option<StackResourceState>,
+    ) -> Result<Option<StackResourceState>> {
+        ResourceImporter::return_to_previous_setup(self, current, previous)
     }
 }
 
