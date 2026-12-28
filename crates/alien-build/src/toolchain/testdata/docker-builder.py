@@ -52,11 +52,29 @@ elif arguments[:2] == ["buildx", "create"]:
             current["builders"].append(name)
     sys.exit(0 if success else 1)
 elif arguments[:3] == ["buildx", "inspect", "--bootstrap"] and len(arguments) == 4:
+    cold_boot = False
     with state() as current:
         if arguments[3] not in current["builders"]:
             sys.exit("cannot bootstrap an unknown builder")
+        current["activeBootstraps"] = current.get("activeBootstraps", 0) + 1
+        current["maxConcurrentBootstraps"] = max(
+            current.get("maxConcurrentBootstraps", 0),
+            current["activeBootstraps"],
+        )
+        worker_ready = (root / "worker").exists()
+        if scenario in ("boot-race", "provider-boot-race") and not worker_ready:
+            if current["activeBootstraps"] > 1:
+                current["activeBootstraps"] -= 1
+                print("Nodes:\nName: node0\nError: listing workers: buildkitd starting")
+                sys.exit(0)
+            cold_boot = True
+    if cold_boot:
+        # Hold the cold bootstrap open while buildkitd would be starting its socket.
+        time.sleep(0.15)
+    with state() as current:
         current["bootstraps"] += 1
         (root / "worker").touch()
+        current["activeBootstraps"] -= 1
     version = "v0.12.5" if scenario == "provider-old" else "v0.13.0"
     print(f"Nodes:\nName: node0\nStatus: running\nBuildKit version: {version}")
 elif arguments[:2] == ["buildx", "inspect"] and len(arguments) == 3:

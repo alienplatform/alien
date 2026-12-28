@@ -30,7 +30,9 @@ impl DockerFixture {
                 "calls": [],
                 "creates": [],
                 "initialMisses": 0,
-                "bootstraps": 0
+                "bootstraps": 0,
+                "activeBootstraps": 0,
+                "maxConcurrentBootstraps": 0
             }))
             .unwrap(),
         )
@@ -39,16 +41,38 @@ impl DockerFixture {
     }
 
     fn select(&self) -> Child {
+        self.spawn_test(
+            "toolchain::docker::builder_tests::selection_subprocess",
+            &self.directory.path().join("cache"),
+        )
+    }
+
+    fn select_with_cache(&self, name: &str) -> Child {
+        self.spawn_test(
+            "toolchain::docker::builder_tests::selection_subprocess",
+            &self.directory.path().join(name),
+        )
+    }
+
+    fn select_concurrent_in_process(&self) -> Child {
+        self.spawn_test(
+            "toolchain::docker::builder_tests::concurrent_selection_subprocess",
+            &self.directory.path().join("cache"),
+        )
+    }
+
+    fn spawn_test(&self, test_name: &str, cache_dir: &std::path::Path) -> Child {
         let mut paths = vec![self.directory.path().to_path_buf()];
         paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
+        let home_dir = cache_dir.join("home");
+        let xdg_cache_dir = cache_dir.join("xdg");
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(&xdg_cache_dir).unwrap();
         Command::new(env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "toolchain::docker::builder_tests::selection_subprocess",
-                "--ignored",
-                "--nocapture",
-            ])
+            .args(["--exact", test_name, "--ignored", "--nocapture"])
             .env("PATH", env::join_paths(paths).unwrap())
+            .env("HOME", &home_dir)
+            .env("XDG_CACHE_HOME", &xdg_cache_dir)
             .env("ALIEN_BUILDER_SELECTION_TEST", "1")
             .env("DOCKER_HOST", "unix:///invalid-ambient-host.sock")
             .env("DOCKER_CONTEXT", "ambient-context")
@@ -89,11 +113,32 @@ async fn selection_subprocess() {
     println!("SELECTED_BUILDER={}", builder.name);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 5)]
+#[ignore = "Subprocess entry point invoked by the builder lifecycle tests"]
+async fn concurrent_selection_subprocess() {
+    assert_eq!(env::var("ALIEN_BUILDER_SELECTION_TEST").unwrap(), "1");
+    let mut handles = Vec::new();
+    for _ in 0..5 {
+        handles.push(tokio::spawn(DockerToolchain::select_builder()));
+    }
+    let mut names = Vec::new();
+    for handle in handles {
+        let builder = handle.await.unwrap().unwrap();
+        names.push(builder.name);
+    }
+    let first = &names[0];
+    for name in &names[1..] {
+        assert_eq!(name, first);
+    }
+    println!("SELECTED_BUILDER={first}");
+}
+
 #[test]
 fn concurrent_first_users_share_the_created_builder() {
     let fixture = DockerFixture::new("concurrent");
-    let first = fixture.select();
-    let second = fixture.select();
+    // Distinct cache directories model separate hosts sharing one remote Docker daemon.
+    let first = fixture.select_with_cache("host-a");
+    let second = fixture.select_with_cache("host-b");
     let first = selected(first);
     assert_eq!(first, selected(second));
     assert!(first.starts_with("alien-cache-v1-"));
@@ -110,6 +155,51 @@ fn concurrent_first_users_share_the_created_builder() {
         1
     );
     assert_eq!(state["builders"], json!([first]));
+    assert!(fixture.directory.path().join("worker").exists());
+}
+
+#[test]
+fn concurrent_in_process_builds_serialize_builder_bootstrap() {
+    let fixture = DockerFixture::new("boot-race");
+    let builder = selected(fixture.select_concurrent_in_process());
+    assert!(builder.starts_with("alien-cache-v1-"));
+    let state = fixture.state();
+    assert_eq!(state["creates"].as_array().unwrap().len(), 1);
+    assert_eq!(state["bootstraps"], 5);
+    assert_eq!(state["maxConcurrentBootstraps"], 1);
+    assert_eq!(state["builders"], json!([builder]));
+    assert!(fixture.directory.path().join("worker").exists());
+}
+
+#[test]
+fn concurrent_in_process_provider_builder_serializes_bootstrap() {
+    let fixture = DockerFixture::new("provider-boot-race");
+    assert_eq!(
+        selected(fixture.select_concurrent_in_process()),
+        "provider-owned"
+    );
+    let state = fixture.state();
+    assert!(state["creates"].as_array().unwrap().is_empty());
+    assert_eq!(state["bootstraps"], 5);
+    assert_eq!(state["maxConcurrentBootstraps"], 1);
+    assert_eq!(state["builders"], json!(["provider-owned"]));
+    assert!(fixture.directory.path().join("worker").exists());
+}
+
+#[test]
+fn concurrent_same_host_processes_serialize_builder_bootstrap() {
+    let fixture = DockerFixture::new("boot-race");
+    let children: Vec<_> = (0..3).map(|_| fixture.select()).collect();
+    let names: Vec<_> = children.into_iter().map(selected).collect();
+    assert!(names[0].starts_with("alien-cache-v1-"));
+    for name in &names[1..] {
+        assert_eq!(name, &names[0]);
+    }
+    let state = fixture.state();
+    assert_eq!(state["creates"].as_array().unwrap().len(), 1);
+    assert_eq!(state["bootstraps"], 3);
+    assert_eq!(state["maxConcurrentBootstraps"], 1);
+    assert_eq!(state["builders"], json!([names[0]]));
     assert!(fixture.directory.path().join("worker").exists());
 }
 
@@ -137,6 +227,7 @@ fn missing_worker_is_recreated_without_replacing_builder() {
     let builder = selected(fixture.select());
     fs::remove_file(fixture.directory.path().join("worker")).unwrap();
     let before = fixture.state()["bootstraps"].as_u64().unwrap();
+    assert_eq!(before, 1);
     assert_eq!(builder, selected(fixture.select()));
     let state = fixture.state();
     assert_eq!(state["creates"].as_array().unwrap().len(), 1);
