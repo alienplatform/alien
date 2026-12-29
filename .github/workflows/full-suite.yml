@@ -9,7 +9,8 @@ run-name: Full suite of ${{ inputs.ref || github.sha }}
 # - Release qualification calls it (`workflow_call`).
 # - By hand, to retry a release's qualification: run it from the Actions tab or with `gh workflow run full-suite.yml -f ref=<sha>`.
 #   `Full suite passed` is reported as a check run on that commit. A commit that already passed in a run
-#   from main is not tested again; `-f again=true` does it anyway. A release always runs the suite itself.
+#   from main is not tested again; `-f again=true` does it anyway: use it before a release, since
+#   the tools and images may have changed since. Release qualification always runs the suite itself.
 on:
   workflow_call:
     inputs:
@@ -54,9 +55,14 @@ jobs:
           TITLE: Full suite of ${{ inputs.ref || github.sha }}
         run: |
           [[ "$TITLE" =~ \ [0-9a-f]{40}$ ]] || { echo "Not a whole commit SHA: the suite runs"; exit 0; }
-          # No answer, or none that fits: the suite runs.
-          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/full-suite.yml/runs?branch=main&status=success&per_page=100" |
-            jq -r --arg title "$TITLE" '[.workflow_runs[] | select(.display_title == $title and .conclusion == "success") | .html_url][0] // ""') || run=""
+          # No answer, or none that fits: the suite runs. A run that itself ended early tested nothing: look for the one that did.
+          run=""
+          while read -r id url; do
+            tested=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
+              --jq 'any(.jobs[]; (.name | startswith("Kind lifecycle / ")) and .conclusion == "success")') || tested=""
+            if [[ "$tested" == true ]]; then run=$url; break; fi
+          done < <(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/full-suite.yml/runs?branch=main&status=success&per_page=100" |
+            jq -r --arg title "$TITLE" '.workflow_runs[] | select(.display_title == $title and .conclusion == "success") | "\(.id) \(.html_url)"')
           echo "run=$run" >> "$GITHUB_OUTPUT"
           if [[ -n "$run" ]]; then echo "::notice::This commit already passed: $run. To test it again: -f again=true"; fi
 
