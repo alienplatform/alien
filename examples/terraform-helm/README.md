@@ -27,24 +27,34 @@ git init --quiet && git add -A && git commit --quiet -m "Acme's product"
 
 ## Add Alien
 
-Not released yet: the `alien` CLI that does this replaces today's `alien`, whose `alien init`
-starts a new project from a template instead. This section describes it ahead of that release.
-
-You need Docker with Buildx, the Alien CLI and Bash. From outside the project directory, sign in
-and approve the code in your browser.
+You need Docker with Buildx, the Alien CLI (`curl -fsSL https://app.alien.dev/cli | sh`), and Bash.
+From outside the project directory, sign in and approve the code in your browser.
 
 <!-- verify -->
 ```sh
 alien login
 ```
 
-Return to the project directory. `alien init --chart chart` finds the Terraform folder beside the
-chart, writes `alien.yaml` with both templates and adds the operator to the chart. It leaves the
-changes uncommitted: read them with `git status` and `git diff`, then commit them.
+Return to the project directory. Write `alien.yaml` with both templates, then run `alien prepare`
+to add the operator to the chart and generate the project's signing keys. It leaves the changes
+uncommitted: read them with `git status` and `git diff`, then commit them.
+
+```yaml
+version: 1
+name: acme
+
+templates:
+  terraform: ./terraform
+  helm: ./chart
+
+images:
+  api: ./api
+  postgres: { from: "postgres:16-alpine" }
+```
 
 <!-- verify -->
 ```sh
-alien init --chart chart --non-interactive
+alien prepare
 git status --short
 git diff
 cat alien.yaml
