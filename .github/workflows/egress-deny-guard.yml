@@ -186,14 +186,32 @@ jobs:
           ARTIFACT_BUCKET: ${{ secrets.EGRESS_GUARD_ARTIFACT_BUCKET }}
         run: aws s3 cp .guard/sandbox-bundle.zip "s3://$ARTIFACT_BUCKET/$BUNDLE_KEY"
 
+      - name: Bound the stack's roles
+        # The guard's role may only make roles that carry this boundary
+        # (infra/egress-deny-guard/main.tf). The deny under test is a security group's rule, which
+        # this doesn't touch.
+        run: |
+          set -euo pipefail
+          boundary="arn:aws:iam::$ACCOUNT_ID:policy/alien-egress-guard-boundary"
+          sed -i "/^    Type: AWS::IAM::Role\$/{n;s|^    Properties:\$|&\n      PermissionsBoundary: $boundary|}" .guard/template.yaml
+          roles=$(grep -c '^    Type: AWS::IAM::Role$' .guard/template.yaml)
+          bound=$(grep -c "^      PermissionsBoundary: $boundary\$" .guard/template.yaml)
+          if [ "$roles" != "$bound" ]; then
+            echo "::error::$bound of the template's $roles roles carry the boundary"
+            exit 1
+          fi
+
       - name: Deploy the sandbox stack
         env:
+          ARTIFACT_BUCKET: ${{ secrets.EGRESS_GUARD_ARTIFACT_BUCKET }}
           MANAGING_ROLE_ARN: ${{ secrets.EGRESS_GUARD_AWS_ROLE_ARN }}
         run: |
           set -euo pipefail
           aws cloudformation deploy \
             --template-file .guard/template.yaml \
             --stack-name "$STACK_NAME" \
+            --s3-bucket "$ARTIFACT_BUCKET" \
+            --s3-prefix egress-deny-guard \
             --no-fail-on-empty-changeset \
             --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
             --parameter-overrides \
