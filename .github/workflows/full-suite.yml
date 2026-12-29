@@ -1,4 +1,6 @@
 name: Full suite
+# What is tested, not what the run was started on: `earlier` finds a commit's runs by this name.
+run-name: Full suite of ${{ inputs.ref || github.sha }}
 
 # The whole test suite in one place: every crate's tests, Worker integration, the TypeScript
 # suite, the Node addon builds, the Python bindings (all OS and wheels), the TPM device key
@@ -6,7 +8,9 @@ name: Full suite
 #
 # - Release qualification calls it (`workflow_call`).
 # - By hand, to retry a release's qualification: run it from the Actions tab or with `gh workflow run full-suite.yml -f ref=<sha>`.
-#   `Full suite passed` is reported as a check run on that commit.
+#   `Full suite passed` is reported as a check run on that commit. A commit that already passed in a run
+#   from main is not tested again; `-f again=true` does it anyway: use it before a release, since
+#   the tools and images may have changed since. Release qualification always runs the suite itself.
 on:
   workflow_call:
     inputs:
@@ -20,6 +24,10 @@ on:
         description: Commit SHA to test (default the commit the workflow runs on)
         type: string
         default: ""
+      again:
+        description: Test the commit again even if it already passed
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,8 +37,39 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # By hand only. github.workflow_ref names the workflow that was started, so a release that calls this one never gets here.
+  earlier:
+    name: Earlier run
+    if: ${{ startsWith(github.workflow_ref, format('{0}/.github/workflows/full-suite.yml@', github.repository)) && !inputs.again }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - name: Has this commit passed already?
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: Full suite of ${{ inputs.ref || github.sha }}
+        run: |
+          [[ "$TITLE" =~ \ [0-9a-f]{40}$ ]] || { echo "Not a whole commit SHA: the suite runs"; exit 0; }
+          # No answer, or none that fits: the suite runs. A run that itself ended early tested nothing: look for the one that did.
+          run=""
+          while read -r id url; do
+            tested=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
+              --jq 'any(.jobs[]; (.name | startswith("Kind lifecycle / ")) and .conclusion == "success")') || tested=""
+            if [[ "$tested" == true ]]; then run=$url; break; fi
+          done < <(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/full-suite.yml/runs?branch=main&status=success&per_page=100" |
+            jq -r --arg title "$TITLE" '.workflow_runs[] | select(.display_title == $title and .conclusion == "success") | "\(.id) \(.html_url)"')
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          if [[ -n "$run" ]]; then echo "::notice::This commit already passed: $run. To test it again: -f again=true"; fi
+
   tests:
     name: Tests
+    needs: [earlier]
+    if: ${{ !cancelled() && !needs.earlier.outputs.run }}
     permissions:
       contents: read
       actions: read
@@ -43,6 +82,8 @@ jobs:
 
   kind-lifecycle:
     name: Kind lifecycle
+    needs: [earlier]
+    if: ${{ !cancelled() && !needs.earlier.outputs.run }}
     permissions:
       contents: read
       actions: read
@@ -55,7 +96,7 @@ jobs:
   full-suite-passed:
     name: Full suite passed
     if: always()
-    needs: [tests, kind-lifecycle]
+    needs: [earlier, tests, kind-lifecycle]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -64,7 +105,9 @@ jobs:
       - name: Verify every part passed
         env:
           RESULTS: ${{ needs.tests.result }} ${{ needs.kind-lifecycle.result }}
+          EARLIER: ${{ needs.earlier.outputs.run }}
         run: |
+          if [[ -n "$EARLIER" && "$RESULTS" == "skipped skipped" ]]; then echo "Passed earlier: $EARLIER"; exit 0; fi
           [[ "$RESULTS" == "success success" ]] || { echo "::error::A part of the full suite did not pass: $RESULTS"; exit 1; }
 
       # A run started for another commit (`ref`) reports on that commit, not on the one the
@@ -75,7 +118,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ inputs.ref }}
           RESULT: ${{ job.status }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_URL: ${{ needs.earlier.outputs.run || format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
         run: |
           conclusion=failure
           [[ "$RESULT" == "success" ]] && conclusion=success
