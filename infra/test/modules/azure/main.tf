@@ -369,12 +369,6 @@ resource "azuread_service_principal" "acr_pull" {
   owners    = [data.azurerm_client_config.management.object_id]
 }
 
-resource "azuread_application_password" "acr_pull" {
-  provider       = azuread.management
-  application_id = azuread_application.acr_pull.id
-  display_name   = "alien-test"
-}
-
 resource "azurerm_role_assignment" "acr_pull" {
   provider             = azurerm.management
   scope                = azurerm_container_registry.test.id
@@ -392,12 +386,6 @@ resource "azuread_service_principal" "acr_push" {
   provider  = azuread.management
   client_id = azuread_application.acr_push.client_id
   owners    = [data.azurerm_client_config.management.object_id]
-}
-
-resource "azuread_application_password" "acr_push" {
-  provider       = azuread.management
-  application_id = azuread_application.acr_push.id
-  display_name   = "alien-test"
 }
 
 resource "azurerm_role_assignment" "acr_push" {
