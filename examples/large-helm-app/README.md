@@ -62,6 +62,9 @@ The chart's checks render it with every setting below and check each workload (n
 
 ## Release with Alien
 
+Not released yet: the `alien` CLI that does this replaces today's `alien`, whose `alien init`
+starts a new project from a template instead. This section describes it ahead of that release.
+
 Registration runs at Helm hook weight `-80` and creates the pull Secret. Pre-install hooks
 that need it must have a weight greater than `-80`. Acme's migration uses the default weight `0`.
 
