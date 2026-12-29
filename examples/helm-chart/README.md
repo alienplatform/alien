@@ -125,8 +125,9 @@ Return to the project directory. To add Alien, have your coding agent write `ali
 `name:` and templates, run `alien prepare`, then run `alien check` and do what each line says.
 
 Or by hand: `alien init --chart chart` writes `alien.yaml`, the operator dependency and the
-pull Secret, and leaves them uncommitted, and `alien check` says what to change. Read them,
-then commit them before releasing: a release is named by its commit.
+pull Secret, and leaves them uncommitted, and `alien check` says what to change.
+
+Either way, read the changes, then commit them before releasing: a release is named by its commit.
 
 <!-- verify -->
 ```sh
