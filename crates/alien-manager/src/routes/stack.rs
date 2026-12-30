@@ -829,7 +829,7 @@ async fn stack_import_as(
     if let Err(error) = check_import_handoff(
         &req,
         &prepared_stack,
-        import_handoff_advice(installed, &release, &req),
+        import_handoff_advice(installed.filter(|_| verified.is_some()), &release, &req),
     ) {
         return error.into_response();
     }
@@ -3482,14 +3482,23 @@ const REGENERATE_SETUP: &str = "Regenerate and rerun the setup artifact.";
 const SETUP_OF_ANOTHER_RELEASE: &str = "This setup was made for another release than the one this deployment is set to. To use this setup, pin the deployment to the release the setup came with, wait until that release runs, then run the same setup again. To keep the deployment's release, run the setup that came with it. Nothing needs to be undone first.";
 
 /// What to do about a setup whose resources don't match `release`, the one it was checked
-/// against. An installed deployment that receives another release's setup needs a pin: the same
-/// setup generated again would be refused again.
+/// against. `deployment` is the installed one whose own release is the one a setup is checked
+/// against: when it receives another release's setup it needs a pin, since the same setup
+/// generated again would be refused again. It is `None` for a setup that isn't checked against
+/// the deployment's release (it names its own, or the newest counts), where a pin changes nothing.
 fn import_handoff_advice(
-    installed: Option<&DeploymentRecord>,
+    deployment: Option<&DeploymentRecord>,
     release: &crate::traits::ReleaseRecord,
     req: &StackImportRequest,
 ) -> &'static str {
-    let of_another_release = installed.is_some()
+    let set_to_release = deployment.is_some_and(|deployment| {
+        deployment
+            .desired_release_id
+            .as_ref()
+            .or(deployment.current_release_id.as_ref())
+            == Some(&release.id)
+    });
+    let of_another_release = set_to_release
         && release
             .stacks
             .get(&req.platform)

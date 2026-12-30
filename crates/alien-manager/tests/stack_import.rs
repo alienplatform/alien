@@ -38,7 +38,7 @@ use alien_core::{
     ResourceStatus, RuntimeMetadata, ServiceAccount, Stack, StackResourceState, StackSettings,
     StackState, Storage, UpdatesMode, Worker, WorkerCode,
 };
-use alien_manager::auth::Authz;
+use alien_manager::auth::{verified_setup::VerifiedSetupImport, Authz};
 use alien_manager::config::ManagerConfig;
 use alien_manager::providers::{NullTelemetryBackend, OssAuthz};
 use alien_manager::routes::registry_proxy::{
@@ -645,6 +645,44 @@ async fn post_import(
     body: &StackImportRequest,
 ) -> (StatusCode, serde_json::Value) {
     post_import_json(fixture, bearer, serde_json::to_value(body).unwrap()).await
+}
+
+/// Registers `body` as a manager does that verified the setup itself: against the release the
+/// deployment is set to.
+async fn import_verified(
+    fixture: &Fixture,
+    deployment: &DeploymentRecord,
+    body: &StackImportRequest,
+) -> (StatusCode, serde_json::Value) {
+    let mut request = body.clone();
+    request.deployment_group_token.clear();
+    request.release_id = deployment
+        .desired_release_id
+        .clone()
+        .or(deployment.current_release_id.clone());
+    let now = chrono::Utc::now().timestamp_millis();
+    let authority = VerifiedSetupImport {
+        workspace_id: deployment.workspace_id.clone(),
+        project_id: deployment.project_id.clone(),
+        deployment_id: deployment.id.clone(),
+        release_id: request.release_id.clone().expect("the deployment's release"),
+        binding_revision: 1,
+        intent_digest: VerifiedSetupImport::request_digest(&request).unwrap(),
+        verified_at: now,
+        expires_at: now + 300_000,
+    };
+    let response = alien_manager::routes::stack::stack_import_verified(
+        fixture.state.clone(),
+        authority,
+        request,
+    )
+    .await;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
 }
 
 async fn post_import_json(
@@ -1915,6 +1953,7 @@ async fn a_reimport_flipping_a_frozen_gate_answer_is_refused() {
 /// ALIEN-10941. A setup of another release than the one an installed deployment is set to is
 /// refused with the way out, in both directions. The deployment's own setup generated wrongly, a
 /// setup of another fingerprint version and a first install keep the advice to generate it again.
+/// So does a setup that is checked against the newest release: a pin would change nothing there.
 /// Every refusal leaves the deployment as it was.
 #[tokio::test]
 async fn a_setup_of_another_release_is_refused_with_the_way_out() {
@@ -1964,12 +2003,16 @@ async fn a_setup_of_another_release_is_refused_with_the_way_out() {
             (&wrongly_generated, regenerate),
             (&other_version, regenerate),
         ] {
-            let (status, json) = post_import(&fixture, Some(&fixture.dg_token), setup).await;
+            let (status, json) = import_verified(&fixture, &before, setup).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "body = {json:#}");
             let message = json["message"].as_str().expect("error message");
             assert!(message.starts_with(reason), "{message}");
             assert!(message.contains(advice), "{message}");
             assert_eq!(advice == pin, !message.contains(regenerate), "{message}");
+
+            let (status, json) = post_import(&fixture, Some(&fixture.dg_token), setup).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "body = {json:#}");
+            assert_eq!(json["message"], format!("{reason}{regenerate}"));
         }
         let after = stored(&fixture, &deployment_id).await;
         assert_eq!(after.current_release_id, before.current_release_id);
