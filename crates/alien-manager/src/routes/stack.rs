@@ -826,7 +826,11 @@ async fn stack_import_as(
         return error.into_response();
     }
 
-    if let Err(error) = validate_import_handoff(&req, &prepared_stack) {
+    if let Err(error) = check_import_handoff(
+        &req,
+        &prepared_stack,
+        import_handoff_advice(installed, &release, &req),
+    ) {
         return error.into_response();
     }
 
@@ -3473,7 +3477,49 @@ fn validate_reserved_setup_management(
     Ok(())
 }
 
+const REGENERATE_SETUP: &str = "Regenerate and rerun the setup artifact.";
+
+const SETUP_OF_ANOTHER_RELEASE: &str = "This setup was made for another release than the one this deployment is set to. To use this setup, pin the deployment to the release the setup came with, wait until that release runs, then run the same setup again. To keep the deployment's release, run the setup that came with it. Nothing needs to be undone first.";
+
+/// What to do about a setup whose resources don't match `release`, the one it was checked
+/// against. An installed deployment that receives another release's setup needs a pin: the same
+/// setup generated again would be refused again.
+fn import_handoff_advice(
+    installed: Option<&DeploymentRecord>,
+    release: &crate::traits::ReleaseRecord,
+    req: &StackImportRequest,
+) -> &'static str {
+    let of_another_release = installed.is_some()
+        && release
+            .stacks
+            .get(&req.platform)
+            .and_then(|stack| serde_json::to_value(stack).ok())
+            .is_some_and(|stack| {
+                let (fingerprint, version) = alien_cli_common::setup_fingerprint::setup_fingerprint(
+                    &stack,
+                    &req.setup_target,
+                );
+                // Fingerprints of two versions can't be compared.
+                version == req.setup_fingerprint_version && fingerprint != req.setup_fingerprint
+            });
+    if of_another_release {
+        SETUP_OF_ANOTHER_RELEASE
+    } else {
+        REGENERATE_SETUP
+    }
+}
+
 fn validate_import_handoff(req: &StackImportRequest, stack: &Stack) -> crate::error::Result<()> {
+    check_import_handoff(req, stack, REGENERATE_SETUP)
+}
+
+/// Whether `req` delivers exactly the resources setup owns in `stack`. A refusal ends in
+/// `advice`.
+fn check_import_handoff(
+    req: &StackImportRequest,
+    stack: &Stack,
+    advice: &str,
+) -> crate::error::Result<()> {
     let delivered: std::collections::HashSet<&str> = req
         .resources
         .iter()
@@ -3503,7 +3549,7 @@ fn validate_import_handoff(req: &StackImportRequest, stack: &Stack) -> crate::er
     missing.sort_unstable();
     if !missing.is_empty() {
         return Err(ErrorData::bad_request(format!(
-            "Setup registration is missing setup-owned resources: {}. Regenerate and rerun the setup artifact.",
+            "Setup registration is missing setup-owned resources: {}. {advice}",
             missing.join(", ")
         )));
     }
@@ -3512,7 +3558,7 @@ fn validate_import_handoff(req: &StackImportRequest, stack: &Stack) -> crate::er
     runtime_owned.sort_unstable();
     if !runtime_owned.is_empty() {
         return Err(ErrorData::bad_request(format!(
-            "Setup registration includes resources that setup does not own for {} setup: {}. Regenerate and rerun the setup artifact.",
+            "Setup registration includes resources that setup does not own for {} setup: {}. {advice}",
             req.stack_settings.setup_management.as_str(),
             runtime_owned.join(", ")
         )));

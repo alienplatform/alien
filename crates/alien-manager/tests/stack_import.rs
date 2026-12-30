@@ -1912,6 +1912,77 @@ async fn a_reimport_flipping_a_frozen_gate_answer_is_refused() {
     );
 }
 
+/// ALIEN-10941. A setup of another release than the one an installed deployment is set to is
+/// refused with the way out, in both directions. The deployment's own setup generated wrongly, a
+/// setup of another fingerprint version and a first install keep the advice to generate it again.
+/// Every refusal leaves the deployment as it was.
+#[tokio::test]
+async fn a_setup_of_another_release_is_refused_with_the_way_out() {
+    let fingerprint = |stack: &Stack| {
+        alien_cli_common::setup_fingerprint::setup_fingerprint(
+            &serde_json::to_value(stack).unwrap(),
+            "aws",
+        )
+        .0
+    };
+    let small = stack_with_storage("assets");
+    let large = stack_with_storage("assets").add_extra_storage("extras");
+    let mut small_setup = aws_s3_import_request("acme-prod", "us-east-1", "assets", "acme-imports");
+    small_setup.setup_fingerprint = fingerprint(&small);
+    let mut large_setup =
+        aws_two_store_import_request("acme-prod", "us-east-1", "assets", "extras");
+    large_setup.setup_fingerprint = fingerprint(&large);
+    let missing = "Setup registration is missing setup-owned resources: extras. ";
+    let unowned =
+        "Setup registration includes resources that setup does not own for manual setup: extras. ";
+    let pin = "pin the deployment to the release the setup came with";
+    let regenerate = "Regenerate and rerun the setup artifact.";
+
+    for (wanted, own, other, reason) in [
+        (&large, &large_setup, &small_setup, missing),
+        (&small, &small_setup, &large_setup, unowned),
+    ] {
+        let fixture = make_fixture(Some(wanted.clone())).await;
+        let (status, json) = post_import(&fixture, Some(&fixture.dg_token), other).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body = {json:#}");
+        assert_eq!(json["message"], format!("{reason}{regenerate}"));
+
+        let (status, json) = post_import(&fixture, Some(&fixture.dg_token), own).await;
+        assert_eq!(status, StatusCode::CREATED, "body = {json:#}");
+        let deployment_id = serde_json::from_value::<StackImportResponse>(json)
+            .unwrap()
+            .deployment_id;
+        mark_imported_deployment_running(&fixture, &deployment_id, wanted.clone()).await;
+        let before = stored(&fixture, &deployment_id).await;
+
+        let mut wrongly_generated = other.clone();
+        wrongly_generated.setup_fingerprint = own.setup_fingerprint.clone();
+        let mut other_version = other.clone();
+        other_version.setup_fingerprint_version += 1;
+        for (setup, advice) in [
+            (other, pin),
+            (&wrongly_generated, regenerate),
+            (&other_version, regenerate),
+        ] {
+            let (status, json) = post_import(&fixture, Some(&fixture.dg_token), setup).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "body = {json:#}");
+            let message = json["message"].as_str().expect("error message");
+            assert!(message.starts_with(reason), "{message}");
+            assert!(message.contains(advice), "{message}");
+            assert_eq!(advice == pin, !message.contains(regenerate), "{message}");
+        }
+        let after = stored(&fixture, &deployment_id).await;
+        assert_eq!(after.current_release_id, before.current_release_id);
+        assert_eq!(after.desired_release_id, before.desired_release_id);
+        assert_eq!(after.setup_fingerprint, before.setup_fingerprint);
+        assert_eq!(after.runtime_metadata, before.runtime_metadata);
+
+        // The deployment's own setup is still accepted.
+        let (status, json) = post_import(&fixture, Some(&fixture.dg_token), own).await;
+        assert_eq!(status, StatusCode::OK, "body = {json:#}");
+    }
+}
+
 /// Moves an imported deployment to `running` on the seeded release, the state a
 /// setup rerun registers against.
 async fn mark_imported_deployment_running(fixture: &Fixture, deployment_id: &str, stack: Stack) {
