@@ -11,10 +11,18 @@ on:
         description: Build, pack, and smoke-test without publishing
         default: true
         type: boolean
+    # Publishing is a separate protected job in the entry workflow (release.yml), because npm
+    # trusted publishing needs a top-level job. This workflow builds, packs and checks.
+    secrets:
+      REPO_ACCESS_TOKEN:
+        required: true
+    outputs:
+      short_sha:
+        description: Short commit SHA in the name of the package evidence artifact
+        value: ${{ jobs.prepare.outputs.short_sha }}
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: npm-dev-${{ inputs.source_ref }}
@@ -258,7 +266,7 @@ jobs:
           retention-days: 1
           path: target/${{ matrix.gateway_target }}/release/alien-ai-gateway
 
-  pack-and-publish:
+  pack:
     needs: [prepare, build-addon]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
@@ -285,11 +293,10 @@ jobs:
           install_args: node pnpm
           cache_key: "{{default}}-${{ hashFiles('.npm-dev-tools/package.json') }}"
 
-      - name: Cache pnpm dependencies and configure npm registry
+      - name: Cache pnpm dependencies
         uses: actions/setup-node@v7
         with:
           cache: pnpm
-          registry-url: https://registry.npmjs.org
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -444,67 +451,12 @@ jobs:
           }
           EOF
 
-      - name: Validate npm authentication
-        if: ${{ !inputs.dry_run }}
+      # `npm publish --dry-run` on the exact tarballs the publish job will upload: it packs,
+      # checks the registry for each version, and sends nothing.
+      - name: Dry-run publishing under the dev tag
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm whoami
-
-      - name: Publish immutable packages under dev tag
-        if: ${{ !inputs.dry_run }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          publish_tarball() {
-            local tarball
-            tarball="$(realpath "$1")"
-            local manifest name version local_integrity remote_integrity
-            manifest="$(tar -xOzf "$tarball" package/package.json)"
-            name="$(jq -er '.name' <<< "$manifest")"
-            version="$(jq -er '.version' <<< "$manifest")"
-            local_integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
-            [[ "$version" =~ -dev\.[0-9a-f]{40}$ ]] || { echo "Refusing stable version $name@$version" >&2; exit 1; }
-            remote_integrity="$(npm view "$name@$version" dist.integrity 2>/dev/null || true)"
-            if [ -n "$remote_integrity" ]; then
-              test "$remote_integrity" = "$local_integrity" || {
-                echo "Published $name@$version has different bytes" >&2
-                exit 1
-              }
-              echo "$name@$version already exists with matching integrity"
-            else
-              npm publish "$tarball" --access public --tag dev
-            fi
-          }
-
-          # Native packages and leaf dependencies first; public entry points last.
-          published=()
-          for pattern in \
-            '*bindings-darwin-arm64*' '*bindings-darwin-x64*' \
-            '*bindings-linux-x64-gnu*' '*bindings-linux-arm64-gnu*' \
-            '*ai-gateway-darwin-arm64*' '*ai-gateway-darwin-x64*' \
-            '*ai-gateway-linux-x64-gnu*' '*ai-gateway-linux-x64-musl*' \
-            '*ai-gateway-linux-arm64-gnu*' '*ai-gateway-linux-arm64-musl*' \
-            '*core*' '*ai-gateway-[0-9]*' '*bindings-[0-9]*' '*commands*' '*sdk*' '*testing*' \
-            '*platform-api*' '*manager-api*'; do
-            mapfile -t matches < <(compgen -G "npm-dev-tarballs/${pattern}.tgz" || true)
-            test "${#matches[@]}" -gt 0 || continue
-            for tarball in "${matches[@]}"; do
-              publish_tarball "$tarball"
-              published+=("$(basename "$tarball")")
-            done
-          done
-
-          # The pattern list above is an allowlist, so a package added to the pack step but
-          # not to it would be packed and then silently never published.
-          missing="$(comm -23 \
-            <(cd npm-dev-tarballs && ls -- *.tgz | sort) \
-            <(printf '%s\n' ${published[@]+"${published[@]}"} | sort -u))"
-          if [ -n "$missing" ]; then
-            echo "::error::packed but never published: $(tr '\n' ' ' <<< "$missing")"
-            exit 1
-          fi
+          EXPECTED_VERSION_PATTERN: '-dev\.[0-9a-f]{40}$'
+        run: .npm-dev-tools/scripts/npm-publish-qualified.sh --dry-run --tag dev --dir npm-dev-tarballs
 
       - uses: ./.npm-dev-tools/.github/actions/scan-artifact
         with:

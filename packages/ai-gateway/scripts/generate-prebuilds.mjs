@@ -44,6 +44,12 @@ for (const { triple, os, cpu, libc } of TRIPLES) {
     cpu: [cpu],
     ...(libc ? { libc: [libc] } : {}),
     files: ["alien-ai-gateway"],
+    // npm trusted publishing and provenance require the manifest to name the source repository.
+    repository: {
+      type: "git",
+      url: "https://github.com/alienplatform/alien.git",
+      directory: `packages/ai-gateway/npm/${triple}`,
+    },
   }
   writeFileSync(join(dir, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`)
   console.log(`Generated npm/${triple}/package.json at ${version}`)

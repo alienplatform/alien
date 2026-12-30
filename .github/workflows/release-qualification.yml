@@ -174,7 +174,10 @@ jobs:
       mode: stable
       stable_action: qualification
       source_ref: ${{ needs.detect.outputs.source_ref }}
-    secrets: inherit
+    # Explicit list: pull request code must never be able to reach a publish credential.
+    secrets:
+      REPO_ACCESS_TOKEN: ${{ secrets.REPO_ACCESS_TOKEN }}
+      AXIOM_CI_API_KEY: ${{ secrets.AXIOM_CI_API_KEY }}
 
   release-qualification:
     name: Release qualification
