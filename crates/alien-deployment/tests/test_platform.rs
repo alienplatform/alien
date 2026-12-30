@@ -21,6 +21,8 @@ use tokio::sync::MutexGuard;
 
 #[path = "test_platform/dependent_rollout.rs"]
 mod dependent_rollout;
+#[path = "test_platform/failed_first_start_recovery.rs"]
+mod failed_first_start_recovery;
 #[path = "test_platform/interrupted_update_recovery.rs"]
 mod interrupted_update_recovery;
 #[path = "test_platform/interruptible_update_takeover.rs"]
@@ -1606,6 +1608,82 @@ async fn a_setup_authorization_carries_to_a_newer_release_with_the_same_setup() 
     );
 }
 
+/// An Operator holds a `Running` deployment when the target release arrives. The authorization
+/// the manager issued for that release must survive the move to `UpdatePending`, so the update
+/// passes the setup check; one issued for another release is dropped there.
+async fn running_deployment_with_setup_target(
+    authorized_release: &str,
+) -> (DeploymentState, DeploymentConfig) {
+    let config = create_test_config("hash_v1", false);
+    let running = run_to_completion(
+        create_initial_state(create_test_stack("test-stack", "test-function")),
+        config.clone(),
+    )
+    .await;
+    assert_eq!(running.status, DeploymentStatus::Running);
+    let baseline = running
+        .runtime_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.prepared_stack.as_ref())
+        .expect("running deployment has prepared stack")
+        .setup_update_digest();
+    let with_storage = create_test_stack_with_storage("test-stack", "setup-storage", "test-function");
+    let target = run_to_completion(create_initial_state(with_storage.clone()), config.clone())
+        .await
+        .runtime_metadata
+        .and_then(|metadata| metadata.prepared_stack)
+        .expect("a deployment of the target stack has a prepared stack")
+        .setup_update_digest();
+    let mut state = running;
+    // Unlike `start_update`, the status stays `Running`: the step itself notices the target.
+    state.target_release = Some(ReleaseInfo {
+        release_id: Some("rel_v3".to_string()),
+        version: None,
+        description: None,
+        stack: with_storage,
+        signed: None,
+        signer_lists: Vec::new(),
+    });
+    state
+        .runtime_metadata
+        .as_mut()
+        .unwrap()
+        .setup_update_authorization = Some(SetupUpdateAuthorization {
+        nonce: "setup-revision".to_string(),
+        baseline_frozen_digest: baseline,
+        target_frozen_digest: target,
+        release_id: authorized_release.to_string(),
+        setup_target: "target".to_string(),
+        setup_fingerprint: "fingerprint".to_string(),
+        setup_fingerprint_version: 1,
+    });
+    (state, config)
+}
+
+#[tokio::test]
+async fn a_running_deployment_keeps_the_authorization_issued_for_its_target_release() {
+    let (state, config) = running_deployment_with_setup_target("rel_v3").await;
+    let step = alien_deployment::step(state, config, ClientConfig::Test, None)
+        .await
+        .expect("the authorized setup update passes the setup check");
+    assert_eq!(step.state.status, DeploymentStatus::Updating);
+}
+
+#[tokio::test]
+async fn a_running_deployment_drops_an_authorization_issued_for_another_release() {
+    let (state, config) = running_deployment_with_setup_target("rel_v2").await;
+    let error = alien_deployment::step(state, config, ClientConfig::Test, None)
+        .await
+        .expect_err("an authorization for another release does not cover this one");
+    let mut source = error.source.as_deref();
+    let mut codes = vec![error.code.clone()];
+    while let Some(inner) = source {
+        codes.push(inner.code.clone());
+        source = inner.source.as_deref();
+    }
+    assert!(codes.iter().any(|c| c == "DEPLOYMENT_SETUP_REQUIRED"), "{codes:?}");
+}
+
 #[tokio::test]
 /// A release that omits a setup-owned resource needs setup, exactly like one that adds one: the
 /// update stops for setup before changing anything, instead of completing with the resource and
@@ -1976,8 +2054,9 @@ async fn test_update_failed_retry_gate_returns_to_update_pending() {
             .as_ref()
             .unwrap()
             .setup_update_authorization
-            .is_some(),
-        "failed update must retain setup authorization before persistence"
+            .is_none(),
+        "a failed update that consumed the setup import spends its authorization: the import's \
+         setup is the installed baseline, so a retry needs none"
     );
 
     // Persist and restore the failed deployment, matching a manager restart.
@@ -2011,8 +2090,8 @@ async fn test_update_failed_retry_gate_returns_to_update_pending() {
             .as_ref()
             .unwrap()
             .setup_update_authorization
-            .is_some(),
-        "a failed, serialized update must retain setup authorization for retry"
+            .is_none(),
+        "the spent authorization stays spent across a restart"
     );
 
     // Without retry_requested, should stay in failed state
@@ -2066,8 +2145,8 @@ async fn test_update_failed_retry_gate_returns_to_update_pending() {
             .as_ref()
             .unwrap()
             .setup_update_authorization
-            .is_some(),
-        "retry preparation must not consume setup authorization"
+            .is_none(),
+        "the retry needs no setup authorization"
     );
 
     // Preflight first prepares the exact desired stack. Only the following
@@ -2418,10 +2497,92 @@ async fn denied_delete_leaves_the_deployment_delete_failed_with_the_resource_nam
     );
     let headline = alien_deployment::deployment_headline_error_from_state(&state)
         .expect("a DeleteFailed deployment has a headline error");
+    assert_eq!(headline.code, "DELETE_ACCESS_LOST", "{headline:?}");
+    assert!(!headline.retryable);
+    for expected in [
+        "the cloud account denied deleting 'denied-fn'",
+        "these resources may be left in the cloud account: 'denied-fn' (worker)",
+        "`alien deployments delete <deployment-id> --force <deployment-name>`",
+    ] {
+        assert!(
+            headline.message.contains(expected),
+            "{expected:?} missing from {:?}",
+            headline.message
+        );
+    }
+    let summary = headline
+        .source
+        .as_deref()
+        .expect("the resource errors stay under the explanation");
+    assert_eq!(summary.code, "DEPLOYMENT_FAILED");
     assert!(
-        format!("{headline:?}").contains("denied-fn"),
-        "the headline error names the resource left behind: {headline:?}"
+        format!("{summary:?}").contains("REMOTE_ACCESS_DENIED"),
+        "the denial stays in the chain: {summary:?}"
     );
+}
+
+/// A delete where any resource fails for a reason other than a denial keeps the resource error
+/// summary: only when every failure is a denial has the management role lost access.
+#[tokio::test]
+async fn a_delete_that_fails_without_a_denial_keeps_the_resource_errors() {
+    let _vault = test_vault_env().await;
+
+    let mut stack = create_test_stack("test-stack", "denied-fn");
+    let denied = stack.resources["denied-fn"].clone();
+    for (id, simulation, value) in [
+        ("denied-fn", "SIMULATE_DELETE_ACCESS_DENIED", "true"),
+        ("failing-fn", "SIMULATE_DELETE_POLL_FAILURE_COUNT", "1000"),
+    ] {
+        let mut worker = denied
+            .config
+            .downcast_ref::<Worker>()
+            .expect("a worker")
+            .clone();
+        worker.id = id.to_string();
+        worker
+            .environment
+            .insert(simulation.to_string(), value.to_string());
+        let mut entry = denied.clone();
+        entry.config = alien_core::Resource::new(worker);
+        stack.resources.insert(id.to_string(), entry);
+    }
+    let config = create_test_config("hash_v1", false);
+    let mut state = run_to_completion(create_initial_state(stack), config.clone()).await;
+    assert_eq!(state.status, DeploymentStatus::Running);
+
+    start_delete(&mut state);
+    let state = run_until_status(
+        state,
+        config,
+        &[
+            DeploymentStatus::TeardownRequired,
+            DeploymentStatus::DeleteFailed,
+            DeploymentStatus::Deleted,
+        ],
+    )
+    .await;
+
+    assert_eq!(state.status, DeploymentStatus::DeleteFailed);
+    // Both fail at the same delete step, so both deletes have failed when the deployment has.
+    let resources = &state
+        .stack_state
+        .as_ref()
+        .expect("stack state is kept")
+        .resources;
+    for id in ["denied-fn", "failing-fn"] {
+        assert_eq!(
+            resources[id].status,
+            alien_core::ResourceStatus::DeleteFailed,
+            "{id}"
+        );
+    }
+    let headline = alien_deployment::deployment_headline_error_from_state(&state)
+        .expect("a DeleteFailed deployment has a headline error");
+    assert_eq!(headline.code, "DEPLOYMENT_FAILED", "{headline:?}");
+    let described = format!("{headline:?}");
+    for id in ["denied-fn", "failing-fn"] {
+        assert!(described.contains(id), "{id} missing from {headline:?}");
+    }
 }
 
 /// F) Interrupt-on-failure behavior

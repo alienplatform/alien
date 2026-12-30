@@ -45,6 +45,76 @@ pub struct SetupUpdateAuthorization {
     pub setup_fingerprint_version: u32,
 }
 
+/// The setup an installation ran before its latest setup update, kept so that a cloud stack
+/// rolling that update back can return to it. One step back only: the next accepted setup
+/// import replaces or clears it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PreviousSetup {
+    /// Setup target of the previous setup.
+    pub setup_target: String,
+    /// Exact artifact revision of the previous setup.
+    pub setup_fingerprint: String,
+    /// Fingerprint contract version of the previous setup.
+    pub setup_fingerprint_version: u32,
+    /// Release the deployment was running when the update registered, which a rollback returns
+    /// to, when it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_id: Option<String>,
+    /// Release the recorded setup belongs to, when that is not the running release: the setup
+    /// is an earlier update's that never ran. Absent when the setup is the one `release_id` ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_release_id: Option<String>,
+    /// Only read, never written: an interim record kept the running release here while
+    /// `release_id` named the setup's release. When present it wins over `release_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_release_id: Option<String>,
+    /// Release the update was registered with.
+    pub update_release_id: String,
+    /// Artifact revision of the update itself, which is not a rollback target.
+    pub update_setup_fingerprint: String,
+    /// Prepared stack of the update's own setup, so a later update registered while this one is
+    /// unfinished can record this setup as the one it replaces. Absent in records written before
+    /// it existed; such a record is kept as is. Boxed so the record stays small on the stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_prepared_stack: Option<Box<crate::Stack>>,
+    /// Prepared stack of the previous setup. It cannot be rebuilt from the release alone:
+    /// it carries the preflight mutations and the recorded gate answers.
+    pub prepared_stack: crate::Stack,
+    /// Setup-owned (frozen) resource state of the previous setup, as serialized `StackResourceState`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub frozen_resources: BTreeMap<String, serde_json::Value>,
+    /// Frozen-gate answers of the previous setup.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub persisted_gate_answers: GateAnswers,
+    /// When the update's setup was imported. A rollback is accepted only within a bounded window
+    /// of this time.
+    pub recorded_at: chrono::DateTime<chrono::Utc>,
+    /// Set once the deployment returned to this setup, so a registration CloudFormation sends
+    /// again is recognised instead of refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restored: bool,
+    /// Hash of the registration request the restore accepted (setup, release, input values and
+    /// stack settings). Only an identical request is treated as a resend; no values are stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_request_digest: Option<String>,
+    /// The update changed no setup-owned resource's configuration (only permissions or a live
+    /// resource's setup), so the stack state cannot show that it was imported.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub frozen_state_unchanged: bool,
+}
+
+impl PreviousSetup {
+    /// The release a rollback returns the deployment to: the running release recorded in
+    /// `release_id`, or the interim `running_release_id` when a record carries one.
+    pub fn restore_release_id(&self) -> Option<&str> {
+        self.running_release_id
+            .as_deref()
+            .or(self.release_id.as_deref())
+    }
+}
+
 /// A setup report the manager declined, for display next to the waiting update.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -226,6 +296,12 @@ pub struct RuntimeMetadata {
     /// and canonical resource digests, never the imported payload or tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_update_authorization: Option<SetupUpdateAuthorization>,
+
+    /// The setup before the latest setup update, so a cloud rollback of that update can return
+    /// to it. Set by the manager when it registers the update; replaced or cleared by the next
+    /// accepted setup import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_setup: Option<PreviousSetup>,
 
     /// Why the manager last declined a setup report from the installed chart,
     /// with when. Cleared when a report is accepted or no longer needed.
@@ -863,5 +939,89 @@ mod tests {
             }
         );
         assert_eq!(serde_json::to_value(&record).unwrap(), persisted);
+    }
+
+    fn previous_setup_json() -> serde_json::Value {
+        serde_json::json!({
+            "setupTarget": "aws",
+            "setupFingerprint": "old",
+            "setupFingerprintVersion": 1,
+            "updateReleaseId": "rel_update",
+            "updateSetupFingerprint": "update",
+            "preparedStack": serde_json::to_value(empty_stack()).unwrap(),
+            "recordedAt": "2026-11-10T00:00:00Z",
+        })
+    }
+
+    /// State written before `frozen_state_unchanged` existed still parses, as "not unchanged",
+    /// and the default is not written back.
+    #[test]
+    fn previous_setup_written_before_frozen_state_unchanged_still_parses() {
+        let old = previous_setup_json();
+        let parsed: PreviousSetup = serde_json::from_value(old.clone()).unwrap();
+        assert!(!parsed.frozen_state_unchanged);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), old);
+    }
+
+    /// A record written before the running release was kept separately returns to the setup's
+    /// release; one that names the running release returns to that, and writes it back.
+    #[test]
+    fn previous_setup_returns_to_the_running_release_when_it_is_recorded() {
+        let mut json = previous_setup_json();
+        json["releaseId"] = serde_json::json!("rel_setup");
+        let old: PreviousSetup = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(old.restore_release_id(), Some("rel_setup"));
+        assert_eq!(serde_json::to_value(&old).unwrap(), json);
+
+        // The interim shape: `releaseId` names the setup's release, `runningReleaseId` the one
+        // that ran. It still restores to the running release.
+        json["runningReleaseId"] = serde_json::json!("rel_running");
+        let new: PreviousSetup = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(new.restore_release_id(), Some("rel_running"));
+        assert_eq!(serde_json::to_value(&new).unwrap(), json);
+    }
+
+    /// The previous release's `PreviousSetup`: the same fields without `frozen_state_unchanged`
+    /// and, like the real type, without `deny_unknown_fields`.
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    #[allow(dead_code)]
+    struct PreviousReleasePreviousSetup {
+        setup_target: String,
+        setup_fingerprint: String,
+        setup_fingerprint_version: u32,
+        #[serde(default)]
+        release_id: Option<String>,
+        update_release_id: String,
+        update_setup_fingerprint: String,
+        prepared_stack: Stack,
+        #[serde(default)]
+        frozen_resources: BTreeMap<String, serde_json::Value>,
+        #[serde(default)]
+        persisted_gate_answers: GateAnswers,
+        recorded_at: chrono::DateTime<chrono::Utc>,
+        #[serde(default)]
+        restored: bool,
+        #[serde(default)]
+        restored_request_digest: Option<String>,
+    }
+
+    /// An older manager reading state a newer one wrote ignores the new field instead of
+    /// failing to parse the whole runtime metadata.
+    #[test]
+    fn previous_setup_with_frozen_state_unchanged_parses_in_the_previous_release() {
+        let mut json = previous_setup_json();
+        json["frozenStateUnchanged"] = serde_json::json!(true);
+        let new: PreviousSetup = serde_json::from_value(json.clone()).unwrap();
+        assert!(new.frozen_state_unchanged);
+        assert_eq!(serde_json::to_value(&new).unwrap(), json);
+
+        let metadata = serde_json::json!({ "previousSetup": json });
+        let old: PreviousReleasePreviousSetup =
+            serde_json::from_value(metadata["previousSetup"].clone()).unwrap();
+        assert_eq!(old.setup_fingerprint, "old");
+        // And inside the whole metadata, which has no `deny_unknown_fields` either.
+        let whole: RuntimeMetadata = serde_json::from_value(metadata).unwrap();
+        assert!(whole.previous_setup.unwrap().frozen_state_unchanged);
     }
 }

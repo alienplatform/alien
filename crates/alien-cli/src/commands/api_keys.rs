@@ -87,7 +87,6 @@ pub enum ApiKeyPurpose {
     /// Full project lifecycle and API-key management
     ProjectAdmin,
     RemoteBindings,
-    RemoteSandbox,
     ReadOnly,
 }
 
@@ -323,7 +322,6 @@ impl ApiKeyPurpose {
             Self::Deployments => ProjectRole::ProjectDeveloper,
             Self::ProjectAdmin => ProjectRole::ProjectAdmin,
             Self::RemoteBindings => ProjectRole::ProjectRemoteBindings,
-            Self::RemoteSandbox => ProjectRole::ProjectSandboxGateway,
             Self::ReadOnly => ProjectRole::ProjectViewer,
         }
     }

@@ -1,7 +1,12 @@
 mod common;
 
 use alien_permissions::{
-    generators::{GcpBindingResourceKind, GcpBindingTargetScope, GcpRuntimePermissionsGenerator},
+    generators::{
+        gcp_runtime::{
+            custom_role_description_names_prefix, GCP_CUSTOM_ROLE_DESCRIPTION_MAX_BYTES,
+        },
+        GcpBindingResourceKind, GcpBindingTargetScope, GcpRuntimePermissionsGenerator,
+    },
     get_permission_set, list_permission_set_ids, BindingTarget,
 };
 use common::*;
@@ -81,6 +86,94 @@ fn gcp_custom_role_metadata_uses_application_name_and_permission_description() {
         storage_role.description,
         "Used by Payment Processor. Allows reading and writing data to storage buckets and containers. Resource prefix: my-stack."
     );
+}
+
+/// The longest deployment name and resource prefix a generated setup accepts.
+fn longest_names_context() -> alien_permissions::PermissionContext {
+    create_test_context()
+        .with_deployment_name("n".repeat(100))
+        .with_stack_prefix("p".repeat(40))
+}
+
+#[test]
+fn every_gcp_custom_role_description_fits_google_cloud_for_the_longest_names() {
+    let context = longest_names_context();
+    let prefix = context.stack_prefix.clone().expect("prefix set");
+    assert_eq!(prefix.len(), 40);
+    let generator = GcpRuntimePermissionsGenerator::new();
+    let mut roles = 0;
+    for id in list_permission_set_ids() {
+        let set = get_permission_set(id).expect("listed set");
+        if set.platforms.gcp.is_none() {
+            continue;
+        }
+        for target in [BindingTarget::Stack, BindingTarget::Resource] {
+            let plan = generator
+                .generate_grant_plan(set, target, &context)
+                .unwrap_or_else(|e| panic!("{id} {target:?}: {e}"));
+            for role in &plan.custom_roles {
+                roles += 1;
+                assert!(
+                    role.description.len() <= GCP_CUSTOM_ROLE_DESCRIPTION_MAX_BYTES,
+                    "{id}: {} bytes: {}",
+                    role.description.len(),
+                    role.description
+                );
+                assert!(
+                    custom_role_description_names_prefix(&role.description, &prefix),
+                    "{id}: {}",
+                    role.description
+                );
+            }
+        }
+    }
+    // Guards against the loop above rendering no roles at all.
+    assert!(roles > 100, "only {roles} roles rendered");
+}
+
+#[test]
+fn a_gcp_custom_role_description_that_fits_keeps_the_deployment_name() {
+    let roles = GcpRuntimePermissionsGenerator::new()
+        .generate_custom_roles(
+            get_permission_set("sandbox/private-endpoint").expect("permission set exists"),
+            &create_test_context(),
+        )
+        .expect("roles");
+    assert_eq!(
+        roles[0].description,
+        "Used by Payment Processor. Project-wide: list engines; get, list network attachments; create, get, list, delete sandboxes (no execute); use networks, subnets; get operations; create Service Directory namespaces and services, delete services. Resource prefix: my-stack."
+    );
+}
+
+#[test]
+fn a_gcp_custom_role_description_past_the_limit_drops_the_deployment_name() {
+    let roles = GcpRuntimePermissionsGenerator::new()
+        .generate_custom_roles(
+            get_permission_set("sandbox/private-endpoint").expect("permission set exists"),
+            &longest_names_context(),
+        )
+        .expect("roles");
+    assert_eq!(
+        roles[0].description,
+        format!(
+            "Project-wide: list engines; get, list network attachments; create, get, list, delete sandboxes (no execute); use networks, subnets; get operations; create Service Directory namespaces and services, delete services. Resource prefix: {}.",
+            "p".repeat(40)
+        )
+    );
+}
+
+#[test]
+fn a_gcp_custom_role_description_still_past_the_limit_is_cut_and_keeps_its_ending() {
+    let mut set = create_gcp_storage_data_read_permission_set();
+    set.description = "é".repeat(200);
+    let context = longest_names_context().with_stack_prefix("p".repeat(39));
+    let roles = GcpRuntimePermissionsGenerator::new()
+        .generate_custom_roles(&set, &context)
+        .expect("roles");
+    let ending = format!(". Resource prefix: {}.", "p".repeat(39));
+    // 241 bytes are left for the description, which ends inside a two-byte character,
+    // so the cut keeps 120 whole characters.
+    assert_eq!(roles[0].description, format!("{}{ending}", "é".repeat(120)));
 }
 
 #[test]

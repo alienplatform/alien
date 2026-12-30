@@ -4,6 +4,7 @@ pub mod inputs;
 pub mod join;
 pub mod list;
 pub mod operator;
+pub mod operator_store;
 pub mod register;
 pub mod status;
 pub mod up;

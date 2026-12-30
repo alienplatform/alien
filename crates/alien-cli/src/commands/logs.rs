@@ -31,8 +31,7 @@ const DEFAULT_LOG_SEARCH_FIELDS: &[&str] = &["body.message"];
     alien logs --deployment acme/production --follow
     alien logs --source ai-gateway --status provider-error --provider anthropic
     alien logs --source ai-gateway --model byo/claude-opus-5 --since 24h --json
-    alien logs --source encryption-gateway --status failed --operation decrypt
-    alien logs --source remote-sandbox --since 1h"
+    alien logs --source encryption-gateway --status failed --operation decrypt"
 )]
 pub struct LogsArgs {
     /// Deployment ID, or <deployment-group-name>/<deployment-name>.
@@ -130,7 +129,6 @@ pub enum LogSource {
     Application,
     AiGateway,
     EncryptionGateway,
-    RemoteSandbox,
 }
 
 impl LogSource {
@@ -139,7 +137,6 @@ impl LogSource {
             Self::Application => "application",
             Self::AiGateway => "ai-gateway",
             Self::EncryptionGateway => "encryption-gateway",
-            Self::RemoteSandbox => "sandbox-gateway",
         }
     }
 
@@ -149,14 +146,13 @@ impl LogSource {
             Self::Application => "application",
             Self::AiGateway => "ai-gateway",
             Self::EncryptionGateway => "encryption-gateway",
-            Self::RemoteSandbox => "remote-sandbox",
         }
     }
 
     /// Request logs for these sources live only on the system manager, regardless of which
     /// manager runs the project's deployments.
     fn is_stored_on_system_manager(self) -> bool {
-        matches!(self, Self::AiGateway | Self::RemoteSandbox)
+        matches!(self, Self::AiGateway)
     }
 }
 
@@ -1385,7 +1381,6 @@ mod tests {
         let client = alien_platform_api::Client::new(&server.base_url());
 
         for (source, expected) in [
-            (Some(LogSource::RemoteSandbox), SYSTEM),
             (Some(LogSource::AiGateway), SYSTEM),
             (Some(LogSource::Application), OWN),
             (None, OWN),
@@ -1407,16 +1402,15 @@ mod tests {
 
     #[test]
     fn gateway_sources_refuse_a_manager_or_cloud_they_would_ignore() {
-        for source in ["remote-sandbox", "ai-gateway"] {
-            for extra in [["--manager", "mgr_own"], ["--cloud", "gcp"]] {
-                let args =
-                    LogsArgs::try_parse_from(["logs", "--source", source].into_iter().chain(extra))
-                        .expect("flags parse before semantic validation");
-                let error = validate_args(&args).expect_err("the system manager holds these logs");
-                assert_eq!(error.code, "VALIDATION_ERROR");
-                for expected in [source, "--manager or --cloud"] {
-                    assert!(error.message.contains(expected), "{}", error.message);
-                }
+        for extra in [["--manager", "mgr_own"], ["--cloud", "gcp"]] {
+            let args = LogsArgs::try_parse_from(
+                ["logs", "--source", "ai-gateway"].into_iter().chain(extra),
+            )
+            .expect("flags parse before semantic validation");
+            let error = validate_args(&args).expect_err("the system manager holds these logs");
+            assert_eq!(error.code, "VALIDATION_ERROR");
+            for expected in ["ai-gateway", "--manager or --cloud"] {
+                assert!(error.message.contains(expected), "{}", error.message);
             }
         }
         let args =
@@ -1445,11 +1439,11 @@ mod tests {
             .await;
         let client = alien_platform_api::Client::new(&server.base_url());
 
-        let error = select_logs_manager(&client, "example", None, Some(LogSource::RemoteSandbox))
+        let error = select_logs_manager(&client, "example", None, Some(LogSource::AiGateway))
             .await
             .expect_err("only the system manager holds gateway request logs");
         assert_eq!(error.code, "CONFIGURATION_ERROR");
-        for expected in ["--source remote-sandbox", &server.base_url()] {
+        for expected in ["--source ai-gateway", &server.base_url()] {
             assert!(error.message.contains(expected), "{}", error.message);
         }
     }
@@ -1561,13 +1555,6 @@ mod tests {
         let query = test_query("*", &[], None, true, Some(LogSource::AiGateway)).unwrap();
 
         assert_eq!(query, "attributes.alien\\.log\\.source:\"ai-gateway\"");
-    }
-
-    #[test]
-    fn remote_sandbox_source_reads_the_records_its_gateway_writes() {
-        let query = test_query("*", &[], None, true, Some(LogSource::RemoteSandbox)).unwrap();
-
-        assert_eq!(query, "attributes.alien\\.log\\.source:\"sandbox-gateway\"");
     }
 
     #[test]
@@ -1707,7 +1694,6 @@ mod tests {
             LogSource::Application,
             LogSource::AiGateway,
             LogSource::EncryptionGateway,
-            LogSource::RemoteSandbox,
         ] {
             assert_eq!(
                 deployment_filter_for_source(Some(source), Some("dep_1")),

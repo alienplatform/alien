@@ -341,3 +341,70 @@ the schema, settings, and the statements above are defined once in that file
 (the shared open/init handshake lives in `src/providers/local_store.rs`). Any
 change to the on-disk contract must update both this document and that file
 together (and bump the `meta` format string if incompatible).
+
+## Local storage — `LocalStorage`
+
+Objects are plain files under the bucket directory, one file per key, written
+by object_store's `LocalFileSystem` layout. An object's ETag is
+`<inode>-<mtime µs>-<size>` in hex, as `LocalFileSystem` derives it.
+
+The bucket directory holds one more file at its root, `.alien-write-lock#0`.
+Its name ends in `#<digits>`, which object_store reserves for staging files,
+so listings and the notification watcher skip it. It is created with the
+bucket: by the local platform when it creates the storage, and by every
+`LocalStorage` that opens the directory. Since it exists before any write, no
+key can create a directory in its place. A key whose first segment is the
+lock file's name, or a name the filesystem folds to it, fails its own write;
+every other key is unaffected.
+
+Reads and writes never create the lock file. If it is missing, gets, heads,
+puts, deletes and copies fail, puts before staging anything, until a
+`LocalStorage` opens the directory again. Multipart uploads and local
+presigned PUTs do not check it, so while it is missing one of them can create
+a directory in its place. If one
+recreates it while a write still holds the deleted file, one more writer gets
+in until that write ends. Recreating it also resets the latest stamp to its
+creation time, so ETags may repeat until the clock passes the old one.
+
+Setting the lock file's time needs its owner, so every process that writes a
+bucket runs as the lock file's owner or as root. A process that only reads a
+bucket needs read access to the lock file. On Linux the local platform
+runs containers that share a bucket as the host user, unless that user is
+root.
+
+- **Writes.** A write stages the payload as `<key>#<n>`, takes an exclusive
+  `flock` on the bucket's lock file, checks the condition (`Update` compares
+  the current ETag, `Create` hard-links so an existing key fails), sets the
+  staged file's mtime, then renames or links it into place. `delete`, `copy`
+  and `copy_if_not_exists` take the same lock, so puts, deletes and copies
+  through `LocalStorage` run one at a time. Processes that share the
+  directory on one kernel, including containers that bind-mount it on a
+  Linux host, exclude each other through the lock. Whether `flock` reaches
+  across a VM's file-sharing layer, as between macOS and a Docker Desktop
+  container, depends on that layer.
+- **Reads.** `get`, its ranged forms and `head` take a shared `flock` on the
+  same file while they open the object, and `get` reads the open file after
+  releasing it. A put, delete or copy through `LocalStorage` therefore cannot
+  rename over a key between a read's lookup and its open, so the read finds a
+  key that exists before and after the replace. This matters on a directory
+  shared from another kernel, such as a macOS directory in an OrbStack
+  container, which cannot open a file that a rename replaced after the lookup.
+  It holds for processes the lock excludes: where `flock` does not reach
+  across a VM's file-sharing layer, a writer on the other side is not
+  excluded. A write waits for the reads that hold the lock, and gets no
+  priority over reads that arrive while it waits. Listings, multipart
+  completion and local presigned requests take no lock.
+- **Unique ETags.** The lock file's mtime is the latest mtime stamped on an
+  object in the bucket. A write stamps `max(now, latest + 1µs)` and records
+  it, stepping further on a filesystem that rounds the time down. A `put` or
+  `put_opts` therefore returns an ETag that no earlier `put` or `put_opts`
+  returned for that key, even after a delete, a same-size rewrite or a reused
+  inode. On a filesystem with whole-second times, a burst of writes stamps
+  times ahead of the clock.
+
+`copy` and `copy_if_not_exists` link the source's file, so the destination
+gets the source's ETag, which can be one the destination had before.
+
+Multipart completion and writes made outside `LocalStorage`, such as a local
+presigned PUT, take no lock and keep the mtime the filesystem gives them. A
+conditional update racing one of them can replace it without an error.

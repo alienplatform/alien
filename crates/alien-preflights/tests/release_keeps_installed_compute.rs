@@ -577,3 +577,75 @@ async fn deployment_allocations_survive_stateful_install_and_release_preparation
         );
     }
 }
+
+/// A setup template is prepared once for every deployer, before any of them answers an input or
+/// has anything installed. A worker that a deployer may turn off, on the machine the release
+/// names, does not stop the template.
+#[tokio::test]
+async fn a_setup_template_prepares_a_declared_machine_without_daemon_room() {
+    let spec = |value: &str| ResourceSpec {
+        min: value.to_string(),
+        desired: value.to_string(),
+    };
+    let agent = alien_core::Daemon::new("agent".to_string())
+        .code(alien_core::DaemonCode::Image {
+            image: "agent:1".to_string(),
+        })
+        .cpu(spec("2"))
+        .memory(spec("1Gi"))
+        .cluster("compute".to_string())
+        .permissions("agent".to_string())
+        .build();
+    let mut worker = Container::new("worker".to_string())
+        .code(ContainerCode::Image {
+            image: "worker:1".to_string(),
+        })
+        .cpu(spec("2"))
+        .memory(spec("2Gi"))
+        .permissions("worker".to_string())
+        .build();
+    worker.replicas = Some(1);
+    let mut stack = Stack::new("test-stack".to_string())
+        .permission("agent", alien_core::permissions::PermissionProfile::new())
+        .permission("worker", alien_core::permissions::PermissionProfile::new())
+        .add(
+            ComputeCluster::new("compute".to_string())
+                .capacity_group(alien_core::CapacityGroup {
+                    group_id: "general".to_string(),
+                    instance_type: Some("m7g.xlarge".to_string()),
+                    profile: None,
+                    min_size: 2,
+                    max_size: 2,
+                    scale_policy: None,
+                    nested_virtualization: None,
+                    data_disk_gib_range: None,
+                })
+                .build(),
+            ResourceLifecycle::Frozen,
+        )
+        .add(agent, ResourceLifecycle::Live)
+        .add(worker, ResourceLifecycle::Live)
+        .build();
+    stack.resources.get_mut("worker").unwrap().enabled_when = Some("workerEnabled".into());
+    stack
+        .inputs
+        .push(alien_core::StackInputDefinition::deployer_boolean(
+            "workerEnabled",
+            "Worker",
+            "Run the worker",
+            Some(true),
+        ));
+    let settings = settings_without_failure_domains(&stack);
+    let prepared = PreflightRunner::new()
+        .apply_mutations(
+            stack,
+            &StackState::new(Platform::Aws),
+            &deployment_config(settings),
+        )
+        .await
+        .expect("the template prepares");
+    let machine = cluster(&prepared).capacity_groups[0]
+        .instance_type
+        .as_deref();
+    assert_eq!(machine, Some("m7g.xlarge"));
+}

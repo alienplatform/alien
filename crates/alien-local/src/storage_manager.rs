@@ -3,6 +3,7 @@ use crate::{
     storage_notifications::NotificationServices,
     LocalQueueManager,
 };
+use alien_bindings::providers::storage::LocalStorage;
 use alien_core::{
     bindings::{BindingValue, StorageBinding},
     Storage,
@@ -103,18 +104,19 @@ impl LocalStorageManager {
     ///
     /// # Note
     /// This is idempotent - can be called multiple times (e.g., during reconciliation).
-    /// Uses `create_dir_all` which succeeds even if the directory already exists.
+    /// It succeeds when the directory and its write lock already exist.
     pub async fn create_storage(&self, id: &str) -> Result<PathBuf> {
         let storage_dir = self.state_dir.join("storage").join(id);
 
-        tokio::fs::create_dir_all(&storage_dir)
-            .await
-            .into_alien_error()
-            .context(ErrorData::LocalDirectoryError {
+        // LocalStorage creates the directory with its write lock, before any process or
+        // container that shares the directory writes to it.
+        LocalStorage::new_from_path(&storage_dir.to_string_lossy()).context(
+            ErrorData::LocalDirectoryError {
                 path: storage_dir.display().to_string(),
                 operation: "create".to_string(),
                 reason: "Failed to create storage directory".to_string(),
-            })?;
+            },
+        )?;
 
         info!(
             resource_id = %id,

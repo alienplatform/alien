@@ -1812,7 +1812,7 @@ fn invalid_repository_name() -> Response {
 }
 
 /// OCI `<name>`: components `[a-z0-9]+(?:(?:[._]|__|[-]*)[a-z0-9]+)*` joined by `/`.
-fn is_valid_repository_name(name: &str) -> bool {
+pub(crate) fn is_valid_repository_name(name: &str) -> bool {
     !name.is_empty() && name.split('/').all(is_valid_name_component)
 }
 
@@ -1838,7 +1838,7 @@ fn is_valid_name_component(component: &str) -> bool {
 }
 
 /// OCI tag: `[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`.
-fn is_valid_tag(tag: &str) -> bool {
+pub(crate) fn is_valid_tag(tag: &str) -> bool {
     let bytes = tag.as_bytes();
     bytes.len() <= 128
         && bytes
@@ -1850,7 +1850,7 @@ fn is_valid_tag(tag: &str) -> bool {
 }
 
 /// OCI digest: `[a-z0-9]+(?:[+._-][a-z0-9]+)*:[a-zA-Z0-9=_-]+`.
-fn is_valid_digest(digest: &str) -> bool {
+pub(crate) fn is_valid_digest(digest: &str) -> bool {
     let Some((algorithm, encoded)) = digest.split_once(':') else {
         return false;
     };

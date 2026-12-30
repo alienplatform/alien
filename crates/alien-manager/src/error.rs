@@ -117,6 +117,16 @@ pub enum ErrorData {
     )]
     ImportedDeploymentConflict { reason: String },
 
+    /// A setup registration waits for the deployment's step in progress to settle
+    #[error(
+        code = "IMPORTED_DEPLOYMENT_BUSY",
+        message = "{reason}",
+        retryable = "true",
+        internal = "false",
+        http_status_code = 503
+    )]
+    ImportedDeploymentBusy { reason: String },
+
     /// A conditional write found the deployment changed since it was read
     #[error(
         code = "DEPLOYMENT_CHANGED_CONCURRENTLY",
@@ -425,6 +435,17 @@ pub enum ErrorData {
     )]
     ValueAlreadyExists { scope: String, slot: String },
 
+    /// The deployment runs without some of its stack inputs. Shown on the deployment; it
+    /// names inputs, variables and workloads, never a value.
+    #[error(
+        code = "STACK_INPUTS_NOT_APPLIED",
+        message = "Some stack inputs are not applied to this deployment. {reason}",
+        retryable = "false",
+        internal = "false",
+        http_status_code = 409
+    )]
+    StackInputsNotApplied { reason: String },
+
     /// There is no place to keep values.
     #[error(
         code = "VALUES_UNAVAILABLE",
@@ -612,6 +633,21 @@ pub enum ErrorData {
         http_status_code = 502
     )]
     ValueExportFailed { reason: String },
+
+    /// A deployment's release has an image this manager's registry does not hold.
+    #[error(
+        code = "RELEASE_IMAGE_NOT_IN_REGISTRY",
+        message = "Release '{release_id}' can't run on this manager because the image of '{resource_id}' is not in this manager's registry. Create a new release with `alien release` from alien CLI v3.3.81 or later (`alien upgrade`), which pushes the images to every manager of the project. If it warns that the images did not reach a manager, fix that and release again.",
+        retryable = "false",
+        internal = "false",
+        http_status_code = 409
+    )]
+    ReleaseImageNotInRegistry {
+        /// The release being deployed.
+        release_id: String,
+        /// The resource whose image is missing.
+        resource_id: String,
+    },
 
     /// Internal server error
     #[error(

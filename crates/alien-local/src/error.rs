@@ -39,6 +39,24 @@ pub enum ErrorData {
         reason: String,
     },
 
+    /// The release carries no build of this resource for the host.
+    #[error(
+        code = "LOCAL_HOST_BINARY_MISMATCH",
+        message = "release has no {host} build of {resource_kind} \"{resource_id}\" (image is {image})",
+        retryable = "false",
+        internal = "false"
+    )]
+    HostBinaryMismatch {
+        /// The host's build target, for example `darwin-arm64`
+        host: String,
+        /// `daemon` or `worker`
+        resource_kind: String,
+        /// Resource identifier
+        resource_id: String,
+        /// Platform the extracted entrypoint was built for, for example `linux/arm64`
+        image: String,
+    },
+
     /// Failed to start or manage a local process.
     #[error(
         code = "LOCAL_PROCESS_ERROR",

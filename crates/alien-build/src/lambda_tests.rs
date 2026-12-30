@@ -124,6 +124,7 @@ async fn lambda_rejects_legacy_and_inherited_zstd_before_upload() {
             images.path(),
             &Platform::Aws,
             &format!("{}/tests/unused", server.address()),
+            &unique_image_tag("job"),
             &dockdash::PushOptions {
                 protocol: dockdash::ClientProtocol::Http,
                 ..Default::default()
@@ -187,6 +188,7 @@ async fn aws_worker_publish_selects_arm64_but_containers_keep_both_architectures
             images.path(),
             &Platform::Aws,
             &repository,
+            &unique_image_tag("job"),
             &options,
         )
         .await
@@ -246,6 +248,7 @@ async fn aws_worker_publish_rejects_missing_arm64_before_upload() {
         images.path(),
         &Platform::Aws,
         "localhost:1/unused",
+        &unique_image_tag("job"),
         &dockdash::PushOptions::default(),
     )
     .await
@@ -349,6 +352,7 @@ async fn lambda_publish_acceptance_image() {
         images.path(),
         &Platform::Aws,
         &repository,
+        &unique_image_tag("lambda-acceptance"),
         &options,
     )
     .await
@@ -402,6 +406,7 @@ async fn lambda_docker_publish_acceptance_image() {
         images.path(),
         &Platform::Aws,
         &repository,
+        &unique_image_tag("lambda-acceptance"),
         &options,
     )
     .await

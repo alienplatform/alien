@@ -116,6 +116,16 @@ impl StsClient {
                     if let Some(mapped) =
                         Self::map_sts_error(status, text, operation_name, resource_name)
                     {
+                        // The raw body can name the caller's own principal, so it leaves the
+                        // cause; only the catch-all for an unrecognized code keeps it.
+                        let mut e = e;
+                        if let Some(context) = e
+                            .context
+                            .as_mut()
+                            .and_then(serde_json::Value::as_object_mut)
+                        {
+                            context.remove("http_response_text");
+                        }
                         Err(e.context(mapped))
                     } else {
                         // Couldn't parse STS error, use original error
@@ -150,20 +160,24 @@ impl StsClient {
         };
 
         Some(match error_code.as_str() {
-            // Access & auth
+            // The caller may not act on the resource.
             "AccessDenied"
             | "AccessDeniedException"
             | "UnauthorizedOperation"
             | "InvalidUserID.NotFound"
-            | "AuthFailure"
-            | "SignatureDoesNotMatch"
-            | "TokenRefreshRequired"
             | "NotAuthorized"
-            | "InvalidClientTokenId"
-            | "MissingAuthenticationToken"
             | "OptInRequired" => ErrorData::RemoteAccessDenied {
                 resource_type: "STS Resource".into(),
                 resource_name: resource_name.into(),
+            },
+
+            // STS rejected the caller's own credentials, whatever the resource.
+            "AuthFailure"
+            | "SignatureDoesNotMatch"
+            | "TokenRefreshRequired"
+            | "InvalidClientTokenId"
+            | "MissingAuthenticationToken" => ErrorData::AuthenticationError {
+                message: format!("STS rejected the caller's credentials ({error_code})"),
             },
 
             // Rate limiting / throttling

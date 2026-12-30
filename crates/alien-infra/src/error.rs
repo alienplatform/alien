@@ -64,6 +64,26 @@ pub enum ErrorData {
     )]
     KeyConsumerUnsupportedInDirectSetup { resource_id: String, key_id: String },
 
+    /// A local daemon keeps exiting right after it starts.
+    #[error(
+        code = "DAEMON_CRASH_LOOP",
+        message = "Daemon '{resource_id}' exited {exits} times within {window_secs} seconds of starting. Last exit: {reason}. Last stderr lines: {stderr}",
+        retryable = "false",
+        internal = "false"
+    )]
+    DaemonCrashLoop {
+        /// The daemon's resource ID
+        resource_id: String,
+        /// How many quick exits in a row
+        exits: u32,
+        /// A run shorter than this counts as a quick exit
+        window_secs: u64,
+        /// How the last process ended, for example its exit code
+        reason: String,
+        /// The last lines the process wrote to stderr
+        stderr: String,
+    },
+
     /// Resource configuration validation failed.
     #[error(
         code = "RESOURCE_CONFIG_INVALID",

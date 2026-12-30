@@ -333,6 +333,14 @@ pub trait StackMutation: Send + Sync {
         stack_state: &StackState,
         config: &DeploymentConfig,
     ) -> Result<Stack>;
+
+    /// This mutation for a deployment whose compute is known, when that changes what it does.
+    fn for_deployment<'a>(
+        &self,
+        _deployment: mutations::DeploymentCompute<'a>,
+    ) -> Option<Box<dyn StackMutation + 'a>> {
+        None
+    }
 }
 
 /// Registry of all available checks and mutations
@@ -440,6 +448,7 @@ impl PreflightRegistry {
         // Add build-time-only checks. A rule added here applies to new releases; stacks
         // released before it existed keep deploying and updating.
         registry.add_build_time_check(Box::new(compile_time::StackInputPlatformsCheck));
+        registry.add_build_time_check(Box::new(compile_time::StackInputEnvironmentConflictsCheck));
         registry.add_build_time_check(Box::new(compile_time::UniqueEndpointHostLabelsCheck));
         registry.add_build_time_check(Box::new(
             compile_time::MachinesContainerPublicEndpointsCheck,

@@ -2,7 +2,6 @@ mod built_architectures;
 pub(crate) mod command_output;
 mod commands_receiver;
 pub mod dependencies;
-mod dockerignore;
 pub mod error;
 pub mod gcp_sandbox_image;
 mod image_size;
@@ -19,15 +18,12 @@ mod sandbox_manifest;
 #[cfg(test)]
 mod sandbox_publish_tests;
 pub mod settings;
-mod source_input;
 pub mod toolchain;
 
-pub use source_input::docker_source_input_hash;
-
 use alien_core::{
-    alien_event, bindings::LEGACY_REPOSITORY_PUSH_REFUSAL, AlienEvent, BinaryTarget, Container,
-    ContainerCode, Daemon, DaemonCode, Platform, Sandbox, SandboxCode, Stack, ToolchainConfig,
-    Worker, WorkerCode,
+    alien_event, bindings::LEGACY_REPOSITORY_PUSH_REFUSAL, release_statement::code_image,
+    AlienEvent, BinaryTarget, Container, ContainerCode, Daemon, DaemonCode, Platform, Sandbox,
+    SandboxCode, Stack, ToolchainConfig, Worker, WorkerCode,
 };
 use alien_error::{AlienError, Context, IntoAlienError};
 use alien_preflights::runner::PreflightRunner;
@@ -1507,6 +1503,11 @@ impl ResourcePushTarget {
         }
     }
 
+    /// A tag no other push uses. The resource name is part of the tag, not a path segment.
+    fn unique_tag(&self) -> String {
+        unique_image_tag(self.resource_name())
+    }
+
     fn push_result_updates(&self, image_uri: String) -> Vec<(String, String)> {
         self.resource_ids
             .iter()
@@ -1823,11 +1824,13 @@ pub async fn push_stack_to_destinations(
 
                     let artifact_push_started = Instant::now();
                     let agent_image = gcp_sandbox_image::sandbox_agent_image();
+                    let tag = target.unique_tag();
                     let result = tokio::select! {
                         result = push_target(
                             &target,
                             &platform,
                             &repository,
+                            &tag,
                             &push_opts,
                             &agent_image,
                         ) => result,
@@ -1939,6 +1942,69 @@ pub async fn push_stack_to_destinations(
     Ok(stack)
 }
 
+/// Puts the images `released` names in another registry, under the tags or digests it names them
+/// by, so the release also runs from there. `built` is the stack they were pushed from, with its
+/// local images.
+#[alien_event(AlienEvent::PushingStack {
+    stack: built.id().to_string(),
+    platform: platform.as_str().to_string(),
+    destination: push_settings.destination_label.clone(),
+})]
+pub async fn push_released_images(
+    built: &Stack,
+    released: &Stack,
+    platform: Platform,
+    push_settings: &PushSettings,
+    destinations: ImageDestinations<'_>,
+) -> Result<()> {
+    let options = &push_settings.options;
+    let agent_image = gcp_sandbox_image::sandbox_agent_image();
+    let targets = collect_push_targets(built)?;
+    let pushes = targets.iter().map(|target| async {
+        let released_image = released
+            .resources()
+            .find(|(id, _)| target.resource_ids.contains(id))
+            .and_then(|(_, entry)| code_image(&entry.config))
+            .unwrap_or_default();
+        let repository = destinations.repository_for(target.resource_type, &push_settings.repository);
+        let reference = image_tag_or_digest(released_image).ok_or_else(|| {
+            AlienError::new(ErrorData::InvalidResourceConfig {
+                resource_id: target.resource_name().to_string(),
+                reason: format!("The released image '{released_image}' has no tag or digest"),
+            })
+        })?;
+        let image = format!("{repository}{reference}");
+        // A lookup the registry refuses means pushing again, which is correct, just slower.
+        if matches!(registry::manifest_digest(&image, options).await, Ok(Some(_))) {
+            return Ok(());
+        }
+        if let Some(tag) = reference.strip_prefix(':') {
+            push_target(target, &platform, repository, tag, options, &agent_image).await?;
+            return Ok(());
+        }
+        let tag = target.unique_tag();
+        push_target(target, &platform, repository, &tag, options, &agent_image).await?;
+        match registry::manifest_digest(&image, options).await? {
+            Some(_) => Ok(()),
+            None => Err(AlienError::new(ErrorData::ImagePushFailed {
+                image,
+                reason: "The pushed image has another digest than the released one".to_string(),
+            })),
+        }
+    });
+    futures::future::try_join_all(pushes).await?;
+    Ok(())
+}
+
+/// The `:tag` or `@digest` an image reference ends with. A `:` before the last `/` is a registry
+/// port, not a tag.
+fn image_tag_or_digest(image: &str) -> Option<&str> {
+    let name = image.rfind('/').map_or(0, |slash| slash + 1);
+    image[name..]
+        .find([':', '@'])
+        .map(|separator| &image[name + separator..])
+}
+
 /// Push all OCI tarballs for a resource to the registry
 #[alien_event(AlienEvent::PushingResource {
     resource_name: display_resource_name.to_string(),
@@ -1951,6 +2017,7 @@ async fn push_resource_images(
     images_dir: &Path,
     platform: &Platform,
     repository: &str,
+    tag: &str,
     push_options: &dockdash::PushOptions,
 ) -> Result<String> {
     let push_resource_started = Instant::now();
@@ -1960,11 +2027,7 @@ async fn push_resource_images(
         images_dir.display()
     );
 
-    // Generate unique tag for this push
-    let image_tag = generate_unique_tag();
-    // Resource name is part of the tag, not a path segment
-    let full_tag = format!("{}-{}", resource_name, image_tag);
-    let image_uri = format!("{}:{}", repository, full_tag);
+    let image_uri = format!("{repository}:{tag}");
 
     // Find all OCI tarball files in the directory
     let mut oci_files = Vec::new();
@@ -2044,46 +2107,45 @@ async fn push_resource_images(
     }));
 
     // Lambda Workers and MicroVM sandboxes require one ARM64 image. Local
-    // Workers/Daemons execute host binaries;
-    // other container runtimes can consume Linux multi-architecture indexes.
-    let selected_tarballs =
-        if *platform == Platform::Aws && matches!(resource_type, "worker" | "sandbox") {
-            let target = BinaryTarget::LinuxArm64;
-            let archive = oci_files
-                .iter()
-                .find(|path| oci_tarball_target(path) == Some(target))
-                .ok_or_else(|| {
-                    AlienError::new(ErrorData::InvalidResourceConfig {
-                        resource_id: resource_name.to_string(),
-                        reason: format!(
-                            "AWS {resource_type} resources require a Linux ARM64 OCI archive"
-                        ),
-                    })
-                })?;
-            if resource_type == "worker" {
-                lambda_image::validate(archive, resource_name)?;
-            } else {
-                lambda_image::validate_sandbox(archive, resource_name)?;
-            }
-            vec![(target, archive.clone())]
-        } else if *platform == Platform::Local && matches!(resource_type, "worker" | "daemon") {
-            let host = BinaryTarget::current_os();
-            let archive = oci_files
-                .iter()
-                .find(|path| oci_tarball_target(path) == Some(host))
-                .ok_or_else(|| {
-                    AlienError::new(ErrorData::InvalidResourceConfig {
-                        resource_id: resource_name.to_string(),
-                        reason: format!(
-                            "No OCI archive for local host target '{}'",
-                            host.runtime_platform_id()
-                        ),
-                    })
-                })?;
-            vec![(host, archive.clone())]
+    // Workers/Daemons execute host binaries, so they get every built target (Linux and
+    // macOS) in one index; other container runtimes consume Linux multi-architecture indexes.
+    let selected_tarballs = if *platform == Platform::Aws
+        && matches!(resource_type, "worker" | "sandbox")
+    {
+        let target = BinaryTarget::LinuxArm64;
+        let archive = oci_files
+            .iter()
+            .find(|path| oci_tarball_target(path) == Some(target))
+            .ok_or_else(|| {
+                AlienError::new(ErrorData::InvalidResourceConfig {
+                    resource_id: resource_name.to_string(),
+                    reason: format!(
+                        "AWS {resource_type} resources require a Linux ARM64 OCI archive"
+                    ),
+                })
+            })?;
+        if resource_type == "worker" {
+            lambda_image::validate(archive, resource_name)?;
         } else {
-            select_linux_tarballs(&oci_files)
-        };
+            lambda_image::validate_sandbox(archive, resource_name)?;
+        }
+        vec![(target, archive.clone())]
+    } else if *platform == Platform::Local && matches!(resource_type, "worker" | "daemon") {
+        // One release serves every host it was built for: push each target and let the
+        // operator pick its own platform from the index.
+        let archives = select_all_target_tarballs(&oci_files);
+        if archives.is_empty() {
+            return Err(AlienError::new(ErrorData::InvalidResourceConfig {
+                resource_id: resource_name.to_string(),
+                reason: format!(
+                    "No OCI archive was built for local {resource_type} resource '{resource_name}'"
+                ),
+            }));
+        }
+        archives
+    } else {
+        select_linux_tarballs(&oci_files)
+    };
 
     // No linux image (unusual) — push whatever tarballs are present.
     if selected_tarballs.is_empty() {
@@ -2195,12 +2257,13 @@ async fn push_resource_images(
     Ok(image_uri)
 }
 
-/// Pushes one target's images and returns the reference its resources run. A sandbox runs with
-/// `agent_image` layered onto the pushed base, on every cloud.
+/// Pushes one target's images under `tag` and returns the reference its resources run. A sandbox
+/// runs with `agent_image` layered onto the pushed base, on every cloud.
 async fn push_target(
     target: &ResourcePushTarget,
     platform: &Platform,
     repository: &str,
+    tag: &str,
     push_options: &dockdash::PushOptions,
     agent_image: &str,
 ) -> Result<String> {
@@ -2211,6 +2274,7 @@ async fn push_target(
         &target.local_image_dir,
         platform,
         repository,
+        tag,
         push_options,
     )
     .await?;
@@ -2412,6 +2476,18 @@ fn select_linux_tarballs(oci_files: &[PathBuf]) -> Vec<(BinaryTarget, PathBuf)> 
     out
 }
 
+/// Every built target's tarball (any OS), sorted for deterministic ordering. A Local
+/// Worker or Daemon runs a host binary, so each host the release was built for gets
+/// its own entry in the pushed index.
+fn select_all_target_tarballs(oci_files: &[PathBuf]) -> Vec<(BinaryTarget, PathBuf)> {
+    let mut out: Vec<(BinaryTarget, PathBuf)> = oci_files
+        .iter()
+        .filter_map(|path| oci_tarball_target(path).map(|target| (target, path.clone())))
+        .collect();
+    out.sort_by_key(|(target, _)| target.runtime_platform_id());
+    out
+}
+
 /// `<runtime_platform_id>.oci.tar` → its `BinaryTarget`.
 fn oci_tarball_target(path: &Path) -> Option<BinaryTarget> {
     let name = path.file_name()?.to_str()?;
@@ -2459,6 +2535,10 @@ fn manifest_media_type(bytes: &[u8]) -> Option<String> {
         .get("mediaType")?
         .as_str()
         .map(|s| s.to_string())
+}
+
+fn unique_image_tag(resource_name: &str) -> String {
+    format!("{resource_name}-{}", generate_unique_tag())
 }
 
 fn generate_unique_tag() -> String {
@@ -4446,6 +4526,24 @@ fn pulled_image_error(
     named
 }
 
+/// Whether `docker save --platform` can be used. It was added in Docker Engine 28.0 (API
+/// version 1.48). The CLI's own API version (the one it agreed with the daemon, so it honors
+/// `DOCKER_API_VERSION` and a remote `DOCKER_HOST`) must be new enough, not just the daemon.
+async fn docker_save_supports_platform() -> bool {
+    let output = Command::new("docker")
+        .args(["version", "--format", "{{.Client.APIVersion}}"])
+        .output()
+        .await;
+    let Ok(output) = output else { return false };
+    output.status.success()
+        && api_version_supports_save_platform(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn api_version_supports_save_platform(api_version: &str) -> bool {
+    let mut parts = api_version.trim().split('.').map(|p| p.parse::<u32>());
+    matches!((parts.next(), parts.next()), (Some(Ok(major)), Some(Ok(minor))) if (major, minor) >= (1, 48))
+}
+
 /// Resolve a registry image and export an OCI archive for each target architecture.
 #[alien_event(AlienEvent::BuildingResource {
     resource_name: container_name.to_string(),
@@ -4497,6 +4595,7 @@ async fn pull_and_export_image(
         image_reference.repository()
     );
 
+    let save_supports_platform = docker_save_supports_platform().await;
     for target in targets {
         let image_guard = lock_image_export(&image_key, container_name).await?;
         let arch_str = match target.to_dockdash_arch() {
@@ -4589,13 +4688,20 @@ async fn pull_and_export_image(
 
         info!("Exporting to OCI tarball: {}", output_tarball.display());
 
+        // Export only the platform that was pulled. With the containerd image store a plain
+        // `docker save` exports every platform in the image index and fails when the other
+        // platforms' content was never pulled; `--platform` (Docker Engine 28+) limits it. The
+        // classic image store holds one platform per tag, so a plain save is already exact.
+        let mut save_args = vec!["save".to_string()];
+        if save_supports_platform {
+            save_args.push("--platform".into());
+            save_args.push(platform_str.clone());
+        }
+        save_args.push("-o".into());
+        save_args.push(output_tarball.to_string_lossy().into_owned());
+        save_args.push(export_image.clone());
         let save_output = Command::new("docker")
-            .args(&[
-                "save",
-                "-o",
-                &output_tarball.to_string_lossy(),
-                &export_image,
-            ])
+            .args(&save_args)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()
@@ -5597,6 +5703,129 @@ mod tests {
     }
 
     #[test]
+    fn local_push_selects_every_built_target_sorted() {
+        let files = vec![
+            PathBuf::from("/b/windows-x64.oci.tar"),
+            PathBuf::from("/b/linux-x64.oci.tar"),
+            PathBuf::from("/b/stack.json"),
+            PathBuf::from("/b/darwin-aarch64.oci.tar"),
+        ];
+        let selected = select_all_target_tarballs(&files);
+        assert_eq!(
+            selected.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            vec![
+                BinaryTarget::DarwinArm64,
+                BinaryTarget::LinuxX64,
+                BinaryTarget::WindowsX64
+            ],
+        );
+    }
+
+    /// A local Daemon built for two hosts is pushed as one index holding both, so a Mac and a
+    /// Linux machine can run the same release. Runs against an in-process registry.
+    #[tokio::test]
+    async fn two_target_local_push_creates_an_index_with_both_platforms() {
+        use dockdash::{Arch, Image, Layer};
+
+        // The same registry the manager embeds for Local deployments (with a storage root).
+        let registry_dir = tempfile::tempdir().unwrap();
+        let registry = container_registry::ContainerRegistry::builder()
+            .storage(registry_dir.path())
+            .build_for_testing()
+            .run_in_background();
+        let host = format!("localhost:{}", registry.bound_addr().port());
+        let build_dir = tempfile::tempdir().unwrap();
+        for (file, os, arch) in [
+            ("linux-x64.oci.tar", "linux", Arch::Amd64),
+            ("darwin-aarch64.oci.tar", "darwin", Arch::ARM64),
+        ] {
+            let layer = Layer::builder()
+                .unwrap()
+                .data_with_owner(
+                    "/app/agent",
+                    format!("{os}-{arch:?}").as_bytes(),
+                    0o755,
+                    0,
+                    0,
+                )
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            Image::builder()
+                .platform(os, &arch)
+                .entrypoint(vec!["/app/agent".to_string()])
+                .layer(layer)
+                .output_to(build_dir.path().join(file))
+                .build()
+                .await
+                .expect("image builds");
+        }
+
+        let daemon = Daemon::new("agent".to_string())
+            .code(DaemonCode::Image {
+                image: build_dir.path().to_string_lossy().into_owned(),
+            })
+            .permissions("default".to_string())
+            .build();
+        let stack = Stack::new("local-two-targets".to_string())
+            .add(daemon, alien_core::ResourceLifecycle::Live)
+            .build();
+        let push_settings = PushSettings {
+            repository: format!("{host}/alien/local-index-test"),
+            destination_label: None,
+            options: dockdash::test_utils::test_push_options(),
+        };
+
+        let pushed = push_stack(stack, Platform::Local, &push_settings)
+            .await
+            .expect("push should succeed");
+        let image_uri = pushed
+            .resources()
+            .filter_map(|(_, entry)| entry.config.downcast_ref::<Daemon>())
+            .find_map(|d| match &d.code {
+                DaemonCode::Image { image } => Some(image.clone()),
+                _ => None,
+            })
+            .expect("daemon carries a pushed image URI");
+
+        let client = OciClient::new(OciClientConfig {
+            protocol: dockdash::ClientProtocol::Http,
+            ..Default::default()
+        });
+        let reference = Reference::try_from(image_uri.as_str()).unwrap();
+        let (bytes, _) = client
+            .pull_manifest_raw(
+                &reference,
+                &dockdash::RegistryAuth::Anonymous,
+                &[
+                    OCI_IMAGE_INDEX_MEDIA_TYPE,
+                    "application/vnd.docker.distribution.manifest.list.v2+json",
+                ],
+            )
+            .await
+            .expect("the pushed tag is an index");
+        let index: OciImageIndex = serde_json::from_slice(&bytes).expect("an image index");
+        let mut platforms: Vec<(String, String)> = index
+            .manifests
+            .iter()
+            .filter_map(|m| {
+                m.platform
+                    .as_ref()
+                    .map(|p| (p.os.clone(), p.architecture.clone()))
+            })
+            .collect();
+        platforms.sort();
+        assert_eq!(
+            platforms,
+            vec![
+                ("darwin".to_string(), "arm64".to_string()),
+                ("linux".to_string(), "amd64".to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn assemble_image_index_sets_oci_index_shape() {
         let entry = image_index_entry(
             BinaryTarget::LinuxArm64,
@@ -5804,6 +6033,64 @@ mod tests {
             Ok(_) => panic!("source daemon must be rejected"),
         };
         assert!(error.to_string().contains("Run 'alien build' first"));
+    }
+
+    #[test]
+    fn docker_save_platform_needs_api_1_48() {
+        assert!(!api_version_supports_save_platform("1.47"));
+        assert!(api_version_supports_save_platform("1.48\n"));
+        assert!(api_version_supports_save_platform("1.55"));
+        assert!(api_version_supports_save_platform("2.0"));
+        assert!(!api_version_supports_save_platform(""));
+    }
+
+    /// Exporting a target that differs from the host must save only the pulled platform; with
+    /// the containerd image store a plain `docker save` also wants the host platform's content.
+    /// This only reproduces the failure on the containerd image store (and passes on the
+    /// classic store, where a tag holds one platform).
+    #[tokio::test]
+    async fn pull_and_export_of_a_non_host_platform_saves_only_that_platform() {
+        if !docker_available() {
+            eprintln!("Skipping: docker not available");
+            return;
+        }
+        let (target, tarball) = if cfg!(target_arch = "aarch64") {
+            (BinaryTarget::LinuxX64, "linux-x64.oci.tar")
+        } else {
+            (BinaryTarget::LinuxArm64, "linux-aarch64.oci.tar")
+        };
+        // Start from a clean store so only the requested platform is pulled.
+        let rm = Command::new("docker")
+            .args(["image", "rm", "-f", "alpine:3.20"])
+            .output()
+            .unwrap();
+        assert!(
+            rm.status.success() || String::from_utf8_lossy(&rm.stderr).contains("No such image"),
+            "failed to remove cached image: {}",
+            String::from_utf8_lossy(&rm.stderr)
+        );
+        let build_dir = tempdir().unwrap();
+        let settings = BuildSettings {
+            output_directory: build_dir.path().to_str().unwrap().to_string(),
+            platform: PlatformBuildSettings::Test {},
+            targets: Some(vec![target]),
+            cache_url: None,
+            override_base_image: None,
+            debug_mode: false,
+            rebuild: false,
+            pull_base_images: false,
+            require_pinned_base_images: false,
+        };
+        let dir = pull_and_export_image(
+            "alpine:3.20",
+            "test-cross-platform",
+            toolchain::WorkloadKind::Container,
+            &settings,
+            build_dir.path(),
+        )
+        .await
+        .expect("exporting a non-host platform must succeed");
+        assert!(PathBuf::from(dir).join(tarball).exists());
     }
 
     #[tokio::test]
@@ -8400,8 +8687,15 @@ mod sandbox_push_tests {
         let repository = format!("{host}/proj/sandbox");
 
         for platform in [Platform::Gcp, Platform::Azure] {
-            let image = push_target(&targets[0], &platform, &repository, &options, &agent_image)
-                .await
+            let image = push_target(
+                &targets[0],
+                &platform,
+                &repository,
+                &targets[0].unique_tag(),
+                &options,
+                &agent_image,
+            )
+            .await
                 .expect("the sandbox pushes");
             if platform == Platform::Gcp {
                 // GCP pins the released image to its digest.
@@ -8446,6 +8740,7 @@ mod sandbox_push_tests {
             &targets[0],
             &Platform::Gcp,
             &repository,
+            &targets[0].unique_tag(),
             &options,
             &elsewhere,
         )
@@ -8461,6 +8756,82 @@ mod sandbox_push_tests {
             Some(elsewhere.as_str()),
             "the failed pull is the agent's: {error}"
         );
+    }
+
+    /// A release names an AWS sandbox by digest, so another registry can serve it only if pushing
+    /// it there again gives the same digest.
+    #[tokio::test]
+    async fn an_aws_sandbox_pushed_to_another_repository_keeps_its_digest() {
+        let (_registry, host) = dockdash::test_utils::setup_local_registry()
+            .await
+            .expect("local registry");
+        let options = dockdash::PushOptions {
+            auth: dockdash::RegistryAuth::Anonymous,
+            protocol: dockdash::ClientProtocol::Http,
+            ..Default::default()
+        };
+        let image_with = |path: &'static str| async move {
+            let layer = DockDashLayer::builder()
+                .and_then(|layer| {
+                    layer
+                        .compression(dockdash::LayerCompression::Gzip)
+                        .data(path, b"#!/bin/sh\n", Some(0o755))
+                })
+                .expect("layer");
+            DockDashImage::builder()
+                .platform("linux", &dockdash::Arch::ARM64)
+                .layer(layer.build().await.expect("layer builds"))
+                .build()
+                .await
+                .expect("image builds")
+                .0
+        };
+        let agent_image = format!("{host}/alien/agent:test");
+        image_with(alien_core::sandbox_image::AGENT_PATH)
+            .await
+            .push(&agent_image, &options)
+            .await
+            .expect("the stand-in agent pushes");
+        let base = image_with("/marker").await;
+        let built = tempfile::tempdir().expect("temp dir");
+        std::fs::copy(base.path(), built.path().join("linux-aarch64.oci.tar")).expect("tarball");
+        let stack = Stack::new("sandboxes".to_string())
+            .add(
+                sandbox("box", &built.path().to_string_lossy()),
+                ResourceLifecycle::Frozen,
+            )
+            .build();
+        let targets = collect_push_targets(&stack).expect("collects");
+        let mut digests = Vec::new();
+        for repository in ["first/sandbox", "second/sandbox"] {
+            // File times have whole seconds: let one pass, so a stored time would show.
+            sleep(Duration::from_millis(1100)).await;
+            let image = push_target(
+                &targets[0],
+                &Platform::Aws,
+                &format!("{host}/{repository}"),
+                &targets[0].unique_tag(),
+                &options,
+                &agent_image,
+            )
+            .await
+            .expect("the sandbox pushes");
+            let (pushed_to, digest) = image.split_once('@').expect("a digest");
+            assert_eq!(pushed_to, format!("{host}/{repository}"));
+            digests.push(digest.to_string());
+        }
+        assert_eq!(digests[0], digests[1]);
+    }
+
+    #[test]
+    fn image_references_end_in_a_tag_or_digest() {
+        for (image, expected) in [
+            ("localhost:5000/artifacts-prj_a:web-1", Some(":web-1")),
+            ("manager.test/artifacts-prj_a@sha256:ab", Some("@sha256:ab")),
+            ("localhost:5000/artifacts-prj_a", None),
+        ] {
+            assert_eq!(image_tag_or_digest(image), expected, "{image}");
+        }
     }
 
     /// A built Kubernetes sandbox is released with the agent layered on, and the image ends as the
@@ -8508,6 +8879,7 @@ mod sandbox_push_tests {
             &targets[0],
             &Platform::Kubernetes,
             &format!("{host}/proj/sandbox"),
+            &targets[0].unique_tag(),
             &options,
             &agent_image,
         )

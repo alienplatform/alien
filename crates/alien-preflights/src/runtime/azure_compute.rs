@@ -415,8 +415,13 @@ impl MachineRoom for PoolQuotaLedger<'_> {
         if !asked.contains(&(spec.series, machines)) {
             asked.push((spec.series, machines));
         }
+        // A pool asks again when it needs a bigger machine, and the last answer is the one it
+        // launches with.
+        let mut placed = self.placed.borrow_mut();
         if fits {
-            self.placed.borrow_mut().insert(pool_id.to_string());
+            placed.insert(pool_id.to_string());
+        } else {
+            placed.remove(pool_id);
         }
         fits
     }
@@ -1206,6 +1211,23 @@ mod tests {
         assert_eq!(
             without,
             vec![("b".to_string(), vec![("Dsv5", 2), ("Dsv6", 2)])]
+        );
+    }
+
+    /// A pool asks again for a bigger machine when its daemons do not fit on the first one.
+    /// Quota for the first machine does not launch the one it ends up with.
+    #[test]
+    fn a_pool_without_quota_for_the_bigger_machine_it_asks_again_for_is_reported() {
+        let room = room_with(0, 4, 4);
+        let state = StackState::new(Platform::Azure);
+        let ledger = PoolQuotaLedger::new(&room, &state);
+        assert!(!ledger.has_room("general", spec("Standard_D2s_v5"), 2));
+        assert!(ledger.has_room("general", spec("Standard_D2s_v6"), 2));
+        assert!(!ledger.has_room("general", spec("Standard_D4s_v5"), 2));
+        assert!(!ledger.has_room("general", spec("Standard_D4s_v6"), 2));
+        assert_eq!(
+            ledger.without_room(),
+            [("general".to_string(), vec![("Dsv5", 2), ("Dsv6", 2)])]
         );
     }
 

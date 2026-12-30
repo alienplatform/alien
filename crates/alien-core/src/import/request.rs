@@ -11,9 +11,13 @@ pub const CURRENT_SETUP_IMPORT_FORMAT_VERSION: u32 = 1;
 /// Managed Aurora credentials require readers that understand the JSON secret binding.
 pub const MANAGED_POSTGRES_SETUP_IMPORT_FORMAT_VERSION: u32 = 3;
 
+/// The secrets vault carries the role that reads host daemons' secrets. A manager that
+/// cannot read it refuses the package, and asks to be upgraded, rather than lose the role.
+pub const DAEMON_SECRETS_READER_SETUP_IMPORT_FORMAT_VERSION: u32 = 4;
+
 /// Latest setup payload this binary can read. GCP federation packages require v2.
 pub const MAX_SUPPORTED_SETUP_IMPORT_FORMAT_VERSION: u32 =
-    MANAGED_POSTGRES_SETUP_IMPORT_FORMAT_VERSION;
+    DAEMON_SECRETS_READER_SETUP_IMPORT_FORMAT_VERSION;
 
 pub fn setup_import_format_version_for_platform(platform: Platform) -> u32 {
     if platform == Platform::Gcp {

@@ -302,9 +302,11 @@ impl BinaryTarget {
     /// Containers always run Linux (even on macOS via Docker's Linux VM),
     /// so we map the host architecture to the corresponding Linux target.
     pub fn linux_container_target() -> Self {
-        match Self::current_os() {
-            Self::DarwinArm64 | Self::LinuxArm64 => Self::LinuxArm64,
-            Self::LinuxX64 | Self::WindowsX64 => Self::LinuxX64,
+        match BuildHost::current() {
+            BuildHost::DarwinArm64 | BuildHost::LinuxArm64 | BuildHost::WindowsArm64 => {
+                Self::LinuxArm64
+            }
+            _ => Self::LinuxX64,
         }
     }
 
@@ -321,20 +323,33 @@ impl BinaryTarget {
             crate::Platform::Azure => vec![Self::LinuxX64],
             crate::Platform::Kubernetes => Self::LINUX.to_vec(),
             crate::Platform::Machines => Self::LINUX.to_vec(),
-            crate::Platform::Local => vec![Self::current_os()],
+            // Empty on a host without a build target (Intel macOS): no panic.
+            crate::Platform::Local => Self::try_current_os().into_iter().collect(),
             crate::Platform::Test => vec![Self::LinuxX64],
         }
     }
 
-    /// Detect the current OS target
-    pub fn current_os() -> Self {
+    /// Detect the current OS target, or say that this host has none (Intel macOS,
+    /// Windows on ARM and other machines have no Alien build target).
+    pub fn try_current_os() -> Result<Self, String> {
         match BuildHost::current() {
-            BuildHost::WindowsX64 => Self::WindowsX64,
-            BuildHost::LinuxX64 => Self::LinuxX64,
-            BuildHost::LinuxArm64 => Self::LinuxArm64,
-            BuildHost::DarwinArm64 => Self::DarwinArm64,
-            host => panic!("unsupported Alien host: {}", host.id()),
+            BuildHost::WindowsX64 => Ok(Self::WindowsX64),
+            BuildHost::LinuxX64 => Ok(Self::LinuxX64),
+            BuildHost::LinuxArm64 => Ok(Self::LinuxArm64),
+            BuildHost::DarwinArm64 => Ok(Self::DarwinArm64),
+            host => Err(format!(
+                "unsupported host {}/{}: Alien supports Linux x64/arm64, macOS on Apple Silicon and Windows x64 ({})",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                host.id()
+            )),
         }
+    }
+
+    /// Detect the current OS target. Only for build tooling that has already
+    /// checked the host; runtime code uses [`Self::try_current_os`].
+    pub fn current_os() -> Self {
+        Self::try_current_os().unwrap_or_else(|message| panic!("{message}"))
     }
 }
 

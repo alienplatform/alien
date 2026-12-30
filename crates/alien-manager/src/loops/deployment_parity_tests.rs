@@ -136,23 +136,28 @@ fn without_random_hex(text: &str) -> String {
     out
 }
 
-/// Runs the stack through the loop of a manager that `extend` sets up, until the deployment
-/// runs, and returns what the store holds of it.
-async fn run(extend: impl FnOnce(DeploymentLoop) -> DeploymentLoop) -> Value {
+/// A manager with its state in `temp`, set up further by `extend`.
+pub(super) async fn test_manager(
+    temp: &std::path::Path,
+    extend: impl FnOnce(DeploymentLoop) -> DeploymentLoop,
+) -> (
+    Arc<SqliteDatabase>,
+    Arc<SqliteDeploymentStore>,
+    DeploymentLoop,
+) {
     // The secrets digest key the manager builder installs.
     alien_deployment::set_ephemeral_secrets_digest_key();
-    let temp = tempfile::tempdir().unwrap();
     let db = Arc::new(
-        SqliteDatabase::new(temp.path().join("manager.db").to_str().unwrap())
+        SqliteDatabase::new(temp.join("manager.db").to_str().unwrap())
             .await
             .unwrap(),
     );
     let store = Arc::new(SqliteDeploymentStore::new(db.clone()));
     let bindings = Arc::new(ServerBindings {
         local_queues: Arc::new(alien_local::LocalQueueService::default()),
-        kv: Arc::new(LocalKv::new(temp.path().join("kv")).await.unwrap()),
+        kv: Arc::new(LocalKv::new(temp.join("kv")).await.unwrap()),
         command_storage: Arc::new(
-            LocalStorage::new(temp.path().join("storage").to_string_lossy().to_string()).unwrap(),
+            LocalStorage::new(temp.join("storage").to_string_lossy().to_string()).unwrap(),
         ),
         command_dispatcher: Arc::new(NullCommandDispatcher),
         command_registry: Arc::new(InMemoryCommandRegistry::default()),
@@ -171,6 +176,14 @@ async fn run(extend: impl FnOnce(DeploymentLoop) -> DeploymentLoop) -> Value {
         bindings,
         None,
     ));
+    (db, store, deployment_loop)
+}
+
+/// Runs the stack through the loop of a manager that `extend` sets up, until the deployment
+/// runs, and returns what the store holds of it.
+async fn run(extend: impl FnOnce(DeploymentLoop) -> DeploymentLoop) -> Value {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, store, deployment_loop) = test_manager(temp.path(), extend).await;
     let caller = Subject::system();
     let id = store
         .create_deployment(

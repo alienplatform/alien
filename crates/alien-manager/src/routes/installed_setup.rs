@@ -17,7 +17,8 @@ use alien_error::{AlienError, Context};
 use tracing::{info, warn};
 
 use super::stack::{
-    can_reconcile_after_import, prepare_setup_stack, resolve_stack, PrepareSetupStack,
+    can_reconcile_after_import, drop_sizes_of_removed_containers, prepare_setup_stack,
+    resolve_stack, PrepareSetupStack,
 };
 use super::sync::HelmRelease;
 use super::AppState;
@@ -495,6 +496,9 @@ async fn prepare_target(
         settings.compute.as_mut(),
         deployment.platform,
     );
+    if let Some(compute) = settings.compute.as_mut() {
+        drop_sizes_of_removed_containers(compute, &stripped);
+    }
     let prepared = prepare_setup_stack(
         stripped,
         &PrepareSetupStack {
@@ -511,6 +515,8 @@ async fn prepare_target(
                 alien_preflights::mutations::remote_stack_management::management_identity_installed(
                     &stack_state,
                 ),
+            deployment: None,
+            predates_daemon_secrets_reader: false,
         },
         &settings,
     )
@@ -643,13 +649,13 @@ async fn write(
     // report would match it and clear the refusal while the chart still differs.
     let chart_accepted = runtime_metadata.setup_report_refusal.is_none();
     let setup_lane = if deployment.setup_target.is_some() {
-        Some(SetupLane {
+        // A write that issues no authorization records metadata, not a new
+        // setup target. Resending the stored fingerprint would be checked
+        // against the waiting release and rejected once that release differs,
+        // so the stored lane is kept by leaving it out.
+        schedule_reconciliation.then(|| SetupLane {
             target: deployment.setup_target.clone().unwrap_or_default(),
-            fingerprint: if schedule_reconciliation {
-                report.setup_fingerprint.clone()
-            } else {
-                deployment.setup_fingerprint.clone().unwrap_or_default()
-            },
+            fingerprint: report.setup_fingerprint.clone(),
             fingerprint_version: deployment.setup_fingerprint_version.unwrap_or_default(),
         })
     } else if schedule_reconciliation || chart_accepted {
@@ -827,21 +833,47 @@ pub(super) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_gcp_deployment_installed_with_the_quota_api_keeps_it_in_the_target() {
-        let source = baseline();
-        let release = crate::traits::ReleaseRecord {
+    fn release_record(stack: Stack) -> crate::traits::ReleaseRecord {
+        crate::traits::ReleaseRecord {
             id: "rel_2".to_string(),
             workspace_id: "workspace".to_string(),
             project_id: "project".to_string(),
-            stacks: std::collections::HashMap::from([(Platform::Kubernetes, source.clone())]),
+            stacks: std::collections::HashMap::from([(Platform::Kubernetes, stack)]),
             signed_stacks: Default::default(),
             setup_templates: Default::default(),
             git_commit_sha: None,
             git_commit_ref: None,
             git_commit_message: None,
             created_at: Utc::now(),
-        };
+        }
+    }
+
+    /// A size stays saved after a release removes its container; the chart still installs.
+    #[tokio::test]
+    async fn a_saved_size_of_a_container_the_release_removed_does_not_refuse_the_target() {
+        let mut settings = alien_core::StackSettings::default();
+        settings.compute.get_or_insert_default().containers.insert(
+            "retired".to_string(),
+            alien_core::ContainerResourceSelection {
+                memory: Some("2Gi".to_string()),
+                ..Default::default()
+            },
+        );
+        let target = prepare_target(
+            &release_record(baseline()),
+            &deployment(baseline()),
+            &settings,
+            &StackState::new(Platform::Kubernetes),
+        )
+        .await
+        .expect("the target prepares");
+        assert!(target.resources.contains_key("execution-sa"));
+    }
+
+    #[tokio::test]
+    async fn a_gcp_deployment_installed_with_the_quota_api_keeps_it_in_the_target() {
+        let source = baseline();
+        let release = release_record(source.clone());
         let mut record = deployment(source.clone());
         record.base_platform = Some(Platform::Gcp);
         let settings = alien_core::StackSettings::default();
@@ -1583,6 +1615,28 @@ pub(super) mod tests {
             .expect("the verdict is recorded");
         assert_eq!(required.release_id, f.waiting_release);
         assert!(required.reason.contains("archive"), "{}", required.reason);
+    }
+
+    /// A write that issues no authorization must not resend the stored lane:
+    /// the stored fingerprint belongs to the installed release, and a store
+    /// that checks a sent lane against the waiting release would refuse it
+    /// on every sync. The write leaves the lane out, which keeps it.
+    #[tokio::test]
+    async fn a_write_without_an_authorization_keeps_the_stored_lane() {
+        let mut f = waiting_fixture().await;
+        f.record.setup_target = Some("helm".to_string());
+        f.record.setup_fingerprint = Some("fp_installed".to_string());
+        f.record.setup_fingerprint_version = Some(1);
+        let mut stale = report(&f.installed_release);
+        stale.release_name = None;
+        handle_installed_setup(&f.state, &f.subject, &f.record, &stale).await;
+
+        assert_eq!(f.written.lock().expect("log").len(), 1);
+        assert_eq!(
+            f.stored_setup.lock().expect("log")[0],
+            None,
+            "the stored lane is kept by sending none"
+        );
     }
 
     /// After `helm rollback` to a chart with another setup, nothing waits: the

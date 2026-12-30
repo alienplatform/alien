@@ -10,6 +10,7 @@ import * as z from "zod";
  */
 export const AwsVaultImportDataSchema = z.object({
     "accountId": z.string().describe("AWS account ID that owns the Parameter Store namespace."),
+"daemonSecretsRoleArn": z.string().describe("Role the machine agent reads host daemons' secrets with, when setup created one.").nullish(),
 "parameterPrefix": z.string().describe("Prefix used for SecureString parameters in this vault."),
 "region": z.string().describe("AWS region containing the Parameter Store namespace.")
     }).describe("AWS Vault ImportData.")

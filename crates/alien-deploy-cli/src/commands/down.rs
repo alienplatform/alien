@@ -404,7 +404,7 @@ async fn down_command_with(
 
             if let Some(local) = tracked_local.as_ref().filter(|local| local.service_managed) {
                 output::info("Stopping local operator service before cleanup...");
-                super::operator::stop_service_if_running().context(
+                super::operator::stop_service_if_running(&local.data_dir).context(
                     ErrorData::OperatorServiceError {
                         message: format!(
                             "Failed to stop local operator service before cleanup for data directory '{}'",
@@ -435,7 +435,7 @@ async fn down_command_with(
 
     if let Some(local) = tracked_local.as_ref().filter(|local| local.service_managed) {
         output::info("Uninstalling local operator service...");
-        super::operator::uninstall_service_if_installed().context(
+        super::operator::uninstall_service_if_installed(&local.data_dir).context(
             ErrorData::OperatorServiceError {
                 message: format!(
                 "Failed to uninstall local operator service after cleanup for data directory '{}'",

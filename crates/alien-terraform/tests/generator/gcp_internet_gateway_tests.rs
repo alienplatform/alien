@@ -15,9 +15,6 @@ async fn module_body(egress: SandboxEgress) -> Body {
 
 /// The rendered module, parsed, and the egress gateway's image.
 async fn module(egress: SandboxEgress) -> (Body, String) {
-    // The render runs the template preflights, which refuse Google Cloud `internet` until the
-    // switch flips; these tests check the module the flipped release renders.
-    let _on = alien_core::gcp_sandbox_gateway::enable_internet_egress_for_test();
     let sandbox = Sandbox::new("agents".to_string())
         .code(SandboxCode::Image {
             image: "us-central1-docker.pkg.dev/p/r/agents:1".to_string(),
@@ -315,11 +312,10 @@ async fn a_live_none_sandbox_module_snapshot() {
     .await;
 }
 
-/// The module the flipped release renders for a Live `internet` sandbox: the gateway wiring and
+/// The module this release renders for a Live `internet` sandbox: the gateway wiring and
 /// the private endpoint grant beside `sandbox/provision`.
 #[tokio::test]
 async fn a_live_internet_sandbox_module_snapshot() {
-    let _on = alien_core::gcp_sandbox_gateway::enable_internet_egress_for_test();
     snapshot_stack(
         SandboxEgress::Internet,
         ResourceLifecycle::Live,

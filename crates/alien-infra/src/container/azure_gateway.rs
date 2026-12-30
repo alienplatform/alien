@@ -425,3 +425,124 @@ mod tests {
         assert!(controller.get_binding_params().unwrap().is_none());
     }
 }
+
+#[cfg(all(test, feature = "gcp", feature = "azure"))]
+mod override_tests {
+    use super::AzureSandboxGatewayDeclarationController;
+    use crate::core::state_utils::StackResourceStateExt;
+    use crate::core::{DefaultControllerFactory, ResourceRegistry};
+    use crate::StackExecutor;
+    use alien_core::{
+        sandbox_egress::SANDBOX_EGRESS_GATEWAY_ID, ClientConfig, Container, ContainerCode,
+        DeploymentConfig, EnvironmentVariablesSnapshot, ExternalBindings, Platform,
+        ResourceLifecycle, ResourceSpec, ResourceStatus, Sandbox, SandboxCode, SandboxEgress,
+        SandboxLifecyclePolicy, Stack, StackSettings, StackState,
+    };
+    use alien_azure_clients::AzureClientConfigExt;
+    use alien_gcp_clients::GcpClientConfigExt;
+    use std::sync::Arc;
+
+    /// An internet sandbox and the gateway Container preparation declares for it.
+    fn stack() -> Stack {
+        let gateway = Container::new(SANDBOX_EGRESS_GATEWAY_ID.into())
+            .code(ContainerCode::Image {
+                image: "example.invalid/gateway@sha256:0".into(),
+            })
+            .cpu(ResourceSpec {
+                min: "0.25".into(),
+                desired: "0.25".into(),
+            })
+            .memory(ResourceSpec {
+                min: "512Mi".into(),
+                desired: "512Mi".into(),
+            })
+            .port(3128)
+            .port(3129)
+            .permissions(SANDBOX_EGRESS_GATEWAY_ID.into())
+            .build();
+        let sandbox = Sandbox::new("agents".to_string())
+            .code(SandboxCode::Image {
+                image: "example.invalid/agents:1".to_string(),
+                bundled_from: None,
+            })
+            .egress(SandboxEgress::Internet)
+            .lifecycle(SandboxLifecyclePolicy::default())
+            .build();
+        Stack::new("gw".to_string())
+            .add(gateway, ResourceLifecycle::Live)
+            .add(sandbox, ResourceLifecycle::Frozen)
+            .build()
+    }
+
+    fn config() -> DeploymentConfig {
+        DeploymentConfig::builder()
+            .stack_settings(StackSettings::default())
+            .environment_variables(EnvironmentVariablesSnapshot {
+                variables: vec![],
+                hash: String::new(),
+                created_at: String::new(),
+            })
+            .external_bindings(ExternalBindings::default())
+            .allow_frozen_changes(false)
+            .build()
+    }
+
+    /// Runs the stack on `platform` in a process that also registers another Container
+    /// controller for it, as a platform extension does (the registry is keyed by resource type
+    /// and platform, so the later registration replaces the declaration).
+    async fn run_with_another_container_controller(
+        platform: Platform,
+        client_config: ClientConfig,
+    ) -> alien_core::StackResourceState {
+        let mut registry = ResourceRegistry::with_built_ins();
+        registry.register_controller_factory(
+            Container::RESOURCE_TYPE,
+            platform,
+            Box::new(DefaultControllerFactory::<crate::kv::GcpKvController>::new()),
+        );
+        let stack = stack();
+        let config = config();
+        let executor = StackExecutor::builder(&stack, client_config)
+            .deployment_config(&config)
+            .lifecycle_filter(vec![ResourceLifecycle::Live])
+            .resource_registry(Arc::new(registry))
+            .build()
+            .expect("a Container has a controller");
+
+        let mut state = StackState::new(platform);
+        for _ in 0..4 {
+            state = executor.step(state).await.unwrap().next_state;
+        }
+        state.resources[SANDBOX_EGRESS_GATEWAY_ID].clone()
+    }
+
+    /// Setup created the gateway VMs, so the gateway must run as its declaration: a Container
+    /// controller would deploy a second gateway without the deployment's secrets.
+    #[tokio::test]
+    async fn the_gateway_stays_a_declaration_when_another_gcp_container_controller_is_registered()
+    {
+        let gateway = run_with_another_container_controller(
+            Platform::Gcp,
+            ClientConfig::Gcp(Box::new(alien_gcp_clients::GcpClientConfig::mock())),
+        )
+        .await;
+        assert_eq!(gateway.status, ResourceStatus::Running);
+        assert!(gateway
+            .get_internal_controller_typed::<AzureSandboxGatewayDeclarationController>()
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_gateway_stays_a_declaration_when_another_azure_container_controller_is_registered(
+    ) {
+        let gateway = run_with_another_container_controller(
+            Platform::Azure,
+            ClientConfig::Azure(Box::new(alien_azure_clients::AzureClientConfig::mock())),
+        )
+        .await;
+        assert_eq!(gateway.status, ResourceStatus::Running);
+        assert!(gateway
+            .get_internal_controller_typed::<AzureSandboxGatewayDeclarationController>()
+            .is_ok());
+    }
+}

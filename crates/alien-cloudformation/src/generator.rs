@@ -1,9 +1,12 @@
 use crate::{
     dependencies::validate_acyclic,
     emitters::{
-        aws::helpers::{
-            list_parameter_value, CONDITION_HAS_MANAGEMENT_EXTERNAL_ID,
-            PARAM_MANAGEMENT_EXTERNAL_ID,
+        aws::{
+            helpers::{
+                list_parameter_value, CONDITION_HAS_MANAGEMENT_EXTERNAL_ID,
+                PARAM_MANAGEMENT_EXTERNAL_ID,
+            },
+            machine_availability_zones,
         },
         enabled,
     },
@@ -378,8 +381,8 @@ pub fn generate_cloudformation_template_with_profile(
             }
         }
     }
-    // CloudFormation packages always register push deployments.
-    stack_settings.deployment_model = DeploymentModel::Push;
+    // A Kubernetes cluster is reconciled by its in-cluster operator (pull); cloud stacks are push.
+    stack_settings.deployment_model = deployment_model_for(options.target);
     if stack_settings.network.is_none() {
         stack_settings.network = Network::preflight_settings(stack).or_else(|| {
             // The existing-VPC emitter reads the VPC from parameters, and those are declared from
@@ -828,9 +831,16 @@ pub fn generate_cloudformation_template_with_profile(
         deployer_secrets_vault_binding.as_ref(),
     )?;
 
+    let setup_import_format_version =
+        if alien_core::setup_has_daemon_secrets_reader(stack, options.target.is_kubernetes()) {
+            alien_core::import::DAEMON_SECRETS_READER_SETUP_IMPORT_FORMAT_VERSION
+        } else {
+            CURRENT_SETUP_IMPORT_FORMAT_VERSION
+        };
     if let Some(service_token) = options.registration.service_token(&mut template)? {
         add_custom_resource(
             &mut template,
+            setup_import_format_version,
             service_token.clone(),
             management_config.clone(),
             stack_settings.clone(),
@@ -855,6 +865,7 @@ pub fn generate_cloudformation_template_with_profile(
     if options.registration.emits_outputs() {
         add_outputs(
             &mut template,
+            setup_import_format_version,
             management_config,
             stack_settings,
             &options,
@@ -1971,6 +1982,24 @@ fn add_standard_parameters(
     );
 
     add_network_parameters(template, stack, settings.network.as_ref(), target);
+    if selects_zones_for_machines(stack, settings, target) {
+        template.parameters.insert(
+            machine_availability_zones::PARAMETER.to_string(),
+            string_parameter(
+                "Only used with create-new. true: the new VPC takes only zones that offer the \
+                 machines selected when it first takes each zone; a machine changed later is not \
+                 checked against zones already taken. \
+                 Set it when the stack is created and never change it: a later change can make \
+                 CloudFormation replace the stack's subnets in other zones, which fails.",
+                Some("false".to_string()),
+                Some(vec![
+                    CfExpression::from("false"),
+                    CfExpression::from("true"),
+                ]),
+                false,
+            ),
+        );
+    }
     if !target.is_kubernetes()
         && alien_core::sandbox_egress::stack_declares_image_connections(stack)
     {
@@ -2545,7 +2574,17 @@ fn add_compute_parameters(
     runtime_scale: &HashMap<String, CapacityGroupScalePolicy>,
     compute: Option<&alien_core::ComputeSettings>,
 ) -> Result<()> {
-    let plan = alien_core::compute_planner::plan_compute(stack, Platform::Aws, compute)?;
+    // An install may run a machine without room for its daemons, and CloudFormation refuses a
+    // stack update whose parameter value is no longer allowed. Registration refuses such a
+    // machine for a new install.
+    let plan = alien_core::compute_planner::plan_compute_with_gates(
+        stack,
+        Platform::Aws,
+        compute,
+        None,
+        None,
+        None,
+    )?;
     for group in compute_capacity_groups(stack) {
         let Some(selection) = compute.and_then(|settings| settings.pools.get(&group.group_id))
         else {
@@ -2706,13 +2745,15 @@ fn add_compute_parameters(
 }
 
 /// A fixed count must satisfy both ranges of an autoscaling policy, which accepts fixed N as N..N.
+/// Registration refuses a fixed count of zero, also for a pool that may run none while idle.
 fn fixed_machine_bounds(scale: &CapacityGroupScalePolicy) -> (u32, u32) {
-    match scale {
+    let (min, max) = match scale {
         CapacityGroupScalePolicy::Fixed { machines } => (machines.min, machines.max),
         CapacityGroupScalePolicy::Autoscale { min, max } => {
             (min.min.max(max.min), min.max.min(max.max))
         }
-    }
+    };
+    (min.max(1), max)
 }
 
 /// A fixed policy accepts an autoscaling selection only as N..N, with N inside its range.
@@ -3043,6 +3084,15 @@ fn add_standard_conditions(
                 condition_ref(CONDITION_NETWORK_AZ3),
             ]),
         );
+        if selects_zones_for_machines(stack, settings, target) {
+            template.conditions.insert(
+                machine_availability_zones::CONDITION.to_string(),
+                CfExpression::and([
+                    equals_ref(PARAM_NETWORK_MODE, "create-new"),
+                    equals_ref(machine_availability_zones::PARAMETER, "true"),
+                ]),
+            );
+        }
     }
     if has_dynamic_aws_network_settings(settings.network.as_ref()) || has_created_network {
         template.conditions.insert(
@@ -3065,6 +3115,16 @@ fn add_standard_conditions(
             }
         }
     }
+}
+
+/// Whether setup creates the network and the template offers `SelectZonesForMachines`.
+fn selects_zones_for_machines(
+    stack: &Stack,
+    settings: &StackSettings,
+    target: CloudFormationTarget,
+) -> bool {
+    machine_availability_zones::required(stack, target.is_kubernetes())
+        && stack_has_created_network(stack, settings.setup_management, target)
 }
 
 fn stack_has_created_network(
@@ -3103,7 +3163,13 @@ fn add_console_interface_metadata(
     uses_custom_registration: bool,
     profile: alien_core::SetupConfigurationProfile,
 ) {
-    let network_parameters = network_parameter_names(settings.network.as_ref());
+    let mut network_parameters = network_parameter_names(settings.network.as_ref());
+    if template
+        .parameters
+        .contains_key(machine_availability_zones::PARAMETER)
+    {
+        network_parameters.push(machine_availability_zones::PARAMETER);
+    }
     let compute_parameters = compute_parameter_names(stack, settings.compute.as_ref());
     let registration_parameters = if uses_custom_registration {
         vec![PARAM_TOKEN, PARAM_MANAGING_ROLE_ARN]
@@ -3182,7 +3248,7 @@ fn add_console_interface_metadata(
             "Image account ID",
         );
     }
-    for parameter in network_parameter_names(settings.network.as_ref()) {
+    for &parameter in &network_parameters {
         let label = match parameter {
             PARAM_VPC_CIDR => "VPC CIDR",
             PARAM_AVAILABILITY_ZONES => "Availability zones",
@@ -3191,6 +3257,7 @@ fn add_console_interface_metadata(
             PARAM_PRIVATE_SUBNET_IDS => "Private subnet IDs",
             PARAM_SECURITY_GROUP_IDS => "Security group IDs",
             PARAM_NETWORK_MODE => "Network",
+            machine_availability_zones::PARAMETER => "Zones that offer the machines",
             _ => continue,
         };
         insert_parameter_label(&mut parameter_labels, parameter, label);
@@ -3445,7 +3512,7 @@ fn compute_data_disk_parameter_name(pool_id: &str) -> String {
     format!("Compute{}DataDiskGib", pascal_identifier(pool_id))
 }
 
-fn compute_machine_parameter_name(pool_id: &str) -> String {
+pub(crate) fn compute_machine_parameter_name(pool_id: &str) -> String {
     format!("Compute{}Machine", pascal_identifier(pool_id))
 }
 
@@ -3650,6 +3717,7 @@ fn is_iam_role_arn(arn: &str) -> bool {
 
 fn add_custom_resource(
     template: &mut CfTemplate,
+    setup_import_format_version: u32,
     service_token: CfExpression,
     management_config: Option<CfExpression>,
     stack_settings: CfExpression,
@@ -3709,7 +3777,7 @@ fn add_custom_resource(
         "Platform".to_string() => CfExpression::from(options.target.deployment_platform().as_str()),
         "Region".to_string() => CfExpression::ref_("AWS::Region"),
         "SetupTarget".to_string() => CfExpression::from(options.setup_target.clone()),
-        "SetupImportFormatVersion".to_string() => CfExpression::from(CURRENT_SETUP_IMPORT_FORMAT_VERSION),
+        "SetupImportFormatVersion".to_string() => CfExpression::from(setup_import_format_version),
         "SetupFingerprint".to_string() => CfExpression::from(options.setup_fingerprint.clone()),
         "SetupFingerprintVersion".to_string() => CfExpression::from(options.setup_fingerprint_version),
         "StackSettings".to_string() => stack_settings,
@@ -3808,6 +3876,7 @@ fn add_setup_started_resource(
 
 fn add_outputs(
     template: &mut CfTemplate,
+    setup_import_format_version: u32,
     management_config: Option<CfExpression>,
     stack_settings: CfExpression,
     options: &CloudFormationOptions<'_>,
@@ -3871,7 +3940,7 @@ fn add_outputs(
         OUTPUT_SETUP_IMPORT_FORMAT_VERSION.to_string(),
         output(
             "Setup registration payload format version.",
-            CfExpression::from(CURRENT_SETUP_IMPORT_FORMAT_VERSION),
+            CfExpression::from(setup_import_format_version),
         ),
     );
     template.outputs.insert(
@@ -4071,6 +4140,21 @@ fn chunk_registration_entries(entries: &[RegistrationEntry]) -> Result<Vec<&[Reg
     Ok(chunks)
 }
 
+fn deployment_model_for(target: CloudFormationTarget) -> DeploymentModel {
+    if target.is_kubernetes() {
+        DeploymentModel::Pull
+    } else {
+        DeploymentModel::Push
+    }
+}
+
+fn deployment_model_expression(target: CloudFormationTarget) -> CfExpression {
+    match deployment_model_for(target) {
+        DeploymentModel::Pull => CfExpression::from("pull"),
+        DeploymentModel::Push => CfExpression::from("push"),
+    }
+}
+
 fn stack_settings_expression(
     target: CloudFormationTarget,
     stack: &Stack,
@@ -4097,7 +4181,7 @@ fn stack_settings_expression(
     if bindings_only {
         return CfExpression::object(
             [
-                ("deploymentModel", CfExpression::from("push")),
+                ("deploymentModel", deployment_model_expression(target)),
                 ("updates", CfExpression::from("approval-required")),
                 ("telemetry", CfExpression::from("off")),
                 ("heartbeats", CfExpression::from("on")),
@@ -4114,7 +4198,7 @@ fn stack_settings_expression(
         }
     };
     let mut values = vec![
-        ("deploymentModel", CfExpression::from("push")),
+        ("deploymentModel", deployment_model_expression(target)),
         ("endpointAccess", CfExpression::ref_(PARAM_ENDPOINT_ACCESS)),
         (
             "updates",
@@ -4639,6 +4723,25 @@ impl DomainParameterDefaults {
 mod tests {
     use super::*;
     use alien_core::{PermissionProfile, Resource, ResourceRef};
+
+    #[test]
+    fn a_fixed_count_is_never_offered_below_one() {
+        let range = |min, max| alien_core::ComputeChoiceRange {
+            min,
+            max,
+            default: min,
+        };
+        let fixed = |min, max| CapacityGroupScalePolicy::Fixed {
+            machines: range(min, max),
+        };
+        assert_eq!(fixed_machine_bounds(&fixed(0, 5)), (1, 5));
+        assert_eq!(fixed_machine_bounds(&fixed(2, 5)), (2, 5));
+        let autoscale = CapacityGroupScalePolicy::Autoscale {
+            min: range(0, 3),
+            max: range(0, 4),
+        };
+        assert_eq!(fixed_machine_bounds(&autoscale), (1, 3));
+    }
 
     #[test]
     fn resource_parameters_do_not_require_a_matching_aws_machine() {

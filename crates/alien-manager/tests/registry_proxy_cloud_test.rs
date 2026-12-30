@@ -11,7 +11,7 @@
 //! Requires `.env.test` with cloud credentials. Skips gracefully if
 //! credentials are missing (local dev without cloud access).
 //!
-//! Runs in `cloud-tests.yml` CI workflow.
+//! Run by hand: no CI workflow runs it.
 
 use std::collections::HashMap;
 use std::net::TcpListener;

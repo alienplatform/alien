@@ -57,6 +57,7 @@ pub(crate) mod dev;
 pub mod loops;
 pub mod providers;
 pub mod registry_access;
+mod release_images;
 pub mod routes;
 pub mod server;
 pub mod transports;

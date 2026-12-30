@@ -69,6 +69,7 @@ hostname = { workspace = true }
 urlencoding = { workspace = true }
 dirs = "6"
 service-manager = "0.10"
+plist = "1"
 which = "7"
 getrandom = "0.2"
 tempfile = { workspace = true }

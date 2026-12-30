@@ -11,9 +11,9 @@ use crate::{
     emitters::aws::{
         helpers::{
             cf_from_json, required_logical_id, resource_config, service_account_role_id,
-            uniquify_iam_statement_sids,
+            stack_name, tags, uniquify_iam_statement_sids,
         },
-        service_account::stack_permission_context,
+        service_account::{compute_node_role_arns, stack_permission_context},
     },
     template::{CfExpression, CfResource},
 };
@@ -31,6 +31,9 @@ impl CfEmitter for AwsVaultEmitter {
     fn emit_resources(&self, ctx: &EmitContext<'_>) -> Result<Vec<CfResource>> {
         let vault = resource_config::<Vault>(ctx, Vault::RESOURCE_TYPE)?;
         let mut resources = vault_iam_policies(ctx, vault)?;
+        if has_daemon_secrets_reader(ctx, vault) {
+            resources.push(daemon_secrets_reader(ctx)?);
+        }
         let Some(management_logical_id) = remote_stack_management_logical_id(ctx) else {
             return Ok(resources);
         };
@@ -66,14 +69,21 @@ impl CfEmitter for AwsVaultEmitter {
 
     fn emit_import_ref(&self, ctx: &EmitContext<'_>) -> Result<CfExpression> {
         let vault = resource_config::<Vault>(ctx, Vault::RESOURCE_TYPE)?;
-        Ok(CfExpression::object([
+        let mut fields = vec![
             ("accountId", CfExpression::ref_("AWS::AccountId")),
             ("region", CfExpression::ref_("AWS::Region")),
             (
                 "parameterPrefix",
                 CfExpression::sub(format!("${{AWS::StackName}}-{}", vault.id())),
             ),
-        ]))
+        ];
+        if has_daemon_secrets_reader(ctx, vault) {
+            fields.push((
+                "daemonSecretsRoleArn",
+                CfExpression::get_att(daemon_secrets_reader_id(ctx)?, "Arn"),
+            ));
+        }
+        Ok(CfExpression::object(fields))
     }
 
     fn emit_binding_ref(&self, ctx: &EmitContext<'_>) -> Result<Option<CfExpression>> {
@@ -86,6 +96,87 @@ impl CfEmitter for AwsVaultEmitter {
             ),
         ])))
     }
+}
+
+/// Whether this vault carries the role that reads host daemons' secrets
+/// ([`alien_core::DAEMON_SECRETS_PROFILE`]).
+pub(crate) fn has_daemon_secrets_reader(ctx: &EmitContext<'_>, vault: &Vault) -> bool {
+    vault.id() == alien_core::SECRETS_VAULT_ID
+        && alien_core::setup_has_daemon_secrets_reader(ctx.stack, ctx.targets_kubernetes)
+}
+
+fn daemon_secrets_reader_id(ctx: &EmitContext<'_>) -> Result<String> {
+    Ok(format!("{}DaemonSecretsRole", required_logical_id(ctx)?))
+}
+
+/// The role the machine agent reads host daemons' secrets with. Only this deployment's machine
+/// roles may assume it, and it reads only the values written for host daemons in this vault.
+fn daemon_secrets_reader(ctx: &EmitContext<'_>) -> Result<CfResource> {
+    let profile = alien_core::DAEMON_SECRETS_PROFILE;
+    let mut role = CfResource::new(daemon_secrets_reader_id(ctx)?, "AWS::IAM::Role".to_string());
+    role.properties
+        .insert("RoleName".to_string(), stack_name(&format!("{profile}-sa")));
+    role.properties.insert(
+        "AssumeRolePolicyDocument".to_string(),
+        CfExpression::object([
+            ("Version", CfExpression::from("2012-10-17")),
+            (
+                "Statement",
+                CfExpression::list([CfExpression::object([
+                    ("Effect", CfExpression::from("Allow")),
+                    (
+                        "Principal",
+                        CfExpression::object([(
+                            "AWS",
+                            CfExpression::sub("arn:${AWS::Partition}:iam::${AWS::AccountId}:root"),
+                        )]),
+                    ),
+                    ("Action", CfExpression::from("sts:AssumeRole")),
+                    (
+                        "Condition",
+                        CfExpression::object([(
+                            "ArnEquals",
+                            CfExpression::object([(
+                                "aws:PrincipalArn",
+                                CfExpression::list(compute_node_role_arns(ctx)),
+                            )]),
+                        )]),
+                    ),
+                ])]),
+            ),
+        ]),
+    );
+    role.properties.insert(
+        "Policies".to_string(),
+        CfExpression::list([CfExpression::object([
+            ("PolicyName", CfExpression::from(format!("read-{profile}"))),
+            (
+                "PolicyDocument",
+                CfExpression::object([
+                    ("Version", CfExpression::from("2012-10-17")),
+                    (
+                        "Statement",
+                        CfExpression::list([CfExpression::object([
+                            ("Effect", CfExpression::from("Allow")),
+                            ("Action", CfExpression::from("ssm:GetParameter")),
+                            (
+                                "Resource",
+                                CfExpression::sub(format!(
+                                    "arn:${{AWS::Partition}}:ssm:${{AWS::Region}}:${{AWS::AccountId}}:parameter/{}",
+                                    alien_core::vault_naming::parameter_store_parameter_name(
+                                        &format!("${{AWS::StackName}}-{}", alien_core::SECRETS_VAULT_ID),
+                                        &format!("{}*", alien_core::machine_workload_secret_prefix(profile)),
+                                    ),
+                                )),
+                            ),
+                        ])]),
+                    ),
+                ]),
+            ),
+        ])]),
+    );
+    role.properties.insert("Tags".to_string(), tags(ctx));
+    Ok(role)
 }
 
 fn vault_iam_policies(ctx: &EmitContext<'_>, vault: &Vault) -> Result<Vec<CfResource>> {

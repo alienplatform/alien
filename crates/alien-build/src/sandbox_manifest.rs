@@ -27,6 +27,9 @@ fn document(path: &Path, name: &str) -> io::Result<Value> {
 
 /// Normalize only the assembled image's descriptors. Layer/config bytes and their
 /// identities remain unchanged. Some runtimes reject mixed Docker/OCI media types.
+///
+/// The builder annotates the manifest with the repository the base came from. Dropping that gives
+/// the same image the same digest in every registry it is pushed to.
 pub(crate) fn normalize(image: &Image) -> io::Result<()> {
     let invalid = || {
         io::Error::new(
@@ -46,7 +49,11 @@ pub(crate) fn normalize(image: &Image) -> io::Result<()> {
     if manifest["mediaType"] != "application/vnd.oci.image.manifest.v1+json" {
         return Err(invalid());
     }
-    let mut changed = false;
+    let mut changed = manifest
+        .as_object_mut()
+        .ok_or_else(invalid)?
+        .remove("annotations")
+        .is_some();
     for layer in manifest["layers"].as_array_mut().ok_or_else(invalid)? {
         let normalized = match layer["mediaType"].as_str().ok_or_else(invalid)? {
             "application/vnd.docker.image.rootfs.diff.tar.gzip" => {

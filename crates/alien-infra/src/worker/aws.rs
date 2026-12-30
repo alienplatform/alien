@@ -7216,11 +7216,13 @@ mod tests {
             });
         let live = Arc::new(std::sync::Mutex::new(previous_limit));
         let state = live.clone();
-        lambda.expect_get_function_concurrency().returning(move |_| {
-            Ok(alien_aws_clients::lambda::FunctionConcurrency {
-                reserved_concurrent_executions: *state.lock().unwrap(),
-            })
-        });
+        lambda
+            .expect_get_function_concurrency()
+            .returning(move |_| {
+                Ok(alien_aws_clients::lambda::FunctionConcurrency {
+                    reserved_concurrent_executions: *state.lock().unwrap(),
+                })
+            });
         let log = events.clone();
         let state = live.clone();
         lambda
@@ -7313,11 +7315,13 @@ mod tests {
         worker.concurrency_limit = desired_limit;
         let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let mut lambda = MockLambdaApi::new();
-        lambda.expect_get_function_concurrency().returning(move |_| {
-            Ok(alien_aws_clients::lambda::FunctionConcurrency {
-                reserved_concurrent_executions: live_limit,
-            })
-        });
+        lambda
+            .expect_get_function_concurrency()
+            .returning(move |_| {
+                Ok(alien_aws_clients::lambda::FunctionConcurrency {
+                    reserved_concurrent_executions: live_limit,
+                })
+            });
         let log = events.clone();
         lambda
             .expect_put_function_concurrency()
@@ -7355,7 +7359,11 @@ mod tests {
                 .state,
             AwsWorkerState::Ready
         );
-        let expected: Vec<&str> = if expected.is_empty() { vec![] } else { vec![expected] };
+        let expected: Vec<&str> = if expected.is_empty() {
+            vec![]
+        } else {
+            vec![expected]
+        };
         assert_eq!(*events.lock().unwrap(), expected);
     }
 
@@ -7429,11 +7437,13 @@ mod tests {
                 .returning(move |_, _| Ok(mapping()));
             // Mode 2 raises the limit, which now reaches the function before the mappings.
             let live_limit = previous.concurrency_limit;
-            lambda.expect_get_function_concurrency().returning(move |_| {
-                Ok(alien_aws_clients::lambda::FunctionConcurrency {
-                    reserved_concurrent_executions: live_limit,
-                })
-            });
+            lambda
+                .expect_get_function_concurrency()
+                .returning(move |_| {
+                    Ok(alien_aws_clients::lambda::FunctionConcurrency {
+                        reserved_concurrent_executions: live_limit,
+                    })
+                });
             lambda
                 .expect_put_function_concurrency()
                 .times(if mode == 2 { 1 } else { 0 })
@@ -12627,14 +12637,16 @@ mod tests {
             let new = rendered_environment("2.0").await;
             let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let counter = reads.clone();
-            lambda.expect_get_function_environment().returning(move |_| {
-                // The first read sees 1.0; once the write has "landed" the function carries 2.0.
-                if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
-                    Ok(old.clone())
-                } else {
-                    Ok(new.clone())
-                }
-            });
+            lambda
+                .expect_get_function_environment()
+                .returning(move |_| {
+                    // The first read sees 1.0; once the write has "landed" the function carries 2.0.
+                    if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                        Ok(old.clone())
+                    } else {
+                        Ok(new.clone())
+                    }
+                });
             let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let write_counter = writes.clone();
             lambda

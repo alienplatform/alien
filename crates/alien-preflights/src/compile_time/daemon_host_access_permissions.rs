@@ -41,7 +41,7 @@ impl CompileTimeCheck for DaemonHostAccessPermissionsCheck {
             .filter_map(|(resource_id, entry)| {
                 let daemon = entry.config.downcast_ref::<Daemon>()?;
                 let profile = daemon.permissions.as_deref()?;
-                let host_access = host_access_settings(daemon);
+                let host_access = daemon.host_access_settings();
                 (!host_access.is_empty()).then(|| {
                     format!(
                         "Daemon '{resource_id}' has permissions '{profile}' and host access ({}). On {platform}, a daemon with permissions gets its own cloud identity, which only an isolated daemon can hold: with host access it could use the machine's credentials instead. Remove the permissions to run it as a trusted host daemon, or remove the host access settings.",
@@ -57,27 +57,6 @@ impl CompileTimeCheck for DaemonHostAccessPermissionsCheck {
             Ok(CheckResult::failed(errors))
         }
     }
-}
-
-/// The runtime settings that give a daemon access to its machine, as the user wrote them.
-fn host_access_settings(daemon: &Daemon) -> Vec<&'static str> {
-    let Some(runtime) = &daemon.runtime else {
-        return Vec::new();
-    };
-    let mut settings = Vec::new();
-    if runtime.privileged == Some(true) {
-        settings.push("runtime.privileged");
-    }
-    if runtime.network_mode.as_deref() == Some("host") {
-        settings.push("runtime.networkMode 'host'");
-    }
-    if runtime.pid_namespace.as_deref() == Some("host") {
-        settings.push("runtime.pidNamespace 'host'");
-    }
-    if !runtime.mounts.is_empty() {
-        settings.push("runtime.mounts");
-    }
-    settings
 }
 
 #[cfg(test)]

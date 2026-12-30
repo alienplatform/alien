@@ -81,7 +81,7 @@ variable "advanced_settings_json" {
 
 variable "advanced_settings_overlay_json" {
   type        = string
-  description = "JSON-encoded deployment settings merged over the package defaults. Use this for partial advanced-setting overrides that must preserve generated defaults such as compute selections."
+  description = "JSON-encoded deployment settings merged over the package defaults. Use this for partial advanced-setting overrides. Compute merges per pool and per container, so the ones it does not name keep their generated defaults."
   default     = "{}"
   sensitive   = true
 }
@@ -235,7 +235,9 @@ locals {
   deployment_target            = "gcp"
   deployment_region            = var.gcp_region
   deployment_management_config = var.deployment_model == "push" ? { platform = "gcp", projectId = var.gcp_project, serviceAccountEmail = var.managing_service_account_email, federationTrust = var.managing_oidc_issuer != "" ? { issuer = var.managing_oidc_issuer, subject = var.managing_oidc_subject } : null } : null
-  advanced_settings            = merge(jsondecode(var.advanced_settings_json), jsondecode(var.advanced_settings_overlay_json))
+  advanced_settings_defaults   = jsondecode(var.advanced_settings_json)
+  advanced_settings_overlay    = jsondecode(var.advanced_settings_overlay_json)
+  advanced_settings            = merge(local.advanced_settings_defaults, local.advanced_settings_overlay, jsondecode(try(local.advanced_settings_overlay.compute, null) == null ? "{}" : jsonencode({ compute = merge(try(local.advanced_settings_defaults.compute, {}), local.advanced_settings_overlay.compute, { for key in ["containers", "pools"] : key => merge(try(local.advanced_settings_defaults.compute[key], {}), local.advanced_settings_overlay.compute[key]) if can(keys(local.advanced_settings_overlay.compute[key])) }) })))
   deployment_settings          = merge(local.advanced_settings, { deploymentModel = var.deployment_model, updates = var.updates_mode, telemetry = var.telemetry_mode, heartbeats = var.heartbeats_mode, endpointAccess = var.endpoint_access, network = jsondecode(var.network_mode == "create-new" ? jsonencode({ type = "create", cidr = var.network_cidr == "" ? null : var.network_cidr, availabilityZones = var.availability_zones }) : var.network_mode == "use-existing" ? jsonencode({ type = "byo-vpc-gcp", networkName = var.network_name, subnetName = var.subnet_name, region = var.network_region == "" ? var.gcp_region : var.network_region }) : jsonencode({ type = "use-default" })) })
   deployment_resources = [
     {
@@ -420,6 +422,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 from pathlib import Path
 import subprocess
 import tempfile
@@ -504,6 +507,15 @@ def installed_inventory(state, module):
                and resource.get('type') == 'terraform_data'
                and resource.get('name') == 'retention_inventory'
                and resource.get('module', '') == module]
+    if not markers or not markers[0].get('instances'):
+        address = (module + '.' if module else '') + 'terraform_data.retention_inventory'
+        raise RuntimeError(
+            f'This Terraform state has no {address}, the record of what this setup retains. '
+            'If this setup is a child module, pass its exact --module-address. '
+            "If the install's first apply stopped before recording it, record it alone with "
+            f"terraform apply -target='{address}' and rerun this command. "
+            'An install made by an older package records it once this package is applied; '
+            'nothing detached')
     if len(markers) != 1 or len(markers[0].get('instances', [])) != 1:
         raise RuntimeError('Installed retention inventory is unavailable. Upgrade the original resource configuration in place before whole-setup teardown; nothing detached')
     instance = markers[0]['instances'][0]
@@ -514,6 +526,27 @@ def installed_inventory(state, module):
             or not all(isinstance(address, str) for address in inventory['addresses'])):
         raise RuntimeError('Invalid installed retention inventory; nothing detached')
     return inventory['addresses']
+
+
+def bucket_deletions(state, selected):
+    """Commands that delete each detached S3 bucket. AWS refuses them for a bucket that holds data."""
+    addresses = {item['address'] for item in selected}
+    commands = []
+    for resource in state.get('resources', []):
+        if resource.get('mode') != 'managed' or resource.get('type') != 'aws_s3_bucket':
+            continue
+        base = '.'.join(filter(None, [resource.get('module'), resource['type'], resource['name']]))
+        for instance in resource.get('instances', []):
+            suffix = '[' + json.dumps(instance['index_key']) + ']' if 'index_key' in instance else ''
+            if base + suffix not in addresses:
+                continue
+            attributes = instance.get('attributes', {})
+            command = ['aws', 's3api', 'delete-bucket', '--bucket', attributes.get('bucket') or attributes['id']]
+            region = attributes.get('region') or attributes.get('bucket_region')
+            if region:
+                command += ['--region', region]
+            commands.append(shlex.join(command))
+    return commands
 
 
 def verify_installed_inventory(state, manifest, module):
@@ -652,6 +685,12 @@ def main():
     save(attempt / 'state-after.json', json.loads(tf('state', 'pull')))
     print('Recovery receipt: ' + str(attempt))
     print('Data is retained. Access has NOT yet been revoked. Run and review terraform plan -destroy, then apply that destroy plan. Do not run an ordinary apply after detaching.')
+    deletions = bucket_deletions(state, selected)
+    if deletions:
+        print('The detached S3 buckets stay in the account. To remove them, after applying the destroy plan, run:')
+        for command in deletions:
+            print('  ' + command)
+        print('AWS refuses to delete a bucket that still holds any object or object version, so a bucket with data stays. Keep it, or erase that data on purpose as the README describes.')
 
 
 if __name__ == '__main__':
@@ -666,7 +705,7 @@ resource "google_project_iam_custom_role" "gcp_role_sandbox_templates" {
   project     = var.gcp_project
   role_id     = format("role_%s_sandbox_templates", local.gcp_custom_role_prefix)
   title       = "${local.deployment_name}: Sandbox templates"
-  description = "Used by ${local.deployment_name}. Allows creating, reading and deleting environment templates, which set a sandbox's image and internet access, under the selected reasoning engine. Resource prefix: ${local.resource_prefix}."
+  description = length(local.deployment_name) + length(local.resource_prefix) <= 125 ? "Used by ${local.deployment_name}. Allows creating, reading and deleting environment templates, which set a sandbox's image and internet access, under the selected reasoning engine. Resource prefix: ${local.resource_prefix}." : "Allows creating, reading and deleting environment templates, which set a sandbox's image and internet access, under the selected reasoning engine. Resource prefix: ${local.resource_prefix}."
   stage       = "GA"
   permissions = [
     "aiplatform.sandboxEnvironmentTemplates.create",
@@ -736,17 +775,23 @@ resource "google_artifact_registry_repository" "agents_image" {
     google_project_iam_custom_role.gcp_role_container_provision_inspect_clo_810962d4,
     google_project_iam_custom_role.gcp_role_container_provision_inspect_clo_57427f21,
     google_project_iam_custom_role.gcp_role_container_provision_inspect_clo_931128e1,
+    google_project_iam_custom_role.gcp_role_manage_container_link_load_balancer,
+    google_project_iam_custom_role.gcp_role_use_network_for_container_link_load_bala,
     google_project_iam_member.gcp_role_container_provision_inspect_clo_810962d4_management_binding_0,
     google_project_iam_member.gcp_role_container_provision_inspect_clo_57427f21_management_binding_1,
     google_project_iam_member.gcp_role_container_provision_inspect_clo_931128e1_management_binding_2,
+    google_project_iam_member.gcp_role_manage_container_link_load_balancer_management_binding_3,
+    google_project_iam_member.gcp_role_use_network_for_container_link_load_bala_management_binding_4,
     google_project_iam_custom_role.gcp_role_network_heartbeat,
     google_project_iam_member.gcp_role_network_heartbeat_management_binding_0,
     google_project_iam_custom_role.gcp_role_sandbox_heartbeat,
     google_project_iam_member.gcp_role_sandbox_heartbeat_management_binding_0,
     google_project_iam_custom_role.gcp_role_sandbox_management,
     google_project_iam_member.gcp_role_sandbox_management_management_binding_0,
+    google_project_iam_custom_role.gcp_role_register_sandbox_private_endpoint,
     google_project_iam_custom_role.gcp_role_manage_sandbox_private_endpoint,
-    google_project_iam_member.gcp_role_manage_sandbox_private_endpoint_management_binding_0,
+    google_project_iam_member.gcp_role_register_sandbox_private_endpoint_management_binding_0,
+    google_project_iam_member.gcp_role_manage_sandbox_private_endpoint_management_binding_1,
     google_project_iam_custom_role.gcp_role_service_account_quota_metadata,
     google_project_iam_member.gcp_role_service_account_quota_metadata_management_binding_0,
     google_project_iam_member.iam_serviceaccountviewer_management_binding_1,
@@ -858,17 +903,23 @@ resource "google_service_account" "agents_preview" {
     google_project_iam_custom_role.gcp_role_container_provision_inspect_clo_810962d4,
     google_project_iam_custom_role.gcp_role_container_provision_inspect_clo_57427f21,
     google_project_iam_custom_role.gcp_role_container_provision_inspect_clo_931128e1,
+    google_project_iam_custom_role.gcp_role_manage_container_link_load_balancer,
+    google_project_iam_custom_role.gcp_role_use_network_for_container_link_load_bala,
     google_project_iam_member.gcp_role_container_provision_inspect_clo_810962d4_management_binding_0,
     google_project_iam_member.gcp_role_container_provision_inspect_clo_57427f21_management_binding_1,
     google_project_iam_member.gcp_role_container_provision_inspect_clo_931128e1_management_binding_2,
+    google_project_iam_member.gcp_role_manage_container_link_load_balancer_management_binding_3,
+    google_project_iam_member.gcp_role_use_network_for_container_link_load_bala_management_binding_4,
     google_project_iam_custom_role.gcp_role_network_heartbeat,
     google_project_iam_member.gcp_role_network_heartbeat_management_binding_0,
     google_project_iam_custom_role.gcp_role_sandbox_heartbeat,
     google_project_iam_member.gcp_role_sandbox_heartbeat_management_binding_0,
     google_project_iam_custom_role.gcp_role_sandbox_management,
     google_project_iam_member.gcp_role_sandbox_management_management_binding_0,
+    google_project_iam_custom_role.gcp_role_register_sandbox_private_endpoint,
     google_project_iam_custom_role.gcp_role_manage_sandbox_private_endpoint,
-    google_project_iam_member.gcp_role_manage_sandbox_private_endpoint_management_binding_0,
+    google_project_iam_member.gcp_role_register_sandbox_private_endpoint_management_binding_0,
+    google_project_iam_member.gcp_role_manage_sandbox_private_endpoint_management_binding_1,
     google_project_iam_custom_role.gcp_role_service_account_quota_metadata,
     google_project_iam_member.gcp_role_service_account_quota_metadata_management_binding_0,
     google_project_iam_member.iam_serviceaccountviewer_management_binding_1,
@@ -1369,7 +1420,7 @@ resource "google_project_iam_custom_role" "gcp_role_container_provision_inspect_
   project     = var.gcp_project
   role_id     = format("role_%s_container_provision_inspect_clo_810962d4", local.gcp_custom_role_prefix)
   title       = "${local.deployment_name}: Container provision - Inspect Cloud Networking 73c"
-  description = "Used by ${local.deployment_name}. Allows creating container infrastructure (load balancers, volumes, certificates). Derived from AwsContainerController, GcpContainerController, AzureContainerController API calls. Resource prefix: ${local.resource_prefix}."
+  description = length(local.deployment_name) + length(local.resource_prefix) <= 93 ? "Used by ${local.deployment_name}. Allows creating container infrastructure (load balancers, volumes, certificates). Derived from AwsContainerController, GcpContainerController, AzureContainerController API calls. Resource prefix: ${local.resource_prefix}." : "Allows creating container infrastructure (load balancers, volumes, certificates). Derived from AwsContainerController, GcpContainerController, AzureContainerController API calls. Resource prefix: ${local.resource_prefix}."
   stage       = "GA"
   permissions = [
     "compute.backendServices.create",
@@ -1416,7 +1467,7 @@ resource "google_project_iam_custom_role" "gcp_role_container_provision_inspect_
   project     = var.gcp_project
   role_id     = format("role_%s_container_provision_inspect_clo_57427f21", local.gcp_custom_role_prefix)
   title       = "${local.deployment_name}: Container provision - Inspect Cloud Networking 13f"
-  description = "Used by ${local.deployment_name}. Allows creating container infrastructure (load balancers, volumes, certificates). Derived from AwsContainerController, GcpContainerController, AzureContainerController API calls. Resource prefix: ${local.resource_prefix}."
+  description = length(local.deployment_name) + length(local.resource_prefix) <= 93 ? "Used by ${local.deployment_name}. Allows creating container infrastructure (load balancers, volumes, certificates). Derived from AwsContainerController, GcpContainerController, AzureContainerController API calls. Resource prefix: ${local.resource_prefix}." : "Allows creating container infrastructure (load balancers, volumes, certificates). Derived from AwsContainerController, GcpContainerController, AzureContainerController API calls. Resource prefix: ${local.resource_prefix}."
   stage       = "GA"
   permissions = [
     "compute.disks.create",
@@ -1432,7 +1483,7 @@ resource "google_project_iam_custom_role" "gcp_role_container_provision_inspect_
   project     = var.gcp_project
   role_id     = format("role_%s_container_provision_inspect_clo_931128e1", local.gcp_custom_role_prefix)
   title       = "${local.deployment_name}: Container provision - Inspect Cloud Networking Ff6"
-  description = "Used by ${local.deployment_name}. Allows creating container infrastructure (load balancers, volumes, certificates). Derived from AwsContainerController, GcpContainerController, AzureContainerController API calls. Resource prefix: ${local.resource_prefix}."
+  description = length(local.deployment_name) + length(local.resource_prefix) <= 93 ? "Used by ${local.deployment_name}. Allows creating container infrastructure (load balancers, volumes, certificates). Derived from AwsContainerController, GcpContainerController, AzureContainerController API calls. Resource prefix: ${local.resource_prefix}." : "Allows creating container infrastructure (load balancers, volumes, certificates). Derived from AwsContainerController, GcpContainerController, AzureContainerController API calls. Resource prefix: ${local.resource_prefix}."
   stage       = "GA"
   permissions = [
     "compute.disks.addResourcePolicies",
@@ -1453,6 +1504,49 @@ resource "google_project_iam_custom_role" "gcp_role_container_provision_inspect_
   ]
 }
 
+resource "google_project_iam_custom_role" "gcp_role_manage_container_link_load_balancer" {
+  count       = var.gcp_manage_custom_roles ? 1 : 0
+  project     = var.gcp_project
+  role_id     = format("role_%s_manage_container_link_load_balancer", local.gcp_custom_role_prefix)
+  title       = "${local.deployment_name}: Manage Container Link Load Balancer"
+  description = length(local.deployment_name) + length(local.resource_prefix) <= 99 ? "Used by ${local.deployment_name}. Create, read, use and delete the deployment's sandbox link load balancer parts (regional health checks and backend services, internal addresses, forwarding rules), by name. Resource prefix: ${local.resource_prefix}." : "Create, read, use and delete the deployment's sandbox link load balancer parts (regional health checks and backend services, internal addresses, forwarding rules), by name. Resource prefix: ${local.resource_prefix}."
+  stage       = "GA"
+  permissions = [
+    "compute.addresses.create",
+    "compute.addresses.createInternal",
+    "compute.addresses.delete",
+    "compute.addresses.deleteInternal",
+    "compute.addresses.get",
+    "compute.addresses.use",
+    "compute.addresses.useInternal",
+    "compute.forwardingRules.create",
+    "compute.forwardingRules.delete",
+    "compute.forwardingRules.get",
+    "compute.regionBackendServices.create",
+    "compute.regionBackendServices.delete",
+    "compute.regionBackendServices.get",
+    "compute.regionBackendServices.use",
+    "compute.regionHealthChecks.create",
+    "compute.regionHealthChecks.delete",
+    "compute.regionHealthChecks.get",
+    "compute.regionHealthChecks.useReadOnly"
+  ]
+}
+
+resource "google_project_iam_custom_role" "gcp_role_use_network_for_container_link_load_bala" {
+  count       = var.gcp_manage_custom_roles ? 1 : 0
+  project     = var.gcp_project
+  role_id     = format("role_%s_use_network_for_container_link_load_bala", local.gcp_custom_role_prefix)
+  title       = "${local.deployment_name}: Use Network For Container Link Load Balancer"
+  description = "Used by ${local.deployment_name}. Project-wide: use networks and subnets, get regional operations. Resource prefix: ${local.resource_prefix}."
+  stage       = "GA"
+  permissions = [
+    "compute.networks.use",
+    "compute.regionOperations.get",
+    "compute.subnetworks.use"
+  ]
+}
+
 resource "google_project_iam_member" "gcp_role_container_provision_inspect_clo_810962d4_management_binding_0" {
   project = var.gcp_project
   role    = var.gcp_manage_custom_roles ? google_project_iam_custom_role.gcp_role_container_provision_inspect_clo_810962d4[0].name : format("projects/%s/roles/role_%s_container_provision_inspect_clo_810962d4", var.gcp_project, local.gcp_custom_role_prefix)
@@ -1468,6 +1562,24 @@ resource "google_project_iam_member" "gcp_role_container_provision_inspect_clo_5
 resource "google_project_iam_member" "gcp_role_container_provision_inspect_clo_931128e1_management_binding_2" {
   project = var.gcp_project
   role    = var.gcp_manage_custom_roles ? google_project_iam_custom_role.gcp_role_container_provision_inspect_clo_931128e1[0].name : format("projects/%s/roles/role_%s_container_provision_inspect_clo_931128e1", var.gcp_project, local.gcp_custom_role_prefix)
+  member  = "serviceAccount:${google_service_account.management.email}"
+}
+
+resource "google_project_iam_member" "gcp_role_manage_container_link_load_balancer_management_binding_3" {
+  project = var.gcp_project
+  role    = var.gcp_manage_custom_roles ? google_project_iam_custom_role.gcp_role_manage_container_link_load_balancer[0].name : format("projects/%s/roles/role_%s_manage_container_link_load_balancer", var.gcp_project, local.gcp_custom_role_prefix)
+  member  = "serviceAccount:${google_service_account.management.email}"
+
+  condition {
+    title       = "ContainerLinkLoadBalancerOnly"
+    description = "Limit to ContainerLinkLoadBalancerOnly"
+    expression  = "(resource.name.startsWith(\"projects/${var.gcp_project}/regions/${var.gcp_region}/healthChecks/${local.resource_prefix}-\") || resource.name.startsWith(\"projects/${var.gcp_project}/regions/${var.gcp_region}/backendServices/${local.resource_prefix}-\") || resource.name.startsWith(\"projects/${var.gcp_project}/regions/${var.gcp_region}/addresses/${local.resource_prefix}-\") || resource.name.startsWith(\"projects/${var.gcp_project}/regions/${var.gcp_region}/forwardingRules/${local.resource_prefix}-\")) && resource.name.endsWith(\"-link\")"
+  }
+}
+
+resource "google_project_iam_member" "gcp_role_use_network_for_container_link_load_bala_management_binding_4" {
+  project = var.gcp_project
+  role    = var.gcp_manage_custom_roles ? google_project_iam_custom_role.gcp_role_use_network_for_container_link_load_bala[0].name : format("projects/%s/roles/role_%s_use_network_for_container_link_load_bala", var.gcp_project, local.gcp_custom_role_prefix)
   member  = "serviceAccount:${google_service_account.management.email}"
 }
 
@@ -1534,12 +1646,12 @@ resource "google_project_iam_member" "gcp_role_sandbox_management_management_bin
   member  = "serviceAccount:${google_service_account.management.email}"
 }
 
-resource "google_project_iam_custom_role" "gcp_role_manage_sandbox_private_endpoint" {
+resource "google_project_iam_custom_role" "gcp_role_register_sandbox_private_endpoint" {
   count       = var.gcp_manage_custom_roles ? 1 : 0
   project     = var.gcp_project
-  role_id     = format("role_%s_manage_sandbox_private_endpoint", local.gcp_custom_role_prefix)
-  title       = "${local.deployment_name}: Manage Sandbox Private Endpoint"
-  description = "Used by ${local.deployment_name}. Read the project's sandbox placement and manage the private endpoint Internet sandboxes are reached through. Resource prefix: ${local.resource_prefix}."
+  role_id     = format("role_%s_register_sandbox_private_endpoint", local.gcp_custom_role_prefix)
+  title       = "${local.deployment_name}: Register Sandbox Private Endpoint"
+  description = length(local.deployment_name) + length(local.resource_prefix) <= 57 ? "Used by ${local.deployment_name}. Project-wide: list engines; get, list network attachments; create, get, list, delete sandboxes (no execute); use networks, subnets; get operations; create Service Directory namespaces and services, delete services. Resource prefix: ${local.resource_prefix}." : "Project-wide: list engines; get, list network attachments; create, get, list, delete sandboxes (no execute); use networks, subnets; get operations; create Service Directory namespaces and services, delete services. Resource prefix: ${local.resource_prefix}."
   stage       = "GA"
   permissions = [
     "aiplatform.reasoningEngines.list",
@@ -1547,6 +1659,25 @@ resource "google_project_iam_custom_role" "gcp_role_manage_sandbox_private_endpo
     "aiplatform.sandboxEnvironments.delete",
     "aiplatform.sandboxEnvironments.get",
     "aiplatform.sandboxEnvironments.list",
+    "compute.networkAttachments.get",
+    "compute.networkAttachments.list",
+    "compute.networks.use",
+    "compute.regionOperations.get",
+    "compute.subnetworks.use",
+    "servicedirectory.namespaces.create",
+    "servicedirectory.services.create",
+    "servicedirectory.services.delete"
+  ]
+}
+
+resource "google_project_iam_custom_role" "gcp_role_manage_sandbox_private_endpoint" {
+  count       = var.gcp_manage_custom_roles ? 1 : 0
+  project     = var.gcp_project
+  role_id     = format("role_%s_manage_sandbox_private_endpoint", local.gcp_custom_role_prefix)
+  title       = "${local.deployment_name}: Manage Sandbox Private Endpoint"
+  description = "Used by ${local.deployment_name}. Reserve, use and delete the deployment's own private endpoint address and forwarding rule. Resource prefix: ${local.resource_prefix}."
+  stage       = "GA"
+  permissions = [
     "compute.addresses.create",
     "compute.addresses.createInternal",
     "compute.addresses.delete",
@@ -1558,20 +1689,26 @@ resource "google_project_iam_custom_role" "gcp_role_manage_sandbox_private_endpo
     "compute.forwardingRules.delete",
     "compute.forwardingRules.get",
     "compute.forwardingRules.pscCreate",
-    "compute.forwardingRules.pscDelete",
-    "compute.networkAttachments.get",
-    "compute.networkAttachments.list",
-    "compute.networks.use",
-    "compute.regionOperations.get",
-    "compute.subnetworks.use",
-    "servicedirectory.services.delete"
+    "compute.forwardingRules.pscDelete"
   ]
 }
 
-resource "google_project_iam_member" "gcp_role_manage_sandbox_private_endpoint_management_binding_0" {
+resource "google_project_iam_member" "gcp_role_register_sandbox_private_endpoint_management_binding_0" {
+  project = var.gcp_project
+  role    = var.gcp_manage_custom_roles ? google_project_iam_custom_role.gcp_role_register_sandbox_private_endpoint[0].name : format("projects/%s/roles/role_%s_register_sandbox_private_endpoint", var.gcp_project, local.gcp_custom_role_prefix)
+  member  = "serviceAccount:${google_service_account.management.email}"
+}
+
+resource "google_project_iam_member" "gcp_role_manage_sandbox_private_endpoint_management_binding_1" {
   project = var.gcp_project
   role    = var.gcp_manage_custom_roles ? google_project_iam_custom_role.gcp_role_manage_sandbox_private_endpoint[0].name : format("projects/%s/roles/role_%s_manage_sandbox_private_endpoint", var.gcp_project, local.gcp_custom_role_prefix)
   member  = "serviceAccount:${google_service_account.management.email}"
+
+  condition {
+    title       = "SandboxPrivateEndpointOnly"
+    description = "Limit to SandboxPrivateEndpointOnly"
+    expression  = "resource.name == \"projects/${var.gcp_project}/regions/${var.gcp_region}/addresses/${local.resource_prefix}-sbx-psc\" || resource.name == \"projects/${var.gcp_project}/regions/${var.gcp_region}/forwardingRules/${local.resource_prefix}-sbx-psc\""
+  }
 }
 
 resource "google_project_iam_custom_role" "gcp_role_service_account_quota_metadata" {
@@ -1780,17 +1917,23 @@ resource "google_vertex_ai_reasoning_engine" "agents_engine" {
     google_project_iam_custom_role.gcp_role_container_provision_inspect_clo_810962d4,
     google_project_iam_custom_role.gcp_role_container_provision_inspect_clo_57427f21,
     google_project_iam_custom_role.gcp_role_container_provision_inspect_clo_931128e1,
+    google_project_iam_custom_role.gcp_role_manage_container_link_load_balancer,
+    google_project_iam_custom_role.gcp_role_use_network_for_container_link_load_bala,
     google_project_iam_member.gcp_role_container_provision_inspect_clo_810962d4_management_binding_0,
     google_project_iam_member.gcp_role_container_provision_inspect_clo_57427f21_management_binding_1,
     google_project_iam_member.gcp_role_container_provision_inspect_clo_931128e1_management_binding_2,
+    google_project_iam_member.gcp_role_manage_container_link_load_balancer_management_binding_3,
+    google_project_iam_member.gcp_role_use_network_for_container_link_load_bala_management_binding_4,
     google_project_iam_custom_role.gcp_role_network_heartbeat,
     google_project_iam_member.gcp_role_network_heartbeat_management_binding_0,
     google_project_iam_custom_role.gcp_role_sandbox_heartbeat,
     google_project_iam_member.gcp_role_sandbox_heartbeat_management_binding_0,
     google_project_iam_custom_role.gcp_role_sandbox_management,
     google_project_iam_member.gcp_role_sandbox_management_management_binding_0,
+    google_project_iam_custom_role.gcp_role_register_sandbox_private_endpoint,
     google_project_iam_custom_role.gcp_role_manage_sandbox_private_endpoint,
-    google_project_iam_member.gcp_role_manage_sandbox_private_endpoint_management_binding_0,
+    google_project_iam_member.gcp_role_register_sandbox_private_endpoint_management_binding_0,
+    google_project_iam_member.gcp_role_manage_sandbox_private_endpoint_management_binding_1,
     google_project_iam_custom_role.gcp_role_service_account_quota_metadata,
     google_project_iam_member.gcp_role_service_account_quota_metadata_management_binding_0,
     google_project_iam_member.iam_serviceaccountviewer_management_binding_1,
@@ -1888,10 +2031,13 @@ resource "time_sleep" "gcp_iam_propagation" {
     google_project_iam_member.gcp_role_container_provision_inspect_clo_810962d4_management_binding_0,
     google_project_iam_member.gcp_role_container_provision_inspect_clo_57427f21_management_binding_1,
     google_project_iam_member.gcp_role_container_provision_inspect_clo_931128e1_management_binding_2,
+    google_project_iam_member.gcp_role_manage_container_link_load_balancer_management_binding_3,
+    google_project_iam_member.gcp_role_use_network_for_container_link_load_bala_management_binding_4,
     google_project_iam_member.gcp_role_network_heartbeat_management_binding_0,
     google_project_iam_member.gcp_role_sandbox_heartbeat_management_binding_0,
     google_project_iam_member.gcp_role_sandbox_management_management_binding_0,
-    google_project_iam_member.gcp_role_manage_sandbox_private_endpoint_management_binding_0,
+    google_project_iam_member.gcp_role_register_sandbox_private_endpoint_management_binding_0,
+    google_project_iam_member.gcp_role_manage_sandbox_private_endpoint_management_binding_1,
     google_project_iam_member.gcp_role_service_account_quota_metadata_management_binding_0,
     google_project_iam_member.iam_serviceaccountviewer_management_binding_1,
     google_project_iam_member.iam_roleviewer_management_binding_2,
@@ -1962,17 +2108,23 @@ resource "terraform_data" "deployment_registration" {
     google_project_iam_custom_role.gcp_role_container_provision_inspect_clo_810962d4,
     google_project_iam_custom_role.gcp_role_container_provision_inspect_clo_57427f21,
     google_project_iam_custom_role.gcp_role_container_provision_inspect_clo_931128e1,
+    google_project_iam_custom_role.gcp_role_manage_container_link_load_balancer,
+    google_project_iam_custom_role.gcp_role_use_network_for_container_link_load_bala,
     google_project_iam_member.gcp_role_container_provision_inspect_clo_810962d4_management_binding_0,
     google_project_iam_member.gcp_role_container_provision_inspect_clo_57427f21_management_binding_1,
     google_project_iam_member.gcp_role_container_provision_inspect_clo_931128e1_management_binding_2,
+    google_project_iam_member.gcp_role_manage_container_link_load_balancer_management_binding_3,
+    google_project_iam_member.gcp_role_use_network_for_container_link_load_bala_management_binding_4,
     google_project_iam_custom_role.gcp_role_network_heartbeat,
     google_project_iam_member.gcp_role_network_heartbeat_management_binding_0,
     google_project_iam_custom_role.gcp_role_sandbox_heartbeat,
     google_project_iam_member.gcp_role_sandbox_heartbeat_management_binding_0,
     google_project_iam_custom_role.gcp_role_sandbox_management,
     google_project_iam_member.gcp_role_sandbox_management_management_binding_0,
+    google_project_iam_custom_role.gcp_role_register_sandbox_private_endpoint,
     google_project_iam_custom_role.gcp_role_manage_sandbox_private_endpoint,
-    google_project_iam_member.gcp_role_manage_sandbox_private_endpoint_management_binding_0,
+    google_project_iam_member.gcp_role_register_sandbox_private_endpoint_management_binding_0,
+    google_project_iam_member.gcp_role_manage_sandbox_private_endpoint_management_binding_1,
     google_project_iam_custom_role.gcp_role_service_account_quota_metadata,
     google_project_iam_member.gcp_role_service_account_quota_metadata_management_binding_0,
     google_project_iam_member.iam_serviceaccountviewer_management_binding_1,
@@ -2087,7 +2239,7 @@ Names and purpose are authored documentation. Setup components below are derived
 | agents | agents |  | Frozen | google\_project\_iam\_custom\_role.gcp\_role\_sandbox\_templates, google\_vertex\_ai\_reasoning\_engine\_iam\_member.gcp\_role\_sandbox\_templates\_agents\_engine\_templates\_0, google\_artifact\_registry\_repository.agents\_image, google\_project\_iam\_custom\_role.gcp\_role\_sandbox\_image\_write, google\_artifact\_registry\_repository\_iam\_member.agents\_image\_write, google\_service\_account.agents\_preview, google\_project\_iam\_custom\_role.gcp\_role\_sandbox\_preview\_edge, google\_vertex\_ai\_reasoning\_engine\_iam\_member.gcp\_role\_sandbox\_preview\_edge\_agents\_engine\_preview\_0, google\_project\_iam\_custom\_role.gcp\_role\_sandbox\_preview\_sign, google\_service\_account\_iam\_member.agents\_preview\_sign\_operator\_sa |
 | Network | default-network | Provides the network and subnet connections used by application resources. | Frozen | google\_compute\_network.default\_network, google\_compute\_subnetwork.default\_network\_workload, google\_compute\_router.default\_network\_router, google\_compute\_router\_nat.default\_network\_nat, google\_compute\_firewall.default\_network\_internal, google\_compute\_subnetwork.default\_network\_sbx\_attachment, google\_compute\_network\_attachment.default\_network\_sbx\_attachment, google\_project\_service\_identity.default\_network\_sbx\_aiplatform\_agent, google\_project\_iam\_custom\_role.default\_network\_sbx\_attachment, google\_project\_iam\_member.default\_network\_sbx\_attachment\_agent, time\_sleep.default\_network\_sbx\_role\_propagation, google\_compute\_subnetwork.default\_network\_sbx\_gateway, google\_compute\_router.default\_network\_sbx\_gateway\_router, google\_compute\_router\_nat.default\_network\_sbx\_gateway\_nat, google\_compute\_firewall.default\_network\_sbx\_allow\_proxy, google\_compute\_firewall.default\_network\_sbx\_allow\_admin, google\_compute\_firewall.default\_network\_sbx\_deny\_attachment, google\_service\_account.default\_network\_sbx\_gateway, google\_project\_iam\_member.default\_network\_sbx\_gateway\_secrets, google\_compute\_instance.default\_network\_sbx\_gateway\_0, google\_compute\_instance.default\_network\_sbx\_gateway\_1 |
 | Sandbox egress gateway | sandbox-egress-gateway | Routes sandbox internet traffic through the configured egress policy. | Live |  |
-| Management identity | management | Grants ongoing management access within the deployment boundary. | Frozen | google\_service\_account.management, google\_project\_iam\_custom\_role.gcp\_role\_container\_heartbeat, google\_project\_iam\_member.gcp\_role\_container\_heartbeat\_management\_binding\_0, google\_project\_iam\_custom\_role.gcp\_role\_container\_provision\_inspect\_clo\_810962d4, google\_project\_iam\_custom\_role.gcp\_role\_container\_provision\_inspect\_clo\_57427f21, google\_project\_iam\_custom\_role.gcp\_role\_container\_provision\_inspect\_clo\_931128e1, google\_project\_iam\_member.gcp\_role\_container\_provision\_inspect\_clo\_810962d4\_management\_binding\_0, google\_project\_iam\_member.gcp\_role\_container\_provision\_inspect\_clo\_57427f21\_management\_binding\_1, google\_project\_iam\_member.gcp\_role\_container\_provision\_inspect\_clo\_931128e1\_management\_binding\_2, google\_project\_iam\_custom\_role.gcp\_role\_network\_heartbeat, google\_project\_iam\_member.gcp\_role\_network\_heartbeat\_management\_binding\_0, google\_project\_iam\_custom\_role.gcp\_role\_sandbox\_heartbeat, google\_project\_iam\_member.gcp\_role\_sandbox\_heartbeat\_management\_binding\_0, google\_project\_iam\_custom\_role.gcp\_role\_sandbox\_management, google\_project\_iam\_member.gcp\_role\_sandbox\_management\_management\_binding\_0, google\_project\_iam\_custom\_role.gcp\_role\_manage\_sandbox\_private\_endpoint, google\_project\_iam\_member.gcp\_role\_manage\_sandbox\_private\_endpoint\_management\_binding\_0, google\_project\_iam\_custom\_role.gcp\_role\_service\_account\_quota\_metadata, google\_project\_iam\_member.gcp\_role\_service\_account\_quota\_metadata\_management\_binding\_0, google\_project\_iam\_member.iam\_serviceaccountviewer\_management\_binding\_1, google\_project\_iam\_member.iam\_roleviewer\_management\_binding\_2, google\_project\_iam\_member.serviceusage\_serviceusageviewer\_management\_binding\_0, google\_project\_iam\_member.secretmanager\_viewer\_management\_binding\_0, google\_iam\_workload\_identity\_pool.management\_manager, google\_iam\_workload\_identity\_pool\_provider.management\_manager, google\_service\_account\_iam\_member.management\_manager |
+| Management identity | management | Grants ongoing management access within the deployment boundary. | Frozen | google\_service\_account.management, google\_project\_iam\_custom\_role.gcp\_role\_container\_heartbeat, google\_project\_iam\_member.gcp\_role\_container\_heartbeat\_management\_binding\_0, google\_project\_iam\_custom\_role.gcp\_role\_container\_provision\_inspect\_clo\_810962d4, google\_project\_iam\_custom\_role.gcp\_role\_container\_provision\_inspect\_clo\_57427f21, google\_project\_iam\_custom\_role.gcp\_role\_container\_provision\_inspect\_clo\_931128e1, google\_project\_iam\_custom\_role.gcp\_role\_manage\_container\_link\_load\_balancer, google\_project\_iam\_custom\_role.gcp\_role\_use\_network\_for\_container\_link\_load\_bala, google\_project\_iam\_member.gcp\_role\_container\_provision\_inspect\_clo\_810962d4\_management\_binding\_0, google\_project\_iam\_member.gcp\_role\_container\_provision\_inspect\_clo\_57427f21\_management\_binding\_1, google\_project\_iam\_member.gcp\_role\_container\_provision\_inspect\_clo\_931128e1\_management\_binding\_2, google\_project\_iam\_member.gcp\_role\_manage\_container\_link\_load\_balancer\_management\_binding\_3, google\_project\_iam\_member.gcp\_role\_use\_network\_for\_container\_link\_load\_bala\_management\_binding\_4, google\_project\_iam\_custom\_role.gcp\_role\_network\_heartbeat, google\_project\_iam\_member.gcp\_role\_network\_heartbeat\_management\_binding\_0, google\_project\_iam\_custom\_role.gcp\_role\_sandbox\_heartbeat, google\_project\_iam\_member.gcp\_role\_sandbox\_heartbeat\_management\_binding\_0, google\_project\_iam\_custom\_role.gcp\_role\_sandbox\_management, google\_project\_iam\_member.gcp\_role\_sandbox\_management\_management\_binding\_0, google\_project\_iam\_custom\_role.gcp\_role\_register\_sandbox\_private\_endpoint, google\_project\_iam\_custom\_role.gcp\_role\_manage\_sandbox\_private\_endpoint, google\_project\_iam\_member.gcp\_role\_register\_sandbox\_private\_endpoint\_management\_binding\_0, google\_project\_iam\_member.gcp\_role\_manage\_sandbox\_private\_endpoint\_management\_binding\_1, google\_project\_iam\_custom\_role.gcp\_role\_service\_account\_quota\_metadata, google\_project\_iam\_member.gcp\_role\_service\_account\_quota\_metadata\_management\_binding\_0, google\_project\_iam\_member.iam\_serviceaccountviewer\_management\_binding\_1, google\_project\_iam\_member.iam\_roleviewer\_management\_binding\_2, google\_project\_iam\_member.serviceusage\_serviceusageviewer\_management\_binding\_0, google\_project\_iam\_member.secretmanager\_viewer\_management\_binding\_0, google\_iam\_workload\_identity\_pool.management\_manager, google\_iam\_workload\_identity\_pool\_provider.management\_manager, google\_service\_account\_iam\_member.management\_manager |
 | Application secrets | secrets | Stores secrets delivered to application workloads. | Frozen | google\_project\_iam\_member.secretmanager\_secretaccessor\_operator\_sa\_secrets\_vault\_sandbox\_egress\_signing\_key\_read\_binding\_0, google\_project\_iam\_custom\_role.gcp\_role\_create\_secret\_manager\_secrets, google\_project\_iam\_custom\_role.gcp\_role\_write\_secret\_manager\_values, google\_project\_iam\_member.gcp\_role\_create\_secret\_manager\_secrets\_management\_secrets\_vault\_data\_write\_binding\_0, google\_project\_iam\_member.secretmanager\_secretversionadder\_management\_secrets\_vault\_data\_write\_binding\_1, google\_project\_iam\_member.gcp\_role\_write\_secret\_manager\_values\_management\_secrets\_vault\_data\_write\_binding\_2, google\_project\_iam\_member.secretmanager\_viewer\_management\_secrets\_vault\_heartbeat\_binding\_0 |
 | Service account (operator) | operator-sa | Grants application workloads the permissions declared by their permission profile. | Frozen | google\_service\_account.operator\_sa, google\_project\_iam\_custom\_role.gcp\_role\_sandbox\_execute, google\_project\_iam\_member.gcp\_role\_sandbox\_execute\_operator\_sa\_binding\_0, google\_project\_iam\_member.gcp\_role\_sandbox\_management\_operator\_sa\_binding\_0 |
 | Agent Platform engine (agents) | agents-engine | Hosts this sandbox in Google Cloud Agent Platform. | Frozen | google\_vertex\_ai\_reasoning\_engine.agents\_engine |
@@ -2116,7 +2268,7 @@ Common optional settings:
 - `telemetry_mode`: `off`, `auto`, or `approval-required`.
 - `heartbeats_mode`: `off` or `on`.
 - `advanced_settings_json`: complete advanced deployment settings JSON. Most installs should keep the generated default.
-- `advanced_settings_overlay_json`: partial advanced settings merged over package defaults, preserving generated values such as compute selections.
+- `advanced_settings_overlay_json`: partial advanced settings merged over package defaults. Compute merges per pool and per container: an entry here replaces that entry, and the others keep their generated defaults.
 
 GCP settings:
 

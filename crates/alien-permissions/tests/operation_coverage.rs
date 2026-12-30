@@ -341,6 +341,22 @@ fn critical_e2e_provider_operations_are_declared() {
             azure_predefined_roles: &[],
         },
         OperationCoverage {
+            // Creating a Private Service Connect forwarding rule registers it in Service
+            // Directory, creating the `goog-psc-default` namespace when it does not exist yet.
+            permission_set_id: "sandbox/private-endpoint",
+            aws_actions: &[],
+            gcp_permissions: &[
+                "compute.forwardingRules.pscCreate",
+                "servicedirectory.namespaces.create",
+                "servicedirectory.services.create",
+                "servicedirectory.services.delete",
+            ],
+            gcp_predefined_roles: &[],
+            azure_actions: &[],
+            azure_data_actions: &[],
+            azure_predefined_roles: &[],
+        },
+        OperationCoverage {
             // Setup-time Auto Scaling Group creation: zone placement reads offerings, and
             // launch progress is judged from scaling activities. The GCP offering preflight
             // reads the region's zones and each pool's machine type.

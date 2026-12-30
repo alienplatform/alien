@@ -1,4 +1,4 @@
-use crate::daemon_supervisor::{log_exporter_from_env, DaemonRuntime};
+use crate::daemon_supervisor::{log_exporter_from_env, DaemonExit, DaemonRuntime};
 use crate::error::{ErrorData, Result};
 use alien_error::{AlienError, Context, ContextError as _, IntoAlienError};
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,8 @@ pub struct LocalWorkerManager {
     lifecycle_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Map of daemon ID to runtime state (ephemeral)
     pub(crate) daemons: Arc<Mutex<HashMap<String, DaemonRuntime>>>,
+    /// How each daemon's last process ended; read once by its controller.
+    daemon_exits: Arc<Mutex<HashMap<String, DaemonExit>>>,
     /// Bindings provider for worker runtimes
     pub(crate) bindings_provider: Arc<dyn alien_bindings::BindingsProviderApi>,
 }
@@ -146,11 +148,13 @@ impl LocalWorkerManager {
     ) -> (Self, Option<tokio::task::JoinHandle<()>>) {
         let workers = Arc::new(Mutex::new(HashMap::new()));
         let daemons = Arc::new(Mutex::new(HashMap::new()));
+        let daemon_exits = Arc::new(Mutex::new(HashMap::new()));
 
         // Reap completed Daemons; controllers own resource recovery.
         let daemons_clone = daemons.clone();
+        let exits_clone = daemon_exits.clone();
         let background_task = tokio::spawn(async move {
-            Self::reap_daemons_loop(daemons_clone, shutdown_rx).await;
+            Self::reap_daemons_loop(daemons_clone, exits_clone, shutdown_rx).await;
         });
 
         let manager = Self {
@@ -158,6 +162,7 @@ impl LocalWorkerManager {
             workers,
             lifecycle_locks: Mutex::new(HashMap::new()),
             daemons,
+            daemon_exits,
             bindings_provider,
         };
 
@@ -167,6 +172,7 @@ impl LocalWorkerManager {
     /// Reap completed Daemons while controllers rebuild their desired environment.
     async fn reap_daemons_loop(
         daemons: Arc<Mutex<HashMap<String, DaemonRuntime>>>,
+        exits: Arc<Mutex<HashMap<String, DaemonExit>>>,
         mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
     ) {
         // Controllers restore Workers and their triggers together from the desired configuration.
@@ -189,7 +195,7 @@ impl LocalWorkerManager {
                     break;
                 }
                 _ = interval.tick() => {
-                    if let Err(e) = Self::reap_finished_daemons(&daemons).await {
+                    if let Err(e) = Self::reap_finished_daemons(&daemons, &exits).await {
                         warn!("Daemon reap failed: {:?}", e);
                     }
                 }
@@ -200,6 +206,7 @@ impl LocalWorkerManager {
     /// Reap finished daemons; their controllers rebuild the launch environment.
     async fn reap_finished_daemons(
         daemons: &Arc<Mutex<HashMap<String, DaemonRuntime>>>,
+        exits: &Arc<Mutex<HashMap<String, DaemonExit>>>,
     ) -> Result<()> {
         let daemon_ids: Vec<String> = {
             let daemons_guard = daemons.lock().await;
@@ -216,17 +223,31 @@ impl LocalWorkerManager {
             }
             let mut runtime = daemons_mut.remove(&daemon_id).unwrap();
             drop(daemons_mut);
-            match (&mut runtime.task_handle).await {
+            let reason = match (&mut runtime.task_handle).await {
                 Ok(Ok(())) => {
                     warn!(daemon_id = %daemon_id, "Daemon exited cleanly but unexpectedly; the controller will relaunch it");
+                    "Daemon process exited cleanly but unexpectedly".to_string()
                 }
                 Ok(Err(e)) => {
                     warn!(daemon_id = %daemon_id, error = ?e, "Daemon crashed; the controller will relaunch it");
+                    e.message.clone()
                 }
                 Err(e) => {
                     warn!(daemon_id = %daemon_id, error = ?e, "Daemon task panicked; the controller will relaunch it");
+                    format!("Daemon supervision task panicked: {e}")
                 }
-            }
+            };
+            let ran_for = (chrono::Utc::now() - runtime.started_at)
+                .to_std()
+                .unwrap_or_default();
+            exits.lock().await.insert(
+                daemon_id,
+                DaemonExit {
+                    reason,
+                    ran_for,
+                    stderr_tail: crate::daemon_supervisor::stderr_lines(&runtime.stderr_tail),
+                },
+            );
         }
 
         Ok(())
@@ -762,6 +783,8 @@ impl LocalWorkerManager {
 
     /// Stops a daemon runtime (keeps extracted image directory and metadata for recovery).
     pub async fn stop_daemon(&self, id: &str) -> Result<()> {
+        // A deliberate stop is not a crash for the controller to count.
+        self.daemon_exits.lock().await.remove(id);
         // Remove under the lock, then drain OUTSIDE it: the graceful stop can
         // take up to the daemon's stop grace period (30s default), and other
         // daemons' health checks, the crash monitor, and concurrent starts
@@ -917,6 +940,12 @@ impl LocalWorkerManager {
     pub async fn is_daemon_running(&self, id: &str) -> bool {
         let daemons = self.daemons.lock().await;
         daemons.contains_key(id)
+    }
+
+    /// How the daemon's last process ended, once. `None` when it was not seen
+    /// ending (a manager restart, a deliberate stop).
+    pub async fn take_daemon_exit(&self, id: &str) -> Option<DaemonExit> {
+        self.daemon_exits.lock().await.remove(id)
     }
 
     /// Returns the OS process id of a running daemon's app process, if known.
@@ -1192,6 +1221,14 @@ impl LocalWorkerManager {
                 message: format!("Failed to extract OCI image from tarball: {}", image_ref),
             })?;
 
+            verify_entrypoint_matches_host(
+                resource_kind,
+                worker_id,
+                &target_dir,
+                metadata.working_dir.as_deref(),
+                &metadata.runtime_command(),
+            )?;
+
             // Save metadata for runtime startup
             let worker_metadata = WorkerMetadata {
                 worker_id: worker_id.to_string(),
@@ -1235,7 +1272,8 @@ impl LocalWorkerManager {
                 "Pulling OCI image from remote registry"
             );
 
-            let current_target = alien_core::BinaryTarget::current_os();
+            let current_target = alien_core::BinaryTarget::try_current_os()
+                .map_err(|message| AlienError::new(ErrorData::Other { message }))?;
 
             // Use HTTP for localhost registries (embedded local registry, dev mode).
             let protocol =
@@ -1269,6 +1307,14 @@ impl LocalWorkerManager {
                     .context(ErrorData::Other {
                         message: format!("Failed to pull and extract OCI image: {}", image_ref),
                     })?;
+
+            verify_entrypoint_matches_host(
+                resource_kind,
+                worker_id,
+                &target_dir,
+                metadata.working_dir.as_deref(),
+                &metadata.runtime_command(),
+            )?;
 
             // Save metadata for runtime startup
             let worker_metadata = WorkerMetadata {
@@ -1378,6 +1424,54 @@ fn allocate_port_with_preference(saved_port: Option<u16>, resource_id: &str) -> 
     Ok(port)
 }
 
+/// Fail when the extracted entrypoint was built for another OS or CPU than this
+/// host. Without this a Linux image on a Mac extracts fine and then loops at
+/// spawn with no usable error.
+pub(crate) fn verify_entrypoint_matches_host(
+    resource_kind: &str,
+    resource_id: &str,
+    extracted_dir: &std::path::Path,
+    working_dir: Option<&str>,
+    runtime_command: &[String],
+) -> Result<()> {
+    let Some(first) = runtime_command.first() else {
+        return Ok(());
+    };
+    let work = match working_dir {
+        Some(dir) => extracted_dir.join(dir.trim_start_matches('/')),
+        None => extracted_dir.to_path_buf(),
+    };
+    let raw = std::path::Path::new(first);
+    let program = if raw.is_relative() {
+        work.join(raw)
+    } else if raw.exists() {
+        raw.to_path_buf()
+    } else {
+        extracted_dir.join(first.trim_start_matches('/'))
+    };
+    check_program_matches_host(resource_kind, resource_id, &program)
+}
+
+/// The same check for a resolved program path, used right before a spawn.
+pub(crate) fn check_program_matches_host(
+    resource_kind: &str,
+    resource_id: &str,
+    program: &std::path::Path,
+) -> Result<()> {
+    let host = alien_core::BinaryTarget::try_current_os()
+        .map_err(|message| AlienError::new(ErrorData::Other { message }))?;
+    match crate::host_binary::check_runs_on(program, crate::host_binary::Platform::of_target(host))
+    {
+        Ok(()) => Ok(()),
+        Err(image) => Err(AlienError::new(ErrorData::HostBinaryMismatch {
+            host: host.to_string(),
+            resource_kind: resource_kind.to_string(),
+            resource_id: resource_id.to_string(),
+            image,
+        })),
+    }
+}
+
 /// Pick the tarball to extract from an artifact directory. A native process can only exec
 /// the host's binary, so when the directory holds several per-target tarballs the host's
 /// must be chosen — another OS's binary would fail at spawn with an opaque exec error.
@@ -1386,7 +1480,8 @@ fn select_host_tarball(tarball_files: &[PathBuf]) -> Result<&PathBuf> {
     if tarball_files.len() == 1 {
         return Ok(&tarball_files[0]);
     }
-    let host = alien_core::BinaryTarget::current_os();
+    let host = alien_core::BinaryTarget::try_current_os()
+        .map_err(|message| AlienError::new(ErrorData::Other { message }))?;
     let host_tarball = format!("{}.oci.tar", host.runtime_platform_id());
     tarball_files
         .iter()
@@ -1410,6 +1505,71 @@ fn select_host_tarball(tarball_files: &[PathBuf]) -> Result<&PathBuf> {
 
 #[cfg(test)]
 mod tests {
+
+    fn foreign_executable() -> Vec<u8> {
+        // A Mach-O header on a Linux host, an ELF header on a Mac.
+        let host = alien_core::BinaryTarget::try_current_os().unwrap();
+        if host.oci_os() == "darwin" {
+            let mut h = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
+            h.resize(64, 0);
+            h[18] = 0xb7;
+            h
+        } else {
+            let mut h = vec![0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01];
+            h.resize(64, 0);
+            h
+        }
+    }
+
+    #[test]
+    fn an_entrypoint_built_for_another_os_is_refused_with_the_missing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("app")).unwrap();
+        std::fs::write(dir.path().join("app/agent"), foreign_executable()).unwrap();
+        let host = alien_core::BinaryTarget::try_current_os().unwrap();
+
+        let error = verify_entrypoint_matches_host(
+            "daemon",
+            "agent",
+            dir.path(),
+            Some("/app"),
+            &["./agent".to_string()],
+        )
+        .expect_err("a foreign executable must be refused");
+
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("release has no {host} build of daemon \"agent\"")),
+            "{message}"
+        );
+        assert!(message.contains("(image is "), "{message}");
+        // Not retried: the same image fails the same way.
+        assert!(!error.retryable, "{error:?}");
+    }
+
+    #[test]
+    fn a_host_binary_or_a_script_entrypoint_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("run.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        assert!(verify_entrypoint_matches_host(
+            "worker",
+            "w",
+            dir.path(),
+            None,
+            &["run.sh".to_string()]
+        )
+        .is_ok());
+        // A program resolved from PATH (not in the image) is left to the spawn.
+        assert!(verify_entrypoint_matches_host(
+            "worker",
+            "w",
+            dir.path(),
+            None,
+            &["bun".to_string()]
+        )
+        .is_ok());
+        assert!(verify_entrypoint_matches_host("worker", "w", dir.path(), None, &[]).is_ok());
+    }
     use super::*;
 
     /// A linked Redis binding is stored without its password, so startup must re-resolve it.

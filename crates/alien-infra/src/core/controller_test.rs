@@ -362,6 +362,7 @@ pub struct SingleControllerExecutor {
     // Public endpoint URL overrides for testing.
     public_endpoints: Option<alien_core::PublicEndpointUrls>,
     runtime_identity_audience: Option<String>,
+    deployment_token: Option<String>,
     // Stack and state
     desired_stack: Stack,
     stack_state: StackState,
@@ -465,7 +466,7 @@ impl SingleControllerExecutor {
                 .volume_restores(self.volume_restores.clone())
                 .deletion_policy(self.deletion_policy)
                 .manager_url("https://test-manager.alien.dev".to_string())
-                .deployment_token("test-deployment-token".to_string())
+                .maybe_deployment_token(self.deployment_token.clone())
                 .build()
                 .with_registry_hosts(&self.manager_url, &self.native_image_host),
             initial_setup_authority: self.initial_setup_authority,
@@ -728,7 +729,7 @@ impl SingleControllerExecutor {
             .volume_restores(self.volume_restores.clone())
             .deletion_policy(self.deletion_policy)
             .manager_url("https://test-manager.alien.dev".to_string())
-            .deployment_token("test-deployment-token".to_string())
+            .maybe_deployment_token(self.deployment_token.clone())
             .build()
             .with_registry_hosts(&self.manager_url, &self.native_image_host)
     }
@@ -890,6 +891,7 @@ pub struct SingleControllerExecutorBuilder {
     deletion_policy: alien_core::DeletionPolicy,
     public_endpoints: Option<alien_core::PublicEndpointUrls>,
     runtime_identity_audience: Option<String>,
+    deployment_token: Option<String>,
     dependencies: Vec<(ResourceRef, Resource, Box<dyn ResourceController>)>,
     dependency_lifecycles: HashMap<String, ResourceLifecycle>,
     stack_resources: Vec<(Resource, ResourceLifecycle)>,
@@ -939,6 +941,7 @@ impl SingleControllerExecutorBuilder {
             deletion_policy: alien_core::DeletionPolicy::Retain,
             public_endpoints: None,
             runtime_identity_audience: None,
+            deployment_token: Some("test-deployment-token".to_string()),
             dependencies: Vec::new(),
             dependency_lifecycles: HashMap::new(),
             stack_resources: Vec::new(),
@@ -1119,6 +1122,12 @@ impl SingleControllerExecutorBuilder {
     /// Enables bounded runtime identity in the actual controller context.
     pub fn runtime_identity_audience(mut self, audience: String) -> Self {
         self.runtime_identity_audience = Some(audience);
+        self
+    }
+
+    /// Builds the deployment config with no deployment token, as a verified-setup install has.
+    pub fn without_deployment_token(mut self) -> Self {
+        self.deployment_token = None;
         self
     }
 
@@ -1745,6 +1754,7 @@ impl SingleControllerExecutorBuilder {
             deletion_policy: self.deletion_policy,
             public_endpoints: self.public_endpoints,
             runtime_identity_audience: self.runtime_identity_audience,
+            deployment_token: self.deployment_token,
             desired_stack: stack,
             stack_state,
             registry: Arc::new(ResourceRegistry::with_built_ins()),

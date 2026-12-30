@@ -12,6 +12,7 @@ use alien_infra::setup_scaffolding::{
 use alien_infra::{
     DeploymentRegistries, HostRegistrations, RunningResourcePolicy, StackExecutor, StackStateExt,
 };
+use std::collections::HashSet;
 use tracing::{debug, info, warn};
 
 /// Handle InitialSetup status (deploy setup-owned Frozen resources)
@@ -56,6 +57,7 @@ pub async fn handle_initial_setup(
     // before the cluster's controller has started. Selection is a step of its own: the pick
     // and the cleared marker are saved at once, before any resource work, so a failure later
     // cannot persist the marker again and re-pick against quota that half-created machines use.
+    let first_import = runtime_metadata.first_setup_machines_unselected;
     if take_first_setup_selection(&mut runtime_metadata, current.platform) {
         let release_stack = current
             .target_release
@@ -86,11 +88,15 @@ pub async fn handle_initial_setup(
         } else {
             warn!("First-setup machine selection skipped: the deployment has no prepared stack or target release");
         }
+        lower_idle_pools_of_import(&mut runtime_metadata, &mut stack_state, current.platform);
         return Ok(first_setup_selection_result(
             current_cloned,
             stack_state,
             runtime_metadata,
         ));
+    }
+    if first_import {
+        lower_idle_pools_of_import(&mut runtime_metadata, &mut stack_state, current.platform);
     }
 
     let target_stack =
@@ -213,12 +219,33 @@ pub async fn handle_initial_setup(
         }
     }
 
+    let pending_recovery_updates = match runtime_metadata.initial_setup_authority {
+        InitialSetupAuthority::DirectSetup => match executor
+            .pending_recovery_updates(&step_result.next_state)
+            .context(ErrorData::StackExecutionFailed {
+                message: "Failed to determine outstanding setup recovery updates".to_string(),
+            }) {
+            Ok(pending) => pending,
+            Err(error) => {
+                return Ok(failed_keeping_record(
+                    current_cloned,
+                    step_result.next_state.clone(),
+                    runtime_metadata,
+                    error,
+                ));
+            }
+        },
+        // An imported setup never plans an update, so its failures stand.
+        InitialSetupAuthority::ImportedHandoff => HashSet::new(),
+    };
+
     // Compute status only for Frozen resources. A stack with no Frozen
     // resources can hand off immediately to Provisioning.
     let mut stack_status = compute_lifecycle_status(
         &target_stack,
         &step_result.next_state,
         ResourceLifecycle::Frozen,
+        &pending_recovery_updates,
     )
     .context(ErrorData::StackExecutionFailed {
         message: "Failed to compute initial setup status".to_string(),
@@ -312,11 +339,11 @@ pub async fn handle_initial_setup(
     } else if stack_status == StackStatus::Failure {
         info!("Initial setup failed");
 
-        let mut next_state = step_result.next_state;
-
-        let failed_resources: Vec<(String, String)> = next_state
+        let failed_resources: Vec<(String, String)> = step_result
+            .next_state
             .resources
             .values()
+            .filter(|r| !pending_recovery_updates.contains(r.config.id()))
             .filter(|r| {
                 r.lifecycle == Some(ResourceLifecycle::Frozen)
                     && matches!(
@@ -329,6 +356,7 @@ pub async fn handle_initial_setup(
             })
             .map(|r| (r.config.id().to_string(), r.resource_type.clone()))
             .collect();
+        let mut next_state = step_result.next_state;
 
         let failed_refs: Vec<(&str, &str)> = failed_resources
             .iter()
@@ -399,6 +427,53 @@ fn take_first_setup_selection(
     marked
         && platform == alien_core::Platform::Azure
         && metadata.initial_setup_authority == InitialSetupAuthority::ImportedHandoff
+}
+
+/// Registration prepares an import as if every workload were on, so its setup digest does not
+/// depend on the inputs. Before the cluster is created, the pools nothing runs on drop to zero.
+fn lower_idle_pools_of_import(
+    metadata: &mut alien_core::RuntimeMetadata,
+    stack_state: &mut StackState,
+    platform: alien_core::Platform,
+) {
+    if let Some(prepared) = metadata.prepared_stack.as_mut() {
+        if crate::idle_pools::lower_idle_pools(prepared, platform, None) {
+            carry_selection_into_imported_state(stack_state, prepared);
+        }
+    }
+}
+
+/// The same for a platform that records the imported release as current: its first rollout starts
+/// at UpdatePending, and InitialSetup never runs. The marker stays set on such an install, so what
+/// tells a first rollout apart is a cluster that was registered and not created yet. An install
+/// whose cluster runs keeps its machines. An automatic setup goes on to InitialSetup.
+///
+/// Only the registered cluster changes. A setup update is authorized for the digest of the stored
+/// stack, which includes its counts.
+pub(crate) fn lower_idle_pools_of_first_rollout(
+    metadata: &alien_core::RuntimeMetadata,
+    stack_state: &mut StackState,
+    platform: alien_core::Platform,
+) {
+    if !metadata.first_setup_machines_unselected || metadata.automatic_setup {
+        return;
+    }
+    let Some(mut prepared) = metadata.prepared_stack.clone() else {
+        return;
+    };
+    let created = stack_state.resources.values().any(|resource| {
+        resource
+            .config
+            .downcast_ref::<alien_core::ComputeCluster>()
+            .is_some()
+            && !matches!(
+                resource.status,
+                ResourceStatus::Pending | ResourceStatus::Provisioning
+            )
+    });
+    if !created && crate::idle_pools::lower_idle_pools(&mut prepared, platform, None) {
+        carry_selection_into_imported_state(stack_state, &prepared);
+    }
 }
 
 /// The imported state registers each cluster with the machines the stack was prepared with, and
@@ -561,11 +636,15 @@ fn compute_lifecycle_status(
     stack: &Stack,
     stack_state: &StackState,
     lifecycle: ResourceLifecycle,
+    pending_recovery_updates: &HashSet<&str>,
 ) -> alien_core::Result<StackStatus> {
     let statuses: Vec<ResourceStatus> = stack
         .resources()
         .filter(|(_, entry)| entry.lifecycle == lifecycle)
         .map(|(resource_id, _)| {
+            if pending_recovery_updates.contains(resource_id.as_str()) {
+                return ResourceStatus::Updating;
+            }
             stack_state
                 .resources
                 .get(resource_id)
@@ -837,8 +916,8 @@ mod tests {
     use alien_azure_clients::AzureClientConfigExt as _;
     use alien_bindings::{BindingsProvider, BindingsProviderApi};
     use alien_core::{
-        ClientConfig, EnvironmentVariablesSnapshot, Platform, RuntimeMetadata, SetupScaffolding,
-        StackSettings, Storage,
+        ClientConfig, EnvironmentVariablesSnapshot, Platform, ResourceRef, RuntimeMetadata,
+        SetupScaffolding, StackSettings, Storage, Worker, WorkerCode,
     };
     use alien_infra::{
         DefaultPlatformServiceProvider, MockPlatformServiceProvider, StackResourceStateExt,
@@ -2731,6 +2810,60 @@ mod tests {
     }
 
     #[test]
+    fn an_imports_idle_pool_drops_to_zero_in_the_plan_and_in_the_registered_state() {
+        use alien_core::{
+            CapacityGroup, CapacityGroupScalePolicy, ComputeChoiceRange, ComputeCluster,
+        };
+        let cluster = ComputeCluster::new("compute".to_string())
+            .capacity_group(CapacityGroup {
+                group_id: "extra".to_string(),
+                instance_type: Some("m7i.large".to_string()),
+                profile: None,
+                min_size: 1,
+                max_size: 1,
+                scale_policy: Some(CapacityGroupScalePolicy::Fixed {
+                    machines: ComputeChoiceRange {
+                        min: 0,
+                        max: 5,
+                        default: 0,
+                    },
+                }),
+                nested_virtualization: None,
+                data_disk_gib_range: None,
+            })
+            .build();
+        let mut stack_state = StackState::new(Platform::Aws);
+        stack_state.resources.insert(
+            "compute".to_string(),
+            alien_core::StackResourceState::new_pending(
+                "compute-cluster".to_string(),
+                alien_core::Resource::new(cluster.clone()),
+                Some(ResourceLifecycle::Frozen),
+                Vec::new(),
+            ),
+        );
+        let mut metadata = RuntimeMetadata {
+            prepared_stack: Some(
+                Stack::new("app".to_string())
+                    .add(cluster, ResourceLifecycle::Frozen)
+                    .build(),
+            ),
+            ..Default::default()
+        };
+
+        lower_idle_pools_of_import(&mut metadata, &mut stack_state, Platform::Aws);
+
+        let planned = &metadata.prepared_stack.unwrap().resources["compute"].config;
+        let registered = &stack_state.resources["compute"].config;
+        assert_eq!(planned, registered);
+        let group = &planned
+            .downcast_ref::<ComputeCluster>()
+            .unwrap()
+            .capacity_groups[0];
+        assert_eq!((group.min_size, group.max_size), (0, 1));
+    }
+
+    #[test]
     fn the_selecting_step_saves_the_pick_and_creates_nothing() {
         let untouched = StackState::new(Platform::Azure);
         let mut state =
@@ -3108,6 +3241,89 @@ mod tests {
             "unchanged failed runtime resource must resume, got {:?}",
             live.status
         );
+    }
+
+    /// A setup retry stays in progress while a resource that failed its first start waits for a
+    /// dependency the same setup is still updating.
+    #[tokio::test]
+    async fn a_setup_retry_finishes_the_dependency_a_failed_create_waits_for() {
+        let image_worker = |id: &str, image: &str| {
+            Worker::new(id.to_string())
+                .code(WorkerCode::Image {
+                    image: image.to_string(),
+                })
+                .permissions("default".to_string())
+                .build()
+        };
+        let setup_stack = |image: &str, agent: Worker| {
+            let mut stack = Stack::new("test".to_string())
+                .add(
+                    image_worker("setup-machines", image),
+                    ResourceLifecycle::Frozen,
+                )
+                .add(agent, ResourceLifecycle::Frozen)
+                .build();
+            stack.resources["setup-agent"]
+                .dependencies
+                .push(ResourceRef::new("worker".into(), "setup-machines"));
+            stack
+        };
+        let settle = |mut state: DeploymentState| async move {
+            for _ in 0..40 {
+                if state.status != DeploymentStatus::InitialSetup {
+                    break;
+                }
+                state = handle_initial_setup(
+                    state,
+                    config(),
+                    ClientConfig::Test,
+                    Arc::new(DefaultPlatformServiceProvider::default()),
+                )
+                .await
+                .expect("setup step")
+                .state;
+            }
+            state
+        };
+
+        let mut broken = image_worker("setup-agent", "test:v1");
+        broken
+            .environment
+            .insert("SIMULATE_STAY_EXHAUSTION".into(), "2".into());
+        let mut state = settle(resumed_test_setup(
+            StackState::new(Platform::Test),
+            setup_stack("test:v1", broken),
+        ))
+        .await;
+        assert_eq!(state.status, DeploymentStatus::InitialSetupFailed);
+        let resources = &state.stack_state.as_ref().unwrap().resources;
+        assert_eq!(resources["setup-machines"].status, ResourceStatus::Running);
+        assert_eq!(
+            resources["setup-agent"].status,
+            ResourceStatus::ProvisionFailed
+        );
+
+        let corrected = setup_stack("test:v2", image_worker("setup-agent", "test:v2"));
+        state.runtime_metadata.as_mut().unwrap().prepared_stack = Some(corrected.clone());
+        let resumed = retry_failed_setup_resources(
+            state.stack_state.as_mut().unwrap(),
+            state.runtime_metadata.as_ref().unwrap(),
+            &config(),
+        )
+        .expect("accept the retry");
+        assert!(
+            resumed.is_empty(),
+            "the changed create is left to the executor, resumed {resumed:?}"
+        );
+        state.status = DeploymentStatus::InitialSetup;
+        let state = settle(state).await;
+
+        assert_eq!(state.status, DeploymentStatus::Provisioning);
+        for id in ["setup-machines", "setup-agent"] {
+            let resource = &state.stack_state.as_ref().unwrap().resources[id];
+            assert_eq!(resource.status, ResourceStatus::Running);
+            assert_eq!(resource.config, corrected.resources[id].config);
+        }
     }
 
     #[tokio::test]

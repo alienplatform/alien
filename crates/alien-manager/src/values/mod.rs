@@ -32,7 +32,7 @@ pub use generated::{with_generated_inputs, GeneratedInputs};
 pub use hydrate::hydrate_held_values;
 pub use limiter::VerifyLimiter;
 pub use standalone::StandaloneValueAccess;
-pub use state::HeldValues;
+pub use state::{with_release_stack, HeldValues};
 pub use types::{
     ScopeKind, SlotSelection, StoredValue, ValueKind, ValueMeta, ValueScope, ValueSlot,
     MAX_VALUE_BYTES,

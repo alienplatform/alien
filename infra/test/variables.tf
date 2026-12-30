@@ -205,30 +205,6 @@ variable "e2e_eks_kubernetes_version" {
   default     = "1.35"
 }
 
-variable "e2e_gke_cluster_name" {
-  description = "Shared GKE cluster name for Terraform GKE Helm E2Es."
-  type        = string
-  default     = ""
-}
-
-variable "e2e_gke_cluster_location" {
-  description = "Shared GKE cluster region or zone for Terraform GKE Helm E2Es."
-  type        = string
-  default     = ""
-}
-
-variable "e2e_gke_kube_context" {
-  description = "Optional kubeconfig context for the shared GKE cluster."
-  type        = string
-  default     = ""
-}
-
-variable "e2e_gke_release_channel" {
-  description = "GKE release channel for the shared GKE cluster."
-  type        = string
-  default     = "RAPID"
-}
-
 variable "e2e_aks_cluster_name" {
   description = "Shared AKS cluster name for Terraform AKS Helm E2Es."
   type        = string

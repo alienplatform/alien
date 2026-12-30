@@ -11,9 +11,10 @@ use crate::{
     emitter::{TfEmitter, TfFragment},
     emitters::aws::helpers::{
         downcast, emit_iam_role_policy_for_target_with_label, emit_iam_role_policy_stub,
-        iam_policy_name_sanitize, required_label, stack_permission_context,
-        without_stack_policy_copies,
+        iam_policy_name_sanitize, iam_role_name_template, jsonencode, required_label,
+        stack_permission_context, tags, without_stack_policy_copies,
     },
+    emitters::aws::service_account::{compute_node_role_arns, trust_assume_role_policy},
     expr,
 };
 use alien_core::{
@@ -117,14 +118,19 @@ impl TfEmitter for AwsVaultEmitter {
         {
             emit_sandbox_gateway_replica_secret(&mut fragment, required_label(ctx)?);
         }
+        if has_daemon_secrets_reader(ctx, vault) {
+            emit_daemon_secrets_reader(&mut fragment, ctx, required_label(ctx)?);
+            fragment.minimum_setup_import_format_version =
+                alien_core::import::DAEMON_SECRETS_READER_SETUP_IMPORT_FORMAT_VERSION;
+        }
 
         Ok(fragment)
     }
 
     fn emit_import_ref(&self, ctx: &EmitContext<'_>) -> Result<Expression> {
         let vault = downcast::<Vault>(ctx, Vault::RESOURCE_TYPE)?;
-        let _ = required_label(ctx)?;
-        Ok(expr::object([
+        let label = required_label(ctx)?;
+        let mut fields = vec![
             (
                 "accountId",
                 expr::raw("data.aws_caller_identity.current.account_id"),
@@ -134,7 +140,14 @@ impl TfEmitter for AwsVaultEmitter {
                 "parameterPrefix",
                 expr::template(format!("${{local.resource_prefix}}-{}", vault.id())),
             ),
-        ]))
+        ];
+        if has_daemon_secrets_reader(ctx, vault) {
+            fields.push((
+                "daemonSecretsRoleArn",
+                expr::traversal(["aws_iam_role", &daemon_secrets_reader_label(label), "arn"]),
+            ));
+        }
+        Ok(expr::object(fields))
     }
 
     fn emit_binding_ref(&self, ctx: &EmitContext<'_>) -> Result<Option<Expression>> {
@@ -197,6 +210,67 @@ fn emit_sandbox_gateway_replica_secret(fragment: &mut TfFragment, label: &str) {
             attr(
                 "secret_string",
                 expr::raw(format!("random_password.{name}.result")),
+            ),
+        ],
+    ));
+}
+
+/// Whether this vault carries the role that reads host daemons' secrets
+/// ([`alien_core::DAEMON_SECRETS_PROFILE`]).
+fn has_daemon_secrets_reader(ctx: &EmitContext<'_>, vault: &Vault) -> bool {
+    vault.id() == alien_core::SECRETS_VAULT_ID
+        && alien_core::setup_has_daemon_secrets_reader(ctx.stack, ctx.targets_kubernetes)
+}
+
+fn daemon_secrets_reader_label(vault_label: &str) -> String {
+    format!("{vault_label}_daemon_secrets")
+}
+
+/// The role the machine agent reads host daemons' secrets with. Only this deployment's machine
+/// roles may assume it, and it reads only the values written for host daemons in this vault.
+fn emit_daemon_secrets_reader(fragment: &mut TfFragment, ctx: &EmitContext<'_>, label: &str) {
+    let role = daemon_secrets_reader_label(label);
+    let profile = alien_core::DAEMON_SECRETS_PROFILE;
+    fragment.resource_blocks.push(resource_block(
+        "aws_iam_role",
+        &role,
+        [
+            attr("name", iam_role_name_template(&format!("{profile}-sa"))),
+            attr(
+                "assume_role_policy",
+                trust_assume_role_policy(&[], compute_node_role_arns(ctx)),
+            ),
+            attr("tags", tags(ctx, "vault")),
+        ],
+    ));
+    fragment.resource_blocks.push(resource_block(
+        "aws_iam_role_policy",
+        &role,
+        [
+            attr("name", Expression::String(format!("read-{profile}"))),
+            attr("role", expr::traversal(["aws_iam_role", &role, "id"])),
+            attr(
+                "policy",
+                jsonencode(expr::object([
+                    ("Version", Expression::String("2012-10-17".to_string())),
+                    (
+                        "Statement",
+                        Expression::Array(vec![expr::object([
+                            ("Effect", Expression::String("Allow".to_string())),
+                            ("Action", Expression::String("ssm:GetParameter".to_string())),
+                            (
+                                "Resource",
+                                expr::template(format!(
+                                    "arn:aws:ssm:${{data.aws_region.current.region}}:${{data.aws_caller_identity.current.account_id}}:parameter/{}",
+                                    alien_core::vault_naming::parameter_store_parameter_name(
+                                        &format!("${{local.resource_prefix}}-{}", alien_core::SECRETS_VAULT_ID),
+                                        &format!("{}*", alien_core::machine_workload_secret_prefix(profile)),
+                                    ),
+                                )),
+                            ),
+                        ])]),
+                    ),
+                ])),
             ),
         ],
     ));

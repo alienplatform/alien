@@ -15,6 +15,87 @@ use std::{
 };
 use tracing::{debug, info, warn};
 
+/// An applied setup import is installed whether or not the rollout it prepared succeeds: the
+/// cloud already holds its frozen resources and permissions. When the update that consumed the
+/// import (the authorization names the pending release) ends without converging, make the
+/// import's setup the installed baseline: frozen resources and permissions come from the pending
+/// stack, live resources stay as the last good release left them. The authorization is spent;
+/// the baseline now equals the setup it authorized, so a retry has no setup delta.
+pub fn adopt_applied_setup(runtime_metadata: &mut alien_core::RuntimeMetadata) {
+    let applied = match (
+        runtime_metadata.setup_update_authorization.as_ref(),
+        runtime_metadata.pending_prepared_release_id.as_ref(),
+        runtime_metadata.pending_prepared_stack.as_ref(),
+    ) {
+        (Some(authorization), Some(pending_release_id), Some(pending))
+            if &authorization.release_id == pending_release_id =>
+        {
+            pending
+        }
+        _ => return,
+    };
+    let Some(installed) = runtime_metadata.prepared_stack.as_mut() else {
+        return;
+    };
+    installed
+        .resources
+        .retain(|_, entry| entry.lifecycle != ResourceLifecycle::Frozen);
+    for (id, entry) in applied.resources() {
+        if entry.lifecycle == ResourceLifecycle::Frozen {
+            installed.resources.insert(id.clone(), entry.clone());
+        }
+    }
+    installed.permissions = applied.permissions.clone();
+    adopt_applied_sandbox_setup_inputs(installed, applied);
+    info!("Adopted the applied setup import as the installed baseline");
+    runtime_metadata.setup_update_authorization = None;
+}
+
+/// A Live sandbox's setup-owned inputs (egress, image permissions, private base image) are applied
+/// by setup too, so the applied import installed them. Copy those fields onto the installed
+/// sandbox, keeping its runtime fields. The result is checked against the very inputs
+/// `SandboxSetupInputsUnchangedCheck` compares; if the copy does not reproduce them (the image
+/// moved in a way the inputs see), the pending sandbox is adopted whole, so the two cannot drift.
+fn adopt_applied_sandbox_setup_inputs(installed: &mut Stack, applied: &Stack) {
+    use alien_core::{sandbox_setup_inputs::comparable_aws_sandbox_setup_inputs, Sandbox};
+    let ids: Vec<String> = applied
+        .resources()
+        .filter(|(_, entry)| entry.lifecycle != ResourceLifecycle::Frozen)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in ids {
+        let (Some(applied_entry), Some(installed_entry)) =
+            (applied.resources.get(&id), installed.resources.get(&id))
+        else {
+            continue;
+        };
+        let (Some(applied_sandbox), Some(installed_sandbox)) = (
+            applied_entry.config.downcast_ref::<Sandbox>(),
+            installed_entry.config.downcast_ref::<Sandbox>(),
+        ) else {
+            continue;
+        };
+        let applied_inputs =
+            comparable_aws_sandbox_setup_inputs(applied, applied_sandbox, applied_entry.lifecycle);
+        let mut adopted = installed_sandbox.clone();
+        adopted.egress = applied_sandbox.egress.clone();
+        adopted.image_permissions = applied_sandbox.image_permissions.clone();
+        adopted.private_base_image = applied_sandbox.private_base_image.clone();
+        let installed_lifecycle = installed_entry.lifecycle;
+        let reproduced =
+            comparable_aws_sandbox_setup_inputs(installed, &adopted, installed_lifecycle)
+                == applied_inputs;
+        let Some(entry) = installed.resources.get_mut(&id) else {
+            continue;
+        };
+        if reproduced {
+            entry.config = alien_core::Resource::new(adopted);
+        } else {
+            *entry = applied_entry.clone();
+        }
+    }
+}
+
 /// How often an update re-reads the resources it is not touching.
 const UNTOUCHED_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -209,6 +290,14 @@ pub async fn handle_update_pending(
             message: "Stack state required for update".to_string(),
         })
     })?;
+
+    if let Some(metadata) = current.runtime_metadata.as_ref() {
+        crate::initial_setup::lower_idle_pools_of_first_rollout(
+            metadata,
+            &mut stack_state,
+            current.platform,
+        );
+    }
 
     // Older deployments may not have saved a prepared stack. Keep release-based
     // compatibility checks and allocation pruning for those deployments.
@@ -432,6 +521,7 @@ pub async fn handle_update_pending(
     .into_iter()
     .filter(|id| !existing_resource_ids.contains(id))
     .collect::<Vec<_>>();
+    let target_ids: HashSet<String> = mutated_stack.resources.keys().cloned().collect();
     let mut mutated_stack = crate::pending::strip_declined_live_resources(
         mutated_stack,
         &config.input_values,
@@ -440,6 +530,20 @@ pub async fn handle_update_pending(
         current.platform,
     )?;
     alien_core::remove_declined_live_resources(&mut mutated_stack, &unused_identities);
+    let installed_pools = crate::idle_pools::with_pools_at_zero(
+        old_stack_for_comparison
+            .as_deref()
+            .unwrap_or(&nothing_installed),
+        &stack_state,
+    );
+    crate::idle_pools::lower_idle_pools(
+        &mut mutated_stack,
+        current.platform,
+        Some(crate::idle_pools::InstalledPools {
+            stack: &installed_pools,
+            target_ids: &target_ids,
+        }),
+    );
     // The update installs nothing for a frozen input reference that resolves to no value; the
     // recorded target must not keep it (a later answer listing values would compare equal).
     alien_preflights::compatibility::resolve_empty_frozen_input_references(
@@ -536,6 +640,7 @@ fn refuse_changes_requiring_setup(
              credentials that set it up",
                 changes.join("; ")
             ),
+            data_changes: Vec::new(),
         },
     ))
     .context(ErrorData::PreflightChecksFailed)
@@ -592,6 +697,7 @@ pub async fn handle_updating(
                     target_release_id = %target,
                     "A newer release arrived while waiting for secrets; preparing it"
                 );
+                adopt_applied_setup(&mut runtime_metadata);
                 runtime_metadata.pending_prepared_stack = None;
                 runtime_metadata.pending_prepared_release_id = None;
                 runtime_metadata.resources_waiting_for_secrets.clear();
@@ -627,6 +733,7 @@ pub async fn handle_updating(
                     target_release_id = %target,
                     "A newer release arrived while the update waits in an interruptible state; preparing it"
                 );
+                adopt_applied_setup(&mut runtime_metadata);
                 runtime_metadata.pending_prepared_stack = None;
                 runtime_metadata.pending_prepared_release_id = None;
                 next.status = DeploymentStatus::UpdatePending;
@@ -1033,11 +1140,11 @@ pub async fn handle_updating(
     } else if stack_status == StackStatus::Failure {
         info!("Update failed");
 
-        let mut next_state = step_result.next_state;
-
-        let failed_resources: Vec<(String, String)> = next_state
+        let failed_resources: Vec<(String, String)> = step_result
+            .next_state
             .resources
             .values()
+            .filter(|r| !pending_recovery_updates.contains(r.config.id()))
             .filter(|r| {
                 matches!(
                     r.status,
@@ -1049,6 +1156,7 @@ pub async fn handle_updating(
             })
             .map(|r| (r.config.id().to_string(), r.resource_type.clone()))
             .collect();
+        let mut next_state = step_result.next_state;
 
         let failed_refs: Vec<(&str, &str)> = failed_resources
             .iter()
@@ -1095,9 +1203,11 @@ pub async fn handle_updating(
                     Some(resource_errors) => resource_errors.context(superseded_failure),
                     None => AlienError::new(superseded_failure),
                 };
-            // The failed stack was never installed: the installed baseline and the current
-            // release stay as they were. Drop its prepared stack too, so nothing that checks
-            // for a pending stack sees the superseded one.
+            // The failed stack's live resources were never installed: the current release and
+            // the live baseline stay as they were. An applied setup import is installed, and
+            // its frozen set becomes the baseline. Drop the prepared stack, so nothing that
+            // checks for a pending stack sees the superseded one.
+            adopt_applied_setup(&mut runtime_metadata);
             runtime_metadata.pending_prepared_stack = None;
             runtime_metadata.pending_prepared_release_id = None;
             next.status = DeploymentStatus::UpdatePending;
@@ -1113,6 +1223,10 @@ pub async fn handle_updating(
             });
         }
 
+        // A failure that waits for setup says setup is incomplete, so nothing is adopted.
+        if setup_required.is_none() {
+            adopt_applied_setup(&mut runtime_metadata);
+        }
         next.status = DeploymentStatus::UpdateFailed;
         next.error = setup_required.map(AlienError::into_generic);
         next.stack_state = Some(next_state);
@@ -1694,6 +1808,763 @@ mod tests {
         }
     }
 
+    /// A new AWS install whose pool chooses its machine automatically, with an ungated
+    /// 2 vCPU daemon next to a 2 vCPU container behind an input the deployer turned on.
+    /// Setup plans without input values, as a setup template does; the first deployment then
+    /// prepares the release against what setup installed, with the values.
+    mod automatic_machine_with_a_turned_on_gated_container {
+        use super::super::*;
+        use alien_aws_clients::{AwsClientConfig, AwsClientConfigExt as _};
+        use alien_core::{
+            AwsServiceOverrides, ClientConfig, ComputeBackend, ComputeCluster,
+            ComputePoolSelection, ComputeSettings, Container, ContainerCode, Daemon, DaemonCode,
+            DeploymentState, EnvironmentVariablesSnapshot, ExternalBindings, HorizonConfig,
+            PermissionProfile, ReleaseInfo, ResourceSpec, RuntimeMetadata, StackInputDefinition,
+            StackResourceState, StackSettings,
+        };
+
+        fn source() -> Stack {
+            let spec = |value: &str| ResourceSpec {
+                min: value.to_string(),
+                desired: value.to_string(),
+            };
+            let daemon = Daemon::new("agent".to_string())
+                .code(DaemonCode::Image {
+                    image: "test:latest".to_string(),
+                })
+                .cpu(spec("2"))
+                .memory(spec("1Gi"))
+                .cluster("compute".to_string())
+                .permissions("agent".to_string())
+                .build();
+            let mut worker = Container::new("worker".to_string())
+                .code(ContainerCode::Image {
+                    image: "test:latest".to_string(),
+                })
+                .cpu(spec("2"))
+                .memory(spec("2Gi"))
+                .permissions("worker".to_string())
+                .build();
+            worker.replicas = Some(1);
+            let mut stack = Stack::new("gated-worker".to_string())
+                .permission("agent", PermissionProfile::new())
+                .permission("worker", PermissionProfile::new())
+                .add(
+                    ComputeCluster::new("compute".to_string()).build(),
+                    ResourceLifecycle::Frozen,
+                )
+                .add(daemon, ResourceLifecycle::Live)
+                .add(worker, ResourceLifecycle::Live)
+                .build();
+            stack.resources.get_mut("worker").unwrap().enabled_when = Some("workerEnabled".into());
+            stack.inputs.push(StackInputDefinition::deployer_boolean(
+                "workerEnabled",
+                "Worker",
+                "Run the worker",
+                Some(false),
+            ));
+            stack
+        }
+
+        const CAPACITY_REFUSAL: &str = "Pool 'general' needs 4.00 vCPU and 3.0 GiB on each machine (daemons 'agent': 2.00 vCPU, 1.0 GiB; largest container replica 'worker': 2.00 vCPU, 2.0 GiB) but machine type m7g.xlarge has 3.50 vCPU";
+
+        fn config_with_machine(
+            machine: Option<&str>,
+            worker_enabled: Option<bool>,
+        ) -> DeploymentConfig {
+            let mut config = DeploymentConfig::builder()
+                .stack_settings(StackSettings {
+                    compute: Some(ComputeSettings {
+                        containers: Default::default(),
+                        pools: [(
+                            "general".to_string(),
+                            ComputePoolSelection::Fixed {
+                                machines: 2,
+                                machine: machine.map(str::to_string),
+                                failure_domains: None,
+                                data_disk_gib: None,
+                            },
+                        )]
+                        .into(),
+                    }),
+                    ..StackSettings::default()
+                })
+                .environment_variables(EnvironmentVariablesSnapshot {
+                    variables: vec![],
+                    hash: String::new(),
+                    created_at: String::new(),
+                })
+                .external_bindings(ExternalBindings::default())
+                .allow_frozen_changes(false)
+                .compute_backend(ComputeBackend::Horizon(HorizonConfig {
+                    url: "https://containers.example.com".to_string(),
+                    horizon_machine_image: None,
+                    clusters: Default::default(),
+                }))
+                .build();
+            if let Some(enabled) = worker_enabled {
+                config
+                    .input_values
+                    .insert("workerEnabled".into(), serde_json::json!(enabled));
+            }
+            config
+        }
+
+        fn machine(stack: &Stack) -> String {
+            stack.resources["compute"]
+                .config
+                .downcast_ref::<ComputeCluster>()
+                .unwrap()
+                .capacity_groups
+                .iter()
+                .find(|group| group.group_id == "general")
+                .and_then(|group| group.instance_type.clone())
+                .unwrap()
+        }
+
+        /// Setup's plan (no input values, as a setup template), recorded as installed, then the
+        /// first deployment's preparation of the same release with `worker_enabled`.
+        async fn first_deployment(worker_enabled: bool) -> (String, Result<DeploymentStepResult>) {
+            first_deployment_on(None, worker_enabled).await
+        }
+
+        async fn first_deployment_on(
+            machine_choice: Option<&str>,
+            worker_enabled: bool,
+        ) -> (String, Result<DeploymentStepResult>) {
+            first_deployment_of(machine_choice, false, worker_enabled).await
+        }
+
+        async fn first_deployment_of(
+            machine_choice: Option<&str>,
+            declares_pool: bool,
+            worker_enabled: bool,
+        ) -> (String, Result<DeploymentStepResult>) {
+            prepare(Case {
+                machine_choice,
+                declares_pool,
+                worker_enabled,
+                ..Case::default()
+            })
+            .await
+        }
+
+        #[derive(Default)]
+        struct Case<'a> {
+            /// The deployment's saved machine, or `None` for Automatic.
+            machine_choice: Option<&'a str>,
+            /// The release's cluster already declares the pool as setup materialized it, with
+            /// the worker placed on it: the cluster mutation then has nothing to change.
+            declares_pool: bool,
+            worker_enabled: bool,
+            /// The deployment ran before: the agent runs, and the worker has this status.
+            worker_status: Option<ResourceStatus>,
+            /// The release adds a 2 vCPU daemon `logs` on the pool.
+            adds_logs_daemon: bool,
+            /// The worker declares a CPU range and the deployment saved a choice in it.
+            worker_cpu_choice: bool,
+            /// The deployment failed and the user asked for a retry: the failed status
+            /// accepts it first, then the preparation runs again.
+            retry: bool,
+        }
+
+        /// Setup's plan (no input values, as a setup template), recorded as installed, then the
+        /// preparation of the case's release.
+        async fn prepare(case: Case<'_>) -> (String, Result<DeploymentStepResult>) {
+            let Case {
+                machine_choice,
+                declares_pool,
+                worker_enabled,
+                worker_status,
+                adds_logs_daemon,
+                worker_cpu_choice,
+                retry,
+            } = case;
+            let server = httpmock::MockServer::start_async().await;
+            server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::POST);
+                    then.status(200).body("{}");
+                })
+                .await;
+            let client = ClientConfig::Aws(Box::new(AwsClientConfig {
+                service_overrides: Some(AwsServiceOverrides {
+                    endpoints: [("servicequotas".into(), server.base_url())].into(),
+                }),
+                ..AwsClientConfig::mock()
+            }));
+            let state = StackState::with_resource_prefix(Platform::Aws, "test".to_string());
+            let setup = alien_preflights::runner::PreflightRunner::new()
+                .apply_mutations(source(), &state, &config_with_machine(machine_choice, None))
+                .await
+                .expect("setup plans the stack");
+            let mut installed = state;
+            for (id, entry) in setup.resources() {
+                if entry.lifecycle == ResourceLifecycle::Frozen {
+                    let mut resource = StackResourceState::new_pending(
+                        entry.config.resource_type().to_string(),
+                        entry.config.clone(),
+                        Some(ResourceLifecycle::Frozen),
+                        entry.dependencies.clone(),
+                    );
+                    resource.status = ResourceStatus::Running;
+                    resource.internal_state = Some(serde_json::json!({ "state": "ready" }));
+                    installed.resources.insert(id.clone(), resource);
+                }
+            }
+            if let Some(worker_status) = worker_status {
+                for (id, status) in [
+                    ("agent", ResourceStatus::Running),
+                    ("worker", worker_status),
+                ] {
+                    let entry = &setup.resources[id];
+                    let mut resource = StackResourceState::new_pending(
+                        entry.config.resource_type().to_string(),
+                        entry.config.clone(),
+                        Some(ResourceLifecycle::Live),
+                        entry.dependencies.clone(),
+                    );
+                    resource.status = status;
+                    resource.internal_state = Some(serde_json::json!({ "state": "ready" }));
+                    installed.resources.insert(id.to_string(), resource);
+                }
+            }
+            let mut release_stack = source();
+            if adds_logs_daemon {
+                let logs = Daemon::new("logs".to_string())
+                    .code(DaemonCode::Image {
+                        image: "test:latest".to_string(),
+                    })
+                    .cpu(ResourceSpec {
+                        min: "2".to_string(),
+                        desired: "2".to_string(),
+                    })
+                    .memory(ResourceSpec {
+                        min: "1Gi".to_string(),
+                        desired: "1Gi".to_string(),
+                    })
+                    .cluster("compute".to_string())
+                    .permissions("agent".to_string())
+                    .build();
+                let mut entry = release_stack.resources["agent"].clone();
+                entry.config = alien_core::Resource::new(logs);
+                release_stack.resources.insert("logs".to_string(), entry);
+            }
+            let mut config = config_with_machine(machine_choice, Some(worker_enabled));
+            if worker_cpu_choice {
+                release_stack
+                    .resources
+                    .get_mut("worker")
+                    .unwrap()
+                    .config
+                    .downcast_mut::<Container>()
+                    .unwrap()
+                    .resource_choices = Some(alien_core::ContainerResourceChoices {
+                    cpu: Some(alien_core::ResourceChoiceRange {
+                        min: "1".into(),
+                        max: "2".into(),
+                        default: "2".into(),
+                    }),
+                    memory: None,
+                });
+                config.stack_settings.compute.as_mut().unwrap().containers =
+                    serde_json::from_value(serde_json::json!({ "worker": { "cpu": 2 } })).unwrap();
+            }
+            if declares_pool {
+                release_stack.resources.get_mut("compute").unwrap().config =
+                    setup.resources["compute"].config.clone();
+                let worker = release_stack
+                    .resources
+                    .get_mut("worker")
+                    .unwrap()
+                    .config
+                    .downcast_mut::<Container>()
+                    .unwrap();
+                worker.cluster = Some("compute".to_string());
+                worker.pool = Some("general".to_string());
+            }
+            let release = |id: &str| ReleaseInfo {
+                release_id: Some(id.to_string()),
+                version: None,
+                description: None,
+                stack: release_stack.clone(),
+                signed: None,
+                signer_lists: Vec::new(),
+            };
+            let mut current = DeploymentState {
+                status: DeploymentStatus::UpdatePending,
+                platform: Platform::Aws,
+                current_release: Some(release("rel_setup")),
+                target_release: Some(release("rel_next")),
+                stack_state: Some(installed),
+                error: None,
+                environment_info: None,
+                runtime_metadata: Some(RuntimeMetadata {
+                    initial_setup_authority: InitialSetupAuthority::ImportedHandoff,
+                    prepared_stack: Some(setup.clone()),
+                    ..Default::default()
+                }),
+                retry_requested: false,
+                protocol_version: alien_core::CURRENT_DEPLOYMENT_PROTOCOL_VERSION,
+            };
+            if retry {
+                current.status = DeploymentStatus::UpdateFailed;
+                current.retry_requested = true;
+                current = handle_update_failed(
+                    current,
+                    release_stack.clone(),
+                    config.clone(),
+                    client.clone(),
+                    std::sync::Arc::new(alien_infra::DefaultPlatformServiceProvider::default()),
+                )
+                .await
+                .expect("the failed deployment accepts the retry")
+                .state;
+                assert_eq!(current.status, DeploymentStatus::UpdatePending);
+            }
+            let result = handle_update_pending(
+                current,
+                release_stack.clone(),
+                config,
+                client,
+                std::sync::Arc::new(alien_infra::DefaultPlatformServiceProvider::default()),
+            )
+            .await;
+            (machine(&setup), result)
+        }
+
+        /// Setup leaves the gated worker out and installs the 4 vCPU pick. The first
+        /// deployment, with the worker turned on, moves the pool to a machine that holds the
+        /// agent and the worker, and goes ahead. With the worker off nothing moves.
+        #[tokio::test]
+        async fn the_first_deployment_moves_the_setup_pick_to_a_machine_with_room() {
+            let (setup_machine, result) = first_deployment(false).await;
+            assert_eq!(setup_machine, "m7g.xlarge");
+            let step = result.expect("the worker off fits the setup pick");
+            assert_eq!(step.state.status, DeploymentStatus::Updating);
+            let prepared = step.state.runtime_metadata.as_ref().unwrap();
+            assert_eq!(
+                machine(prepared.pending_prepared_stack.as_ref().unwrap()),
+                "m7g.xlarge"
+            );
+
+            let (setup_machine, result) = first_deployment(true).await;
+            assert_eq!(setup_machine, "m7g.xlarge");
+            let step = result.expect("the first deployment goes ahead on a bigger machine");
+            assert_eq!(step.state.status, DeploymentStatus::Updating);
+            let prepared = step.state.runtime_metadata.as_ref().unwrap();
+            assert_eq!(
+                machine(prepared.pending_prepared_stack.as_ref().unwrap()),
+                "m7g.2xlarge"
+            );
+        }
+
+        /// The deployer chose the 4 vCPU machine at setup, which holds the agent alone. The
+        /// first deployment turns the worker on: the saved choice is what setup installed, so
+        /// nothing about the pool changes, and the agent and the worker still do not fit.
+        #[tokio::test]
+        async fn the_first_deployment_refuses_a_chosen_machine_without_room() {
+            for declares_pool in [false, true] {
+                let (setup_machine, result) =
+                    first_deployment_of(Some("m7g.xlarge"), declares_pool, false).await;
+                assert_eq!(setup_machine, "m7g.xlarge");
+                result.unwrap_or_else(|error| {
+                    panic!("declares pool {declares_pool}: the worker off fits: {error:?}")
+                });
+
+                let (setup_machine, result) =
+                    first_deployment_of(Some("m7g.xlarge"), declares_pool, true).await;
+                assert_eq!(setup_machine, "m7g.xlarge");
+                let error = match result {
+                    Ok(step) => panic!(
+                        "declares pool {declares_pool}: the first deployment went ahead with status {:?}",
+                        step.state.status
+                    ),
+                    Err(error) => error,
+                };
+                assert!(
+                    format!("{error:?}").contains(CAPACITY_REFUSAL),
+                    "declares pool {declares_pool}: {error:?}"
+                );
+            }
+        }
+
+        fn refusal(result: Result<DeploymentStepResult>, what: &str) -> String {
+            match result {
+                Ok(step) => panic!("{what}: went ahead with status {:?}", step.state.status),
+                Err(error) => format!("{error:?}"),
+            }
+        }
+
+        /// The first deployment turned the worker on next to the agent on the chosen 4 vCPU
+        /// machine and the worker never came up. The retry is checked like the first attempt.
+        #[tokio::test]
+        async fn a_retry_after_the_worker_failed_to_provision_is_refused() {
+            for declares_pool in [false, true] {
+                let (_, result) = prepare(Case {
+                    machine_choice: Some("m7g.xlarge"),
+                    declares_pool,
+                    worker_enabled: true,
+                    worker_status: Some(ResourceStatus::ProvisionFailed),
+                    retry: true,
+                    ..Case::default()
+                })
+                .await;
+                let error = refusal(result, &format!("declares pool {declares_pool}"));
+                assert!(error.contains(CAPACITY_REFUSAL), "{error}");
+            }
+        }
+
+        /// The pool runs the agent and the worker on 4 vCPU machines today (the scheduler
+        /// leaves the agent off the machines the worker fills). A release that changes nothing
+        /// on the pool goes ahead on the machine it has, with a warning, for a chosen and an
+        /// automatic machine, with and without a saved per-container choice.
+        #[tokio::test]
+        #[tracing_test::traced_test]
+        async fn an_unrelated_release_on_a_running_pool_without_daemon_room_goes_ahead() {
+            for machine_choice in [Some("m7g.xlarge"), None] {
+                for worker_cpu_choice in [false, true] {
+                    for declares_pool in [false, true] {
+                        let what = format!(
+                            "machine {machine_choice:?}, cpu choice {worker_cpu_choice}, declares pool {declares_pool}"
+                        );
+                        let (setup_machine, result) = prepare(Case {
+                            machine_choice,
+                            declares_pool,
+                            worker_enabled: true,
+                            worker_status: Some(ResourceStatus::Running),
+                            worker_cpu_choice,
+                            ..Case::default()
+                        })
+                        .await;
+                        assert_eq!(setup_machine, "m7g.xlarge", "{what}");
+                        let step = result.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+                        assert_eq!(step.state.status, DeploymentStatus::Updating, "{what}");
+                        let prepared = step.state.runtime_metadata.as_ref().unwrap();
+                        assert_eq!(
+                            machine(prepared.pending_prepared_stack.as_ref().unwrap()),
+                            "m7g.xlarge",
+                            "{what}"
+                        );
+                    }
+                }
+            }
+            assert!(logs_contain(NO_ROOM_WARNING));
+        }
+
+        /// The pool runs the agent with the worker off. A release adds a second 2 vCPU daemon,
+        /// which a 4 vCPU machine cannot hold next to the agent.
+        #[tokio::test]
+        async fn a_release_that_adds_a_daemon_without_room_is_refused() {
+            for declares_pool in [false, true] {
+                let (_, result) = prepare(Case {
+                    machine_choice: Some("m7g.xlarge"),
+                    declares_pool,
+                    worker_enabled: false,
+                    worker_status: Some(ResourceStatus::Running),
+                    adds_logs_daemon: true,
+                    ..Case::default()
+                })
+                .await;
+                let error = refusal(result, &format!("declares pool {declares_pool}"));
+                assert!(
+                    error.contains("Pool 'general' needs 4.00 vCPU and 2.0 GiB on each machine (daemons 'agent', 'logs': 4.00 vCPU, 2.0 GiB) but machine type m7g.xlarge has 3.50 vCPU"),
+                    "{error}"
+                );
+            }
+        }
+
+        /// A deployment that keeps releasing: each preparation starts from what the previous
+        /// one prepared, with every resource running.
+        struct Sequence {
+            server: httpmock::MockServer,
+            prepared: Stack,
+            installed: StackState,
+        }
+
+        impl Sequence {
+            /// Setup's plan of `release` (no input values, as a setup template), with its frozen
+            /// resources installed.
+            async fn install(release: &Stack, config: &DeploymentConfig) -> Self {
+                let server = httpmock::MockServer::start_async().await;
+                server
+                    .mock_async(|when, then| {
+                        when.method(httpmock::Method::POST);
+                        then.status(200).body("{}");
+                    })
+                    .await;
+                let mut setup_config = config.clone();
+                setup_config.input_values.clear();
+                let state = StackState::with_resource_prefix(Platform::Aws, "test".to_string());
+                let prepared = alien_preflights::runner::PreflightRunner::new()
+                    .apply_mutations(release.clone(), &state, &setup_config)
+                    .await
+                    .expect("setup plans the stack");
+                let installed = Self::running(&prepared, |entry| {
+                    entry.lifecycle == ResourceLifecycle::Frozen
+                });
+                Self {
+                    server,
+                    prepared,
+                    installed,
+                }
+            }
+
+            fn running(
+                prepared: &Stack,
+                include: impl Fn(&alien_core::ResourceEntry) -> bool,
+            ) -> StackState {
+                let mut state = StackState::with_resource_prefix(Platform::Aws, "test".to_string());
+                for (id, entry) in prepared.resources() {
+                    if include(entry) {
+                        let mut resource = StackResourceState::new_pending(
+                            entry.config.resource_type().to_string(),
+                            entry.config.clone(),
+                            Some(entry.lifecycle),
+                            entry.dependencies.clone(),
+                        );
+                        resource.status = ResourceStatus::Running;
+                        resource.internal_state = Some(serde_json::json!({ "state": "ready" }));
+                        state.resources.insert(id.clone(), resource);
+                    }
+                }
+                state
+            }
+
+            /// Prepares `release`; when it goes ahead, everything it prepared runs before the
+            /// next one.
+            async fn deploy(
+                &mut self,
+                release: &Stack,
+                config: &DeploymentConfig,
+            ) -> Result<DeploymentStepResult> {
+                let client = ClientConfig::Aws(Box::new(AwsClientConfig {
+                    service_overrides: Some(AwsServiceOverrides {
+                        endpoints: [("servicequotas".into(), self.server.base_url())].into(),
+                    }),
+                    ..AwsClientConfig::mock()
+                }));
+                let info = |id: &str| ReleaseInfo {
+                    release_id: Some(id.to_string()),
+                    version: None,
+                    description: None,
+                    stack: release.clone(),
+                    signed: None,
+                    signer_lists: Vec::new(),
+                };
+                let current = DeploymentState {
+                    status: DeploymentStatus::UpdatePending,
+                    platform: Platform::Aws,
+                    current_release: Some(info("rel_current")),
+                    target_release: Some(info("rel_next")),
+                    stack_state: Some(self.installed.clone()),
+                    error: None,
+                    environment_info: None,
+                    runtime_metadata: Some(RuntimeMetadata {
+                        initial_setup_authority: InitialSetupAuthority::ImportedHandoff,
+                        prepared_stack: Some(self.prepared.clone()),
+                        ..Default::default()
+                    }),
+                    retry_requested: false,
+                    protocol_version: alien_core::CURRENT_DEPLOYMENT_PROTOCOL_VERSION,
+                };
+                let step = handle_update_pending(
+                    current,
+                    release.clone(),
+                    config.clone(),
+                    client,
+                    std::sync::Arc::new(alien_infra::DefaultPlatformServiceProvider::default()),
+                )
+                .await?;
+                if step.state.status == DeploymentStatus::Updating {
+                    self.prepared = step
+                        .state
+                        .runtime_metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.pending_prepared_stack.clone())
+                        .expect("an update in progress has its prepared stack");
+                    self.installed = Self::running(&self.prepared, |_| true);
+                }
+                Ok(step)
+            }
+
+            fn machine(&self, pool: &str) -> String {
+                pool_machine(&self.prepared, pool)
+            }
+        }
+
+        fn pool_machine(stack: &Stack, pool: &str) -> String {
+            stack.resources["compute"]
+                .config
+                .downcast_ref::<ComputeCluster>()
+                .unwrap()
+                .capacity_groups
+                .iter()
+                .find(|group| group.group_id == pool)
+                .and_then(|group| group.instance_type.clone())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "pool {pool} has a machine: {:?}",
+                        stack.resources["compute"].config
+                    )
+                })
+        }
+
+        fn with_worker_cpu(mut stack: Stack, cpu: &str) -> Stack {
+            let worker = stack
+                .resources
+                .get_mut("worker")
+                .unwrap()
+                .config
+                .downcast_mut::<Container>()
+                .unwrap();
+            worker.cpu = ResourceSpec {
+                min: cpu.to_string(),
+                desired: cpu.to_string(),
+            };
+            stack
+        }
+
+        const NO_ROOM_WARNING: &str = "has no room for its daemons";
+
+        /// An Automatic pool through install, first deployment and two unchanged releases,
+        /// then a release whose worker grows past the machine. With the worker on, the first
+        /// deployment moves the pool to the 8 vCPU machine so the agent fits next to the
+        /// worker, and the pool keeps that machine; with the worker off it never has to move.
+        /// The grown worker moves the pool to the 16 vCPU machine either way, as it does
+        /// without the daemon rule.
+        #[tokio::test]
+        #[tracing_test::traced_test]
+        async fn an_automatic_pool_keeps_its_machine_across_unchanged_releases() {
+            for (worker_enabled, first) in [(true, "m7g.2xlarge"), (false, "m7g.xlarge")] {
+                let config = config_with_machine(None, Some(worker_enabled));
+                let release = source();
+                let mut deployment = Sequence::install(&release, &config).await;
+                assert_eq!(deployment.machine("general"), "m7g.xlarge");
+                for step in [
+                    "first deployment",
+                    "unchanged release",
+                    "next unchanged release",
+                ] {
+                    let what = format!("worker {worker_enabled}, {step}");
+                    let result = deployment
+                        .deploy(&release, &config)
+                        .await
+                        .unwrap_or_else(|error| panic!("{what}: {error:?}"));
+                    assert_eq!(result.state.status, DeploymentStatus::Updating, "{what}");
+                    assert_eq!(deployment.machine("general"), first, "{what}");
+                    assert!(!logs_contain(NO_ROOM_WARNING), "{what}");
+                }
+                let grown = with_worker_cpu(source(), "8");
+                let result = deployment
+                    .deploy(&grown, &config)
+                    .await
+                    .unwrap_or_else(|error| panic!("worker {worker_enabled}, grown: {error:?}"));
+                assert_eq!(result.state.status, DeploymentStatus::Updating);
+                assert_eq!(
+                    deployment.machine("general"),
+                    "m7g.4xlarge",
+                    "worker {worker_enabled}, grown"
+                );
+                assert!(!logs_contain(NO_ROOM_WARNING));
+            }
+        }
+
+        /// A chosen 8 vCPU pool and an Automatic pool run the agent and the worker after the
+        /// first deployment and an unchanged release. A compute change to the 4 vCPU machine,
+        /// which cannot hold both, is refused, and the pool keeps running what it had.
+        #[tokio::test]
+        async fn a_compute_change_to_a_machine_without_daemon_room_is_refused() {
+            for machine_choice in [Some("m7g.2xlarge"), None] {
+                let config = config_with_machine(machine_choice, Some(true));
+                let release = source();
+                let mut deployment = Sequence::install(&release, &config).await;
+                for step in ["first deployment", "unchanged release"] {
+                    let what = format!("machine {machine_choice:?}, {step}");
+                    let result = deployment
+                        .deploy(&release, &config)
+                        .await
+                        .unwrap_or_else(|error| panic!("{what}: {error:?}"));
+                    assert_eq!(result.state.status, DeploymentStatus::Updating, "{what}");
+                    assert_eq!(deployment.machine("general"), "m7g.2xlarge", "{what}");
+                }
+                let changed = config_with_machine(Some("m7g.xlarge"), Some(true));
+                let error = refusal(
+                    deployment.deploy(&release, &changed).await,
+                    &format!("machine {machine_choice:?}, compute change"),
+                );
+                assert!(error.contains(CAPACITY_REFUSAL), "{error}");
+                assert_eq!(deployment.machine("general"), "m7g.2xlarge");
+            }
+        }
+
+        /// The agent runs alone on pool `general` and the worker alone on pool `batch`, both
+        /// on chosen 4 vCPU machines. A release moves the agent to `batch`, where it has
+        /// never run and does not fit next to the worker.
+        #[tokio::test]
+        async fn a_release_that_moves_a_daemon_to_a_pool_without_room_is_refused() {
+            let mut release = source();
+            release
+                .resources
+                .get_mut("worker")
+                .unwrap()
+                .config
+                .downcast_mut::<Container>()
+                .unwrap()
+                .pool = Some("batch".to_string());
+            release
+                .resources
+                .get_mut("worker")
+                .unwrap()
+                .config
+                .downcast_mut::<Container>()
+                .unwrap()
+                .cluster = Some("compute".to_string());
+            let group = |id: &str| alien_core::CapacityGroup {
+                group_id: id.to_string(),
+                instance_type: None,
+                profile: None,
+                min_size: 2,
+                max_size: 2,
+                scale_policy: None,
+                nested_virtualization: None,
+                data_disk_gib_range: None,
+            };
+            release.resources.get_mut("compute").unwrap().config = alien_core::Resource::new(
+                ComputeCluster::new("compute".to_string())
+                    .capacity_group(group("general"))
+                    .capacity_group(group("batch"))
+                    .build(),
+            );
+            let mut config = config_with_machine(Some("m7g.xlarge"), Some(true));
+            let pools = &mut config.stack_settings.compute.as_mut().unwrap().pools;
+            pools.insert("batch".to_string(), pools["general"].clone());
+            let mut deployment = Sequence::install(&release, &config).await;
+            for step in ["first deployment", "unchanged release"] {
+                let result = deployment
+                    .deploy(&release, &config)
+                    .await
+                    .unwrap_or_else(|error| panic!("{step}: {error:?}"));
+                assert_eq!(result.state.status, DeploymentStatus::Updating, "{step}");
+                assert_eq!(deployment.machine("batch"), "m7g.xlarge", "{step}");
+            }
+            let mut moved = release.clone();
+            moved
+                .resources
+                .get_mut("agent")
+                .unwrap()
+                .config
+                .downcast_mut::<Daemon>()
+                .unwrap()
+                .pool = Some("batch".to_string());
+            let error = refusal(deployment.deploy(&moved, &config).await, "moved agent");
+            assert!(
+                error.contains("Pool 'batch' needs 4.00 vCPU and 3.0 GiB on each machine (daemons 'agent': 2.00 vCPU, 1.0 GiB; largest container replica 'worker': 2.00 vCPU, 2.0 GiB) but machine type m7g.xlarge has 3.50 vCPU"),
+                "{error}"
+            );
+        }
+    }
+
     mod setup_scaffolding_drift {
         use super::super::*;
         use alien_aws_clients::{AwsClientConfig, AwsClientConfigExt as _};
@@ -2159,6 +3030,244 @@ mod tests {
                 "{}",
                 cause.message
             );
+        }
+
+        fn frozen_storage(ids: &[&str]) -> Stack {
+            let mut stack = Stack::new("acme".to_string());
+            for id in ids {
+                stack = stack.add(
+                    alien_core::Storage::new(id.to_string()).build(),
+                    ResourceLifecycle::Frozen,
+                );
+            }
+            stack.build()
+        }
+
+        /// What setup left installed, as the preflights record it.
+        async fn prepared_gcp(stack: Stack, client_config: &ClientConfig) -> Stack {
+            alien_preflights::runner::PreflightRunner::new()
+                .run_deployment_time_preflights(
+                    stack,
+                    &StackState::with_resource_prefix(Platform::Gcp, "test".to_string()),
+                    &config(),
+                    client_config,
+                    None,
+                    None,
+                    Some(InitialSetupAuthority::DirectSetup),
+                )
+                .await
+                .expect("the stack passes preflights")
+                .0
+        }
+
+        fn authorization_for(release_id: &str) -> alien_core::SetupUpdateAuthorization {
+            alien_core::SetupUpdateAuthorization {
+                nonce: "n".to_string(),
+                baseline_frozen_digest: "a".to_string(),
+                target_frozen_digest: "b".to_string(),
+                release_id: release_id.to_string(),
+                setup_target: "t".to_string(),
+                setup_fingerprint: "f".to_string(),
+                setup_fingerprint_version: 1,
+            }
+        }
+
+        /// Release D needed a setup update, setup was imported, and D's rollout failed. Setup is
+        /// installed whatever the rollout did, so the next release is compared with D's setup and
+        /// only its own changes need setup.
+        #[tokio::test]
+        async fn a_failed_update_after_an_applied_setup_import_leaves_that_setup_installed() {
+            let client_config = ClientConfig::Gcp(Box::new(GcpClientConfig::mock()));
+            let c = prepared_gcp(frozen_storage(&["files"]), &client_config).await;
+            let d = prepared_gcp(frozen_storage(&["files", "datalake"]), &client_config).await;
+            let metadata = |authorization_release: Option<&str>| RuntimeMetadata {
+                initial_setup_authority: InitialSetupAuthority::DirectSetup,
+                prepared_stack: Some(c.clone()),
+                pending_prepared_stack: Some(d.clone()),
+                pending_prepared_release_id: Some("rel_d".to_string()),
+                setup_update_authorization: authorization_release.map(authorization_for),
+                ..Default::default()
+            };
+
+            // Without an applied import the failed stack's setup was never installed.
+            for authorization in [None, Some("rel_other")] {
+                let mut unapplied = metadata(authorization);
+                adopt_applied_setup(&mut unapplied);
+                assert_eq!(unapplied.prepared_stack.as_ref(), Some(&c));
+                assert_eq!(
+                    unapplied.setup_update_authorization.is_some(),
+                    authorization.is_some()
+                );
+            }
+
+            let mut failed = metadata(Some("rel_d"));
+            adopt_applied_setup(&mut failed);
+            let installed = failed.prepared_stack.expect("a baseline is kept");
+            assert!(installed.resources.contains_key("datalake"));
+            assert!(failed.setup_update_authorization.is_none());
+
+            let state_for = |installed: &Stack, target: Stack| DeploymentState {
+                status: DeploymentStatus::UpdatePending,
+                platform: Platform::Gcp,
+                current_release: None,
+                target_release: Some(release(target, "rel_e")),
+                stack_state: Some(StackState::with_resource_prefix(
+                    Platform::Gcp,
+                    "test".to_string(),
+                )),
+                error: None,
+                environment_info: None,
+                runtime_metadata: Some(RuntimeMetadata {
+                    initial_setup_authority: InitialSetupAuthority::DirectSetup,
+                    prepared_stack: Some(installed.clone()),
+                    ..Default::default()
+                }),
+                retry_requested: false,
+                protocol_version: alien_core::CURRENT_DEPLOYMENT_PROTOCOL_VERSION,
+            };
+            let update = |installed: &Stack, target: Stack| {
+                handle_update_pending(
+                    state_for(installed, target.clone()),
+                    target,
+                    config(),
+                    client_config.clone(),
+                    std::sync::Arc::new(alien_infra::DefaultPlatformServiceProvider::default()),
+                )
+            };
+
+            // Before the fix: D's frozen resources read as additions to C.
+            let error = update(&c, frozen_storage(&["files", "datalake"]))
+                .await
+                .expect_err("the old baseline asks for setup that is already applied");
+            let cause = error.source.as_deref().expect("the refusal is the cause");
+            assert_eq!(cause.code, "DEPLOYMENT_SETUP_REQUIRED");
+            assert!(cause.message.contains("datalake"), "{}", cause.message);
+
+            // The authorization survives preparing the release, so it is still the signal that
+            // the import was applied when the rollout fails.
+            let mut authorization = authorization_for("rel_e");
+            authorization.baseline_frozen_digest = c.setup_update_digest();
+            authorization.target_frozen_digest = d.setup_update_digest();
+            let mut authorized = state_for(&c, frozen_storage(&["files", "datalake"]));
+            if let Some(metadata) = authorized.runtime_metadata.as_mut() {
+                metadata.setup_update_authorization = Some(authorization);
+            }
+            let prepared_update = handle_update_pending(
+                authorized,
+                frozen_storage(&["files", "datalake"]),
+                config(),
+                client_config.clone(),
+                std::sync::Arc::new(alien_infra::DefaultPlatformServiceProvider::default()),
+            )
+            .await
+            .expect("the authorized import prepares");
+            let metadata = prepared_update.state.runtime_metadata.expect("metadata");
+            assert_eq!(
+                metadata.pending_prepared_release_id.as_deref(),
+                Some("rel_e")
+            );
+            assert_eq!(
+                metadata
+                    .setup_update_authorization
+                    .as_ref()
+                    .map(|a| a.release_id.as_str()),
+                Some("rel_e")
+            );
+
+            // The same release (a retry of D) and a release that changes no setup roll.
+            let retry = update(&installed, frozen_storage(&["files", "datalake"]))
+                .await
+                .expect("D's setup is installed");
+            assert_eq!(retry.state.status, DeploymentStatus::Updating);
+
+            // Only what is new beyond D needs setup.
+            let error = update(
+                &installed,
+                frozen_storage(&["files", "datalake", "archive"]),
+            )
+            .await
+            .expect_err("a new frozen resource still needs setup");
+            let cause = error.source.as_deref().expect("the refusal is the cause");
+            assert!(cause.message.contains("archive"), "{}", cause.message);
+            assert!(!cause.message.contains("datalake"), "{}", cause.message);
+
+            // A frozen resource D installed, dropped by a later release, is still a removal
+            // that setup must make.
+            let error = update(&installed, frozen_storage(&["files"]))
+                .await
+                .expect_err("removing an installed frozen resource still needs setup");
+            let cause = error.source.as_deref().expect("the refusal is the cause");
+            assert_eq!(cause.code, "DEPLOYMENT_SETUP_REQUIRED");
+            assert!(cause.message.contains("datalake"), "{}", cause.message);
+        }
+
+        /// A Live sandbox's setup-owned inputs (here its image permissions) are applied by the
+        /// import too: after D fails, the baseline carries them, so a retry of D has no setup
+        /// delta by the very inputs the sandbox check compares. Its runtime image stays C's.
+        #[test]
+        fn a_failed_update_adopts_the_setup_inputs_of_a_live_sandbox() {
+            use alien_core::sandbox_setup_inputs::comparable_aws_sandbox_setup_inputs;
+            use alien_core::{
+                Sandbox, SandboxCode, SandboxImageConnection, SandboxImagePermissions,
+            };
+            let sandbox_stack = |image: &str, permissions: Option<SandboxImagePermissions>| {
+                let mut sandbox = Sandbox::new("agents".to_string())
+                    .code(SandboxCode::Image {
+                        image: image.to_string(),
+                        bundled_from: None,
+                    })
+                    .egress(alien_core::SandboxEgress::Allow)
+                    .lifecycle(alien_core::SandboxLifecyclePolicy {
+                        max_lifetime_seconds: None,
+                        idle_pause_seconds: None,
+                        ..Default::default()
+                    })
+                    .build();
+                sandbox.image_permissions = permissions;
+                Stack::new("acme".to_string())
+                    .add(sandbox, ResourceLifecycle::Live)
+                    .build()
+            };
+            let permissions = SandboxImagePermissions {
+                mounts: vec![],
+                connections: vec![SandboxImageConnection {
+                    to: alien_core::ResourceRef::new(
+                        alien_core::ResourceType::from("acme/files"),
+                        "workspace-files",
+                    ),
+                    port: 443,
+                }],
+            };
+            let bundle = |version: &str| format!("s3://bucket/sandbox-bundle/{version}/bundle.zip");
+            let c = sandbox_stack(&bundle("v1"), None);
+            let d = sandbox_stack(&bundle("v2"), Some(permissions.clone()));
+            let mut metadata = RuntimeMetadata {
+                initial_setup_authority: InitialSetupAuthority::DirectSetup,
+                prepared_stack: Some(c.clone()),
+                pending_prepared_stack: Some(d.clone()),
+                pending_prepared_release_id: Some("rel_d".to_string()),
+                setup_update_authorization: Some(authorization_for("rel_d")),
+                ..Default::default()
+            };
+            let inputs = |stack: &Stack| {
+                let entry = stack.resources.get("agents").expect("sandbox");
+                comparable_aws_sandbox_setup_inputs(
+                    stack,
+                    entry.config.downcast_ref::<Sandbox>().expect("a sandbox"),
+                    entry.lifecycle,
+                )
+            };
+            assert_ne!(inputs(&c), inputs(&d), "the import changed a setup input");
+
+            adopt_applied_setup(&mut metadata);
+            let installed = metadata.prepared_stack.expect("a baseline is kept");
+            assert_eq!(inputs(&installed), inputs(&d));
+            let installed_sandbox = installed
+                .resources
+                .get("agents")
+                .and_then(|entry| entry.config.downcast_ref::<Sandbox>())
+                .expect("a sandbox");
+            assert_eq!(installed_sandbox.image_permissions, Some(permissions));
         }
     }
 

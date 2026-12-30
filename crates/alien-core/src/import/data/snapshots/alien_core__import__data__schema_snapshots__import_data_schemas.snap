@@ -882,6 +882,13 @@ expression: schemas
         "description": "AWS account ID that owns the Parameter Store namespace.",
         "type": "string"
       },
+      "daemonSecretsRoleArn": {
+        "description": "Role the machine agent reads host daemons' secrets with, when setup created one.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
       "parameterPrefix": {
         "description": "Prefix used for SecureString parameters in this vault.",
         "type": "string"

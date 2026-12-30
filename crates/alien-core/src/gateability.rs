@@ -47,6 +47,39 @@ pub fn machine_secrets_installed(state: &crate::StackState) -> bool {
         })
 }
 
+/// The prefix, within the secrets vault, of the secret values the control plane
+/// hands one machine workload profile. It always ends with the separator.
+pub fn machine_workload_secret_prefix(profile: &str) -> String {
+    format!("hz.{profile}.")
+}
+
+/// Permission profile whose role setup creates, on AWS, to read the secrets of daemons that
+/// run with host access. Such a daemon holds no cloud identity of its own, so the machine
+/// agent reads its secrets with this role. The role belongs to the secrets vault, and no
+/// stack may declare a profile of this name.
+pub const DAEMON_SECRETS_PROFILE: &str = "daemon-secrets";
+
+/// Whether `stack` has a daemon on a compute cluster that runs with host access. Callers
+/// limit it to AWS, where setup creates the [`DAEMON_SECRETS_PROFILE`] role for it.
+pub fn needs_daemon_secrets_reader(stack: &crate::Stack) -> bool {
+    stack.resources().any(|(_, entry)| {
+        entry
+            .config
+            .downcast_ref::<crate::Daemon>()
+            .is_some_and(|daemon| {
+                daemon.cluster.is_some() && !daemon.host_access_settings().is_empty()
+            })
+    })
+}
+
+/// Whether the setup package for `stack` carries the [`DAEMON_SECRETS_PROFILE`] role in its
+/// secrets vault. Callers limit it to AWS; Kubernetes schedules daemons itself.
+pub fn setup_has_daemon_secrets_reader(stack: &crate::Stack, targets_kubernetes: bool) -> bool {
+    !targets_kubernetes
+        && stack.resources.contains_key(SECRETS_VAULT_ID)
+        && needs_daemon_secrets_reader(stack)
+}
+
 /// Reserved vault for secrets written by the deployer with their own credentials.
 pub const DEPLOYER_SECRETS_VAULT_ID: &str = "deployer-secrets";
 

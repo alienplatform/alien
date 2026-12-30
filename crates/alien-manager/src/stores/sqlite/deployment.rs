@@ -49,6 +49,8 @@ pub struct SqliteDeploymentStore {
     routing_in_db: bool,
     /// See `DeploymentStore::enforces_endpoint_source_ranges`.
     enforces_endpoint_source_ranges: bool,
+    /// See `DeploymentStore::keeps_compute_over_setup`.
+    keeps_compute_over_setup: bool,
 }
 
 /// A setup reservation whose installer has not registered yet. The manager has
@@ -269,6 +271,7 @@ impl SqliteDeploymentStore {
             db,
             routing_in_db: false,
             enforces_endpoint_source_ranges: false,
+            keeps_compute_over_setup: false,
         }
     }
 
@@ -277,6 +280,38 @@ impl SqliteDeploymentStore {
     pub fn with_endpoint_source_ranges_enforced(mut self) -> Self {
         self.enforces_endpoint_source_ranges = true;
         self
+    }
+
+    /// Declare that compute is changed outside setup, so a setup registration is prepared with
+    /// the deployment's own compute and does not replace it.
+    pub fn with_compute_kept_over_setup(mut self) -> Self {
+        self.keeps_compute_over_setup = true;
+        self
+    }
+
+    /// The stacks a release holds, one per platform; `None` when the release is unknown.
+    async fn release_stacks(&self, release_id: &str) -> Result<Option<Vec<Stack>>, AlienError> {
+        let query = Query::select()
+            .column(Releases::Stack)
+            .from(Releases::Table)
+            .and_where(Expr::col(Releases::Id).eq(release_id))
+            .to_string(SqliteQueryBuilder);
+        let conn = self.db.conn().lock().await;
+        let mut rows = conn
+            .query(&query, ())
+            .await
+            .into_alien_error()
+            .context(GenericError {
+                message: "Failed to inspect the deployment's release".to_string(),
+            })?;
+        let Some(row) = rows.next().await.into_alien_error().context(GenericError {
+            message: "Failed to read the deployment's release".to_string(),
+        })?
+        else {
+            return Ok(None);
+        };
+        let stacks: HashMap<Platform, Stack> = RowParser::new(&row).json(0, "stack")?;
+        Ok(Some(stacks.into_values().collect()))
     }
 
     /// Declare that the release channel store keeps routing in this database
@@ -815,6 +850,10 @@ impl DeploymentStore for SqliteDeploymentStore {
         self.enforces_endpoint_source_ranges
     }
 
+    fn keeps_compute_over_setup(&self) -> bool {
+        self.keeps_compute_over_setup
+    }
+
     fn supports_acquire_exclusions(&self) -> bool {
         true
     }
@@ -1046,7 +1085,7 @@ impl DeploymentStore for SqliteDeploymentStore {
         params: UpdateImportedDeploymentParams,
     ) -> Result<DeploymentRecord, AlienError> {
         let UpdateImportedDeploymentParams {
-            stack_settings,
+            mut stack_settings,
             stack_state,
             environment_info,
             runtime_metadata,
@@ -1058,6 +1097,30 @@ impl DeploymentStore for SqliteDeploymentStore {
             expected_updated_at,
             input_values,
         } = params;
+        if self.keeps_compute_over_setup {
+            if let Some(existing) = self.get_deployment(caller, deployment_id).await? {
+                if let Some(mut kept) = compute_kept_over_setup(
+                    &existing,
+                    current_release_id.as_deref(),
+                    &stack_settings,
+                ) {
+                    if let Some((installed, target)) = existing
+                        .current_release_id
+                        .as_deref()
+                        .zip(current_release_id.as_deref())
+                        .filter(|(installed, target)| installed != target)
+                    {
+                        if let (Some(installed), Some(target)) = (
+                            self.release_stacks(installed).await?,
+                            self.release_stacks(target).await?,
+                        ) {
+                            drop_removed_pools(&mut kept, &installed, &target);
+                        }
+                    }
+                    stack_settings.compute = Some(kept);
+                }
+            }
+        }
         // The import route supplies a complete ownership-aware state: freshly
         // imported setup resources plus preserved Live controller state.
         // Re-merging here would resurrect setup-owned resources that the new

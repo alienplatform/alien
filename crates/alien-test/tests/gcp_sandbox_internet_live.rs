@@ -1,9 +1,8 @@
 //! Google Cloud sandbox egress `internet` through the egress gateway, proven against a real
-//! project. This is the check that decides when `INTERNET_EGRESS_AVAILABLE` flips: until it
-//! passes, every plan-time path refuses a Google Cloud `internet` sandbox.
+//! project. Run it before any change to the Google Cloud gateway path ships.
 //!
-//! The test turns the switch on for its own process (the override exists only in test builds),
-//! then deploys `test-apps/sandbox-internet` with direct setup through the in-process manager:
+//! The test runs the shipped switch and gateway pin with no override. It deploys
+//! `test-apps/sandbox-internet` with direct setup through the in-process manager:
 //! the network attachment, the gateway subnet, NAT, firewall rules, both gateway VMs and the
 //! template that names the attachment are all created by the product's own setup. It then opens
 //! sandboxes and proves, from inside them:
@@ -97,8 +96,6 @@ impl test_context::AsyncTestContext for GcpInternetSandbox {
             std::env::var("ALIEN_TEST_SANDBOX_AGENT_IMAGE").is_ok_and(|image| !image.trim().is_empty()),
             "ALIEN_TEST_SANDBOX_AGENT_IMAGE must name an agent image built from this tree; see the module docs"
         );
-        // Build, manager and controllers run on this process's worker threads.
-        plan::enable_internet_egress_for_process();
         alien_test::e2e::init_tracing();
         let ctx = alien_test::e2e::setup(
             Platform::Gcp,

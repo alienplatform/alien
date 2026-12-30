@@ -138,3 +138,26 @@ test("only the publish jobs get an OIDC grant for npm, and qualification gets no
   )
   assert.doesNotMatch(qualify, /inherit|CRATES_IO_TOKEN/)
 })
+
+test("a publish token reaches only a run that publishes", () => {
+  const lines = workflow.split("\n")
+  const uses = lines.flatMap((line, at) =>
+    /secrets\.CRATES_IO_TOKEN/.test(line) ? [at] : [],
+  )
+  assert.ok(uses.length > 0)
+  for (const at of uses) {
+    if (lines[at].includes("inputs.stable_action == 'publish' && secrets.")) continue
+    // Otherwise the step, or its whole job, runs only when publishing.
+    const step = lines.findLastIndex((line, i) => i < at && /^ {6}- /.test(line))
+    const job = lines.findLastIndex((line, i) => i < at && /^ {2}[a-z0-9_-]+:$/.test(line))
+    const steps = lines.findIndex((line, i) => i > job && line === "    steps:")
+    const conditions = [
+      ...lines.slice(job, steps),
+      ...lines.slice(Math.max(step, steps), at),
+    ].filter(line => /^\s+(- )?if: /.test(line))
+    assert.ok(
+      conditions.some(line => line.includes("inputs.stable_action == 'publish'")),
+      `line ${at + 1} of release.yml gives a publish token to a run that only qualifies`,
+    )
+  }
+})

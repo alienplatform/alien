@@ -27,7 +27,10 @@ use alien_error::{AlienError, Context, GenericError, IntoAlienError};
 
 use crate::error::ErrorData;
 use crate::ids;
-use crate::loops::deployment::{target_release_stack, ManagementRenderer, RunnerConfigSources};
+use crate::loops::deployment::{
+    inputs_not_applied, is_inputs_not_applied, shows_inputs_not_applied, target_release_stack,
+    ManagementRenderer, RunnerConfigSources,
+};
 use crate::traits::{
     CreateDeploymentParams, CreateTokenParams, DeploymentAcquireMode, DeploymentFilter,
     DeploymentRecord, ReconcileData, ReconcileInput, ReleaseRecord, TokenType,
@@ -653,6 +656,74 @@ async fn redact_reported_values(
     .map_err(|e| e.into_generic())
 }
 
+/// Shows on the deployment which stack inputs a runner or an operator ran it without, as the
+/// manager's own loop does for its steps.
+async fn show_inputs_not_applied(
+    state: &AppState,
+    deployment: &DeploymentRecord,
+    saved_state: &mut DeploymentState,
+) {
+    // A report repeats the error it was handed; whether it still holds is worked out here.
+    saved_state.error = saved_state
+        .error
+        .take()
+        .filter(|error| !is_inputs_not_applied(error));
+    if saved_state.error.is_some()
+        || saved_state.status.is_failed()
+        || deployment_is_deleting(deployment)
+        || agent_state_is_delete_progress(saved_state)
+        || is_protected(deployment)
+        || !shows_inputs_not_applied(deployment)
+    {
+        return;
+    }
+    let loaded = crate::values::with_release_stack(
+        state.values.as_deref(),
+        state.release_store.as_ref(),
+        deployment,
+    )
+    .await;
+    // The step is done and must be saved, so without an answer the deployment keeps what it
+    // shows.
+    let shown = || deployment_record_error(&deployment.error).filter(is_inputs_not_applied);
+    saved_state.error = match loaded {
+        Ok(Some((stack, held))) => inputs_not_applied(&stack, &held),
+        Ok(None) => shown(),
+        Err(error) => {
+            tracing::warn!(
+                deployment_id = %deployment.id,
+                %error,
+                "Could not work out which stack inputs the deployment runs without"
+            );
+            shown()
+        }
+    };
+}
+
+/// Why a pull target can't carry the deployment's stack inputs, when that fails the deployment.
+/// One that has nothing to deploy keeps its status.
+async fn pull_inputs_refusal(
+    state: &AppState,
+    deployment: &DeploymentRecord,
+) -> Option<AlienError> {
+    if deployment_is_deleting(deployment)
+        || is_protected(deployment)
+        || matches!(deployment.status.as_str(), "running" | "refresh-failed")
+    {
+        return None;
+    }
+    let (stack, held) = crate::values::with_release_stack(
+        state.values.as_deref(),
+        state.release_store.as_ref(),
+        deployment,
+    )
+    .await
+    .ok()??;
+    crate::loops::deployment::resolve_input_environment(&stack, &held)
+        .err()
+        .map(|error| error.into_generic())
+}
+
 /// An acquired deployment as the runner that acquired it receives it.
 ///
 /// `deploymentConfig` is the config the manager's own loop would run with, so
@@ -700,6 +771,12 @@ async fn acquired_deployment_response(
     // The record's saved state carries markers for held values; the runner's
     // executor compares it with the config above, which carries the values.
     let mut served = record.clone();
+    // Worked out again from each report of the runner, see `show_inputs_not_applied`.
+    served.error = served.error.take().filter(|_| {
+        !deployment_record_error(&record.error)
+            .as_ref()
+            .is_some_and(is_inputs_not_applied)
+    });
     crate::values::HeldValues::of_step(
         values,
         sources.config,
@@ -911,6 +988,7 @@ async fn reconcile(
     {
         return error.into_response();
     }
+    show_inputs_not_applied(&state, &deployment, &mut saved_state).await;
     let generated_slots = match generated_slot_report(&state, &deployment).await {
         Ok(slots) => slots,
         Err(response) => return response,
@@ -5621,6 +5699,260 @@ pub(crate) mod tests {
         }
     }
 
+    /// A setup import brought a finished frozen service account into the manager's
+    /// record, and the Operator's report in the same request still carries its own
+    /// unfinished entry for it. The response must carry the import's entry, so the
+    /// Operator adopts it instead of trying to create the role.
+    #[tokio::test]
+    async fn a_sync_answers_with_the_imported_service_account_not_the_operators_stale_one() {
+        use alien_core::{ResourceLifecycle, ResourceStatus, ServiceAccount, StackResourceState};
+
+        fn worker_sa(status: ResourceStatus, internal_state: Value) -> StackResourceState {
+            let mut entry = StackResourceState::builder()
+                .resource_type("service-account".to_string())
+                .status(status)
+                .config(alien_core::Resource::new(
+                    ServiceAccount::new("worker-sa".to_string()).build(),
+                ))
+                .internal_state(internal_state)
+                .build();
+            entry.lifecycle = Some(ResourceLifecycle::Frozen);
+            entry
+        }
+
+        let mut imported = StackState::new(Platform::Aws);
+        imported.resources.insert(
+            "worker-sa".to_string(),
+            worker_sa(
+                ResourceStatus::Running,
+                json!({
+                    "type": "AwsServiceAccountController",
+                    "state": "ready",
+                    "roleArn": "arn:aws:iam::123456789012:role/worker-sa",
+                    "roleName": "worker-sa",
+                    "runtimeCreated": false
+                }),
+            ),
+        );
+        let mut stale = StackState::new(Platform::Aws);
+        stale.resources.insert(
+            "worker-sa".to_string(),
+            worker_sa(
+                ResourceStatus::Provisioning,
+                json!({"type": "AwsServiceAccountController", "state": "creatingRole", "roleArn": null}),
+            ),
+        );
+        let record = deployment_record_with_state("update-pending", Some(imported));
+
+        let (response, reconciled, _) = sync_operator_reporting(
+            record,
+            None,
+            None,
+            Stack::new("app".to_string()).build(),
+            Some(serde_json::to_value(&stale).expect("stale state json")),
+        )
+        .await;
+
+        let answered = &response["currentState"]["stackState"]["resources"]["worker-sa"];
+        assert_eq!(answered["status"], "running", "{response}");
+        assert_eq!(answered["_internal"]["state"], "ready", "{response}");
+        assert_eq!(
+            answered["_internal"]["roleArn"], "arn:aws:iam::123456789012:role/worker-sa",
+            "{response}"
+        );
+        // The report itself is still what the control plane was given.
+        let reported = reconciled
+            .iter()
+            .filter_map(|data| data.state.stack_state.as_ref())
+            .filter_map(|stack| stack.resources.get("worker-sa"))
+            .count();
+        assert!(reported > 0, "the report reached the control plane");
+    }
+
+    /// The real store replaces the saved stack state with the Operator's report. A setup import's
+    /// finished service account must still reach the Operator in the same response, and stay in the
+    /// record until the Operator reports it ran, so it adopts the entry instead of creating the role.
+    #[tokio::test]
+    async fn a_real_store_keeps_the_imported_service_account_over_the_operators_stale_report() {
+        use crate::traits::deployment_store::{
+            CreateDeploymentGroupParams, CreateDeploymentParams,
+        };
+        use crate::traits::DeploymentStore;
+        use alien_core::{ResourceLifecycle, ResourceStatus, ServiceAccount, StackResourceState};
+
+        fn worker_sa(status: ResourceStatus, internal_state: Value) -> StackResourceState {
+            let mut entry = StackResourceState::builder()
+                .resource_type("service-account".to_string())
+                .status(status)
+                .config(alien_core::Resource::new(
+                    ServiceAccount::new("worker-sa".to_string()).build(),
+                ))
+                .internal_state(internal_state)
+                .build();
+            entry.lifecycle = Some(ResourceLifecycle::Frozen);
+            entry
+        }
+        fn stack_with(entry: StackResourceState) -> StackState {
+            let mut stack = StackState::new(Platform::Aws);
+            stack.resources.insert("worker-sa".to_string(), entry);
+            stack
+        }
+        let imported = stack_with(worker_sa(
+            ResourceStatus::Running,
+            json!({
+                "type": "AwsServiceAccountController",
+                "state": "ready",
+                "roleArn": "arn:aws:iam::123456789012:role/worker-sa",
+                "roleName": "worker-sa",
+                "runtimeCreated": false
+            }),
+        ));
+        let stale = stack_with(worker_sa(
+            ResourceStatus::Provisioning,
+            json!({"type": "AwsServiceAccountController", "state": "creatingRole", "roleArn": null}),
+        ));
+        let authorization = alien_core::SetupUpdateAuthorization {
+            nonce: "n".into(),
+            baseline_frozen_digest: "a".into(),
+            target_frozen_digest: "b".into(),
+            release_id: "rel_2".into(),
+            setup_target: "terraform".into(),
+            setup_fingerprint: "fp".into(),
+            setup_fingerprint_version: 1,
+        };
+
+        let temp = tempfile::tempdir().expect("test directory");
+        let db = Arc::new(
+            SqliteDatabase::new(&temp.path().join("manager.db").to_string_lossy())
+                .await
+                .expect("database"),
+        );
+        let store = Arc::new(crate::stores::sqlite::SqliteDeploymentStore::new(
+            db.clone(),
+        ));
+        let system = crate::auth::Subject::system();
+        let group = store
+            .create_deployment_group(
+                &system,
+                CreateDeploymentGroupParams {
+                    name: "group".to_string(),
+                    max_deployments: 10,
+                    setup: Default::default(),
+                },
+            )
+            .await
+            .expect("group");
+        let created = store
+            .create_deployment(
+                &system,
+                CreateDeploymentParams {
+                    deployment_protocol_version: alien_core::CURRENT_DEPLOYMENT_PROTOCOL_VERSION,
+                    name: "d".to_string(),
+                    deployment_group_id: group.id.clone(),
+                    platform: Platform::Kubernetes,
+                    base_platform: Some(Platform::Aws),
+                    stack_settings: Default::default(),
+                    stack_state: None,
+                    environment_variables: None,
+                    public_subdomain: None,
+                    input_values: Default::default(),
+                    setup_item: None,
+                    deployment_token: None,
+                },
+            )
+            .await
+            .expect("deployment");
+        let imported_metadata = alien_core::RuntimeMetadata {
+            setup_update_authorization: Some(authorization),
+            ..Default::default()
+        };
+        {
+            let conn = db.conn().lock().await;
+            conn.execute(
+                "UPDATE deployments SET status = 'update-pending', stack_state = ?1, runtime_metadata = ?2, current_release_id = 'rel_1', desired_release_id = 'rel_2' WHERE id = ?3",
+                (
+                    serde_json::to_string(&imported).expect("imported json"),
+                    serde_json::to_string(&imported_metadata).expect("metadata json"),
+                    created.id.as_str(),
+                ),
+            )
+            .await
+            .expect("seed import");
+        }
+
+        let release_store = Arc::new(SqliteReleaseStore::new(db.clone()));
+        let state = test_app_state(
+            temp.path(),
+            store.clone(),
+            release_store,
+            Arc::new(LocalCredentialResolver::new(temp.path().to_path_buf())),
+            db,
+        )
+        .await;
+        let release =
+            |id: &str| json!({ "releaseId": id, "stack": { "id": "app", "resources": {} } });
+        let sync = |stack: &StackState| {
+            let mut body = json!({
+                "deploymentId": created.id,
+                "session": "operator-session",
+                "operatorVersion": "1.2.3",
+                "maxSupportedDeploymentProtocolVersion":
+                    alien_core::MAX_SUPPORTED_DEPLOYMENT_PROTOCOL_VERSION,
+                "currentState": {
+                    "platform": "kubernetes",
+                    "status": "update-pending",
+                    "currentRelease": release("rel_1"),
+                    "targetRelease": release("rel_2"),
+                    "protocolVersion": CURRENT_DEPLOYMENT_PROTOCOL_VERSION,
+                },
+            });
+            body["currentState"]["stackState"] = serde_json::to_value(stack).expect("stack json");
+            body["currentState"]["runtimeMetadata"] = json!({});
+            body
+        };
+        let post = |body: Value| {
+            let app = super::router().with_state(state.clone());
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/v1/sync")
+                            .header("authorization", "Bearer operator-token")
+                            .header("content-type", "application/json")
+                            .body(Body::from(body.to_string()))
+                            .expect("request"),
+                    )
+                    .await
+                    .expect("sync response");
+                assert_eq!(response.status(), StatusCode::OK);
+                serde_json::from_slice::<Value>(
+                    &to_bytes(response.into_body(), 1024 * 1024)
+                        .await
+                        .expect("response body"),
+                )
+                .expect("response json")
+            }
+        };
+
+        let response = post(sync(&stale)).await;
+        let answered = &response["currentState"]["stackState"]["resources"]["worker-sa"];
+        assert_eq!(answered["status"], "running", "{response}");
+        assert_eq!(answered["_internal"]["state"], "ready", "{response}");
+        assert_eq!(
+            answered["_internal"]["roleArn"], "arn:aws:iam::123456789012:role/worker-sa",
+            "{response}"
+        );
+        // A response the Operator never received must not lose the import.
+        let stored = store
+            .get_deployment(&system, &created.id)
+            .await
+            .expect("get")
+            .expect("record");
+        let kept = &stored.stack_state.expect("stack").resources["worker-sa"];
+        assert_eq!(kept.status, ResourceStatus::Running);
+    }
+
     #[test]
     fn off_platform_inputs_do_not_remove_independent_environment_values() {
         let input = serde_json::from_value(serde_json::json!({
@@ -5643,6 +5975,220 @@ pub(crate) mod tests {
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].name, variable.name);
         assert_eq!(resolved[0].value, variable.value);
+    }
+
+    /// A runner and an operator don't report which inputs they ran without, so the manager
+    /// works it out from what it sent them.
+    #[tokio::test]
+    async fn a_reported_step_shows_the_inputs_it_ran_without() {
+        let stack = |targets: &[&str]| {
+            let input = serde_json::from_value(json!({
+                "id": "sharedKey", "kind": "string", "providedBy": ["deployer"],
+                "required": true, "label": "Key", "description": "Key",
+                "env": [{"name": "API_KEY", "targetResources": targets}]
+            }))
+            .unwrap();
+            Stack::new("app".to_string()).inputs(vec![input]).build()
+        };
+        let partly_taken = stack(&["web", "collector"]);
+        let record = |status: &str, error: Option<Value>| {
+            let mut record = deployment_record_with_state(status, None);
+            record.user_environment_variables = Some(vec![EnvironmentVariable {
+                name: "API_KEY".to_string(),
+                value: "own-value".to_string(),
+                var_type: alien_core::EnvironmentVariableType::Plain,
+                target_resources: Some(vec!["web".to_string()]),
+            }]);
+            record
+                .input_values
+                .insert("sharedKey".to_string(), json!("input-value"));
+            record.error = error;
+            record
+        };
+
+        // Through the operator's sync.
+        let synced = |record, stack| async move {
+            let (_, reconciled, _) = sync_operator_reporting(record, None, None, stack, None).await;
+            reconciled[0].state.error.clone()
+        };
+        let shown = synced(record("updating", None), partly_taken.clone())
+            .await
+            .expect("the update shows it");
+        assert_eq!(shown.code, "STACK_INPUTS_NOT_APPLIED");
+        assert!(shown.message.contains("'sharedKey'") && shown.message.contains("'API_KEY'"));
+        let stored = serde_json::to_value(&shown).unwrap();
+        assert!(!stored.to_string().contains("-value"), "{stored}");
+
+        let checked = synced(record("running", None), partly_taken.clone()).await;
+        assert_eq!(checked, None, "a check of a Running deployment stays quiet");
+        let kept = synced(
+            record("running", Some(stored.clone())),
+            partly_taken.clone(),
+        )
+        .await;
+        assert_eq!(kept, Some(shown.clone()));
+        let fixed = synced(
+            record("running", Some(stored.clone())),
+            stack(&["collector"]),
+        )
+        .await;
+        assert_eq!(fixed, None);
+
+        // Through the report of an `alien deploy` run, which repeats the error it was handed.
+        for (targets, expected) in [(partly_taken, Some(shown)), (stack(&["collector"]), None)] {
+            let mut record = record("updating", Some(stored.clone()));
+            record.desired_release_id = Some("rel_one".to_string());
+            record.supplied_stacks = Some(crate::traits::deployment_store::SuppliedStacks {
+                current: None,
+                desired: Some(targets),
+            });
+            let reported = Arc::new(Mutex::new(None));
+            let mut store = MockDeploymentStore::new();
+            let loaded = record.clone();
+            store
+                .expect_get_deployment()
+                .returning(move |_, _| Ok(Some(loaded.clone())));
+            let received = reported.clone();
+            store.expect_reconcile().returning(move |_, data| {
+                *received.lock().expect("report") = Some(data.state.error);
+                Ok(ReconcileOutcome {
+                    record: record.clone(),
+                    target_operations_bundle_set: None,
+                    target_dynamic_containers: None,
+                    target_operator_image: None,
+                })
+            });
+            store
+                .expect_retarget_settled_deployment()
+                .returning(|_, _, _, _, _| Ok(false));
+            let temp = tempfile::tempdir().expect("test directory");
+            let db = Arc::new(
+                SqliteDatabase::new(&temp.path().join("manager.db").to_string_lossy())
+                    .await
+                    .expect("database"),
+            );
+            let state = test_app_state(
+                temp.path(),
+                Arc::new(store),
+                Arc::new(SqliteReleaseStore::new(db.clone())),
+                Arc::new(LocalCredentialResolver::new(temp.path().to_path_buf())),
+                db,
+            )
+            .await;
+            let response = super::router()
+                .with_state(state)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/sync/reconcile")
+                        .header("authorization", "Bearer runner-token")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "deploymentId": "dep_test", "session": "runner",
+                                "state": {
+                                    "status": "running", "platform": "kubernetes",
+                                    "protocolVersion": CURRENT_DEPLOYMENT_PROTOCOL_VERSION,
+                                    "error": stored,
+                                }
+                            })
+                            .to_string(),
+                        ))
+                        .expect("request"),
+                )
+                .await
+                .expect("reconcile response");
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(reported.lock().expect("report").take(), Some(expected));
+        }
+    }
+
+    /// An Operator can't be sent a target whose inputs conflict, so the update fails and shows
+    /// why. A Running deployment isn't failed for it.
+    #[tokio::test]
+    async fn a_pull_update_with_conflicting_inputs_fails_with_the_conflict() {
+        let input = |id: &str, targets: Option<Vec<&str>>| {
+            serde_json::from_value(json!({
+                "id": id, "kind": "string", "providedBy": ["deployer"],
+                "required": true, "label": "Key", "description": "Key",
+                "env": [{"name": "API_KEY", "targetResources": targets}]
+            }))
+            .unwrap()
+        };
+        let shown = json!({
+            "code": "STACK_INPUTS_NOT_APPLIED", "message": "Some stack inputs are not applied",
+            "retryable": false, "internal": false
+        });
+        let failed = Some(DeploymentStatus::UpdateFailed);
+        let refused = json!({
+            "code": "ENVIRONMENT_VARIABLE_CONFLICT",
+            "message": "Environment variable 'API_KEY' is set by both stack input 'first' and \
+                        stack input 'second' on workload 'web'. Use two variable names, or \
+                        separate their targets if they overlap",
+            "retryable": false, "internal": false
+        });
+        for (status, error, claims, expected) in [
+            ("update-pending", None, true, failed),
+            ("update-pending", None, false, failed),
+            ("running", None, true, None),
+            ("running", Some(shown), true, None),
+            // The next sync of the failed update, without claims, writes nothing again, unless
+            // its owner asked for a retry.
+            ("update-failed", Some(refused.clone()), false, None),
+            ("update-failed+retry", Some(refused.clone()), false, failed),
+        ] {
+            let retry = status.ends_with("+retry");
+            let mut record = pull_record_in_cluster(
+                status.trim_end_matches("+retry"),
+                alien_core::KubernetesClusterOwnership::Existing,
+            );
+            record.retry_requested = retry;
+            record.error = error;
+            for id in ["first", "second"] {
+                record
+                    .input_values
+                    .insert(id.to_string(), json!(format!("value-of-{id}")));
+            }
+            let sync = sync_with_options(
+                record,
+                Arc::new(UnresolvableManagementIdentity),
+                None,
+                SyncOptions {
+                    stack: Stack::new("app".to_string())
+                        .inputs(vec![
+                            input("first", None),
+                            input("second", Some(vec!["web"])),
+                        ])
+                        .build(),
+                    claims,
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(sync.status, StatusCode::BAD_REQUEST, "{}", sync.response);
+            let answered = sync.response.to_string();
+            assert!(answered.contains("'API_KEY'") && answered.contains("'second'"), "{answered}");
+            let failed = sync
+                .reconciled
+                .iter()
+                .find(|data| data.state.status.is_failed());
+            assert_eq!(
+                failed.map(|data| data.state.status),
+                expected,
+                "{status}, claims {claims}"
+            );
+            if let Some(failed) = failed {
+                assert!(!failed.state.retry_requested, "{status}");
+                let error = serde_json::to_string(&failed.state.error).unwrap();
+                assert!(
+                    ["'first'", "'second'", "'API_KEY'", "'web'"]
+                        .iter()
+                        .all(|name| error.contains(name)),
+                    "{error}"
+                );
+                assert!(!error.contains("value-of"), "{error}");
+            }
+        }
     }
 
     /// The reported case: a control plane supplies the config and stacks, the
@@ -5913,6 +6459,90 @@ pub(crate) mod tests {
             .expect("store read")
             .expect("generated on the manager");
         assert_eq!(serde_json::from_str::<Value>(&stored.value).unwrap(), *key);
+    }
+
+    /// The keep applies the same rule as the Operator's adoption: only a never-finished
+    /// reported entry of a setup-only type is replaced, and an id the report lacks stays out.
+    #[test]
+    fn the_keep_replaces_only_never_finished_setup_only_entries() {
+        use alien_core::{ResourceLifecycle, ResourceStatus, ServiceAccount, StackResourceState};
+
+        fn entry(rtype: &str, status: ResourceStatus, state: &str) -> StackResourceState {
+            let mut entry = StackResourceState::builder()
+                .resource_type(rtype.to_string())
+                .status(status)
+                .config(alien_core::Resource::new(
+                    ServiceAccount::new("worker-sa".to_string()).build(),
+                ))
+                .internal_state(json!({ "state": state }))
+                .build();
+            entry.lifecycle = Some(ResourceLifecycle::Frozen);
+            entry
+        }
+        fn stack(rtype: &str, status: ResourceStatus, state: &str) -> StackState {
+            let mut stack = StackState::new(Platform::Aws);
+            stack
+                .resources
+                .insert("r".to_string(), entry(rtype, status, state));
+            stack
+        }
+        let authorization = alien_core::SetupUpdateAuthorization {
+            nonce: "n".into(),
+            baseline_frozen_digest: "a".into(),
+            target_frozen_digest: "b".into(),
+            release_id: "rel_2".into(),
+            setup_target: "terraform".into(),
+            setup_fingerprint: "fp".into(),
+            setup_fingerprint_version: 1,
+        };
+        let run = |rtype: &str, reported: Option<ResourceStatus>| -> StackState {
+            let mut stored = deployment_record_with_state(
+                "update-pending",
+                Some(stack(rtype, ResourceStatus::Running, "imported")),
+            );
+            stored.runtime_metadata = Some(RuntimeMetadata {
+                setup_update_authorization: Some(authorization.clone()),
+                ..RuntimeMetadata::default()
+            });
+            let mut incoming = uninitialized_state();
+            incoming.runtime_metadata = Some(RuntimeMetadata::default());
+            incoming.stack_state = Some(match reported {
+                Some(status) => stack(rtype, status, "own"),
+                None => StackState::new(Platform::Aws),
+            });
+            crate::routes::sync::keep_imported_setup_resources(&mut incoming, &stored);
+            incoming.stack_state.unwrap()
+        };
+        let state_of = |stack: &StackState| stack.resources["r"].internal_state.clone();
+
+        // The staging case: the Operator's own service account is still provisioning.
+        for status in [
+            ResourceStatus::Pending,
+            ResourceStatus::Provisioning,
+            ResourceStatus::ProvisionFailed,
+        ] {
+            let kept = run("service-account", Some(status));
+            assert_eq!(state_of(&kept), Some(json!({"state": "imported"})));
+        }
+        // Entries of a run in progress, and finished ones, stay as reported.
+        for status in [
+            ResourceStatus::Running,
+            ResourceStatus::Updating,
+            ResourceStatus::UpdateFailed,
+            ResourceStatus::Deleting,
+            ResourceStatus::TeardownRequired,
+            ResourceStatus::Deleted,
+        ] {
+            let kept = run("service-account", Some(status));
+            assert_eq!(state_of(&kept), Some(json!({"state": "own"})), "{status:?}");
+        }
+        // A runtime-managed frozen type is not taken, even mid-provisioning or mid-update.
+        for status in [ResourceStatus::Provisioning, ResourceStatus::Updating] {
+            let kept = run("compute-cluster", Some(status));
+            assert_eq!(state_of(&kept), Some(json!({"state": "own"})));
+        }
+        // An id the report lacks (dropped by the Operator or the target release) stays out.
+        assert!(run("service-account", None).resources.is_empty());
     }
 
     #[test]
@@ -6495,6 +7125,7 @@ async fn agent_sync(
                     {
                         return error.into_response();
                     }
+                    show_inputs_not_applied(&state, &deployment, &mut saved_state).await;
                     let generated_slots = match generated_slot_report(&state, &deployment).await {
                         Ok(slots) => slots,
                         Err(response) => return response,
@@ -6851,7 +7482,7 @@ async fn agent_sync(
                     match build_pull_target(
                         &state,
                         &deployment,
-                        r,
+                        r.clone(),
                         management_config,
                         agent_token,
                         req.supports_pod_security,
@@ -6860,7 +7491,39 @@ async fn agent_sync(
                     .await
                     {
                         Ok(target) => Some(target),
-                        Err(response) => return response,
+                        Err(response) => {
+                            return match pull_inputs_refusal(&state, &deployment).await {
+                                // Already saved, with no claim to release and no retry to
+                                // answer: nothing to write again.
+                                Some(error)
+                                    if execution_claim.is_none()
+                                        && !deployment.retry_requested
+                                        && deployment.status.ends_with("-failed")
+                                        && deployment
+                                            .error
+                                            .as_ref()
+                                            .and_then(|saved| saved.get("message"))
+                                            .and_then(|message| message.as_str())
+                                            == Some(error.message.as_str()) =>
+                                {
+                                    error.into_response()
+                                }
+                                Some(error) => {
+                                    save_pull_render_failure(
+                                        &state,
+                                        &subject,
+                                        &deployment,
+                                        &r,
+                                        &req.session,
+                                        execution_claim,
+                                        true,
+                                        error,
+                                    )
+                                    .await
+                                }
+                                None => response,
+                            }
+                        }
                     }
                 }
             }
@@ -7085,11 +7748,12 @@ async fn agent_sync(
     .into_response()
 }
 
-/// Answers a sync whose target can't render because the management identity
-/// doesn't resolve. Under the execution claim this sync acquired, the failure
-/// is saved in the phase's failed status, so it shows on the deployment and the
-/// target isn't offered again until a retry; without one (an Operator that
-/// predates claims) the Operator gets the error on each sync.
+/// Answers a sync whose target can't render: the management identity doesn't
+/// resolve, or stack inputs conflict. Under the execution claim this sync
+/// acquired, the failure is saved in the phase's failed status, so it shows on
+/// the deployment and the target isn't offered again until a retry. Without a
+/// claim only a refusal is saved, where the store has no claims; otherwise the
+/// Operator gets the error on each sync.
 async fn save_pull_render_failure(
     state: &AppState,
     subject: &crate::auth::Subject,
@@ -7565,6 +8229,8 @@ fn preserve_setup_update_authorization(incoming: &mut DeploymentState, stored: &
             stored_metadata.and_then(|stored| stored.installed_helm_release.clone());
         metadata.cloud_setup_required =
             stored_metadata.and_then(|stored| stored.cloud_setup_required.clone());
+        // Only the manager's setup import records or clears the previous setup.
+        metadata.previous_setup = stored_metadata.and_then(|stored| stored.previous_setup.clone());
     }
     let Some(authorization) = stored
         .runtime_metadata
@@ -7584,6 +8250,32 @@ fn preserve_setup_update_authorization(incoming: &mut DeploymentState, stored: &
     if metadata.setup_update_authorization.is_none() && !already_ran {
         metadata.setup_update_authorization = Some(authorization.clone());
     }
+    if !already_ran {
+        keep_imported_setup_resources(incoming, stored);
+    }
+}
+
+/// While a setup update's authorization is outstanding, the record's finished Frozen
+/// resources are the setup's own (a service account with its role). The Operator's report
+/// replaces the saved stack state, so a report that still holds its own unfinished entry for
+/// one that never finished (absent, Pending, Provisioning or ProvisionFailed) must not erase the setup's. Same rule the Operator
+/// applies when it adopts them (`StackState::adopt_finished_frozen`): only setup-only types
+/// (no management permissions) and only never-finished entries are replaced; any other
+/// reported entry stays, and a resource the report lacks is not added back.
+pub(crate) fn keep_imported_setup_resources(
+    incoming: &mut DeploymentState,
+    stored: &DeploymentRecord,
+) {
+    let (Some(reported), Some(imported)) =
+        (incoming.stack_state.as_mut(), stored.stack_state.as_ref())
+    else {
+        return;
+    };
+    if reported.platform != imported.platform {
+        return;
+    }
+    // The target release is not known here, so a resource the report lacks is not added back.
+    reported.adopt_finished_frozen(imported, false);
 }
 
 fn preserve_recorded_gate_answers(

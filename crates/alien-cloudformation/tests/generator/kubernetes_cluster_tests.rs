@@ -527,4 +527,25 @@ fn eks_registration_omits_management_config_and_template_has_no_null() {
     assert!(props.is_mapping(), "registration resource missing:\n{yaml}");
     assert!(props.get("ManagementConfig").is_none());
     assert!(props.get("StackSettings").is_some());
+    assert_eq!(
+        props["StackSettings"]["deploymentModel"].as_str(),
+        Some("pull"),
+        "an EKS stack registers as a pull deployment:\n{yaml}"
+    );
+    // Cloud stacks stay push.
+    let aws = render_built_ins_target(
+        &Stack::new("aws".to_string()).build(),
+        StackSettings::default(),
+        custom_resource_registration(),
+        CloudFormationTarget::Aws,
+        "aws",
+        "aws registration",
+    );
+    let aws: serde_yaml::Value = serde_yaml::from_str(&aws).unwrap();
+    assert_eq!(
+        aws["Resources"]["DeploymentRegistration"]["Properties"]["StackSettings"]
+            ["deploymentModel"]
+            .as_str(),
+        Some("push")
+    );
 }

@@ -665,7 +665,7 @@ pub enum DeploymentsCmd {
         #[arg(long = "input")]
         inputs: Vec<String>,
 
-        /// Secret input value in ID=VALUE format, sent as text (can be used multiple times)
+        /// Secret input value in ID=VALUE format; the text is converted to the input's type (can be used multiple times)
         #[arg(long = "secret-input")]
         secret_inputs: Vec<String>,
 

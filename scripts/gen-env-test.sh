@@ -98,9 +98,6 @@ gcp_management_region=$(jq_val management_gcp_region)
 gcp_target_sa_key=$(jq_val_json target_gcp_service_account_key)
 gcp_target_project_id=$(jq_val target_gcp_project_id)
 gcp_target_region=$(jq_val target_gcp_region)
-e2e_gcp_network_name=$(jq_val e2e_gcp_network_name)
-e2e_gcp_subnet_name=$(jq_val e2e_gcp_subnet_name)
-e2e_gcp_network_region=$(jq_val e2e_gcp_network_region)
 
 gcp_management_identity_email=$(jq_val gcp_management_identity_email)
 gcp_management_identity_unique_id=$(jq_val gcp_management_identity_unique_id)
@@ -113,17 +110,6 @@ gcp_gar_repository=$(echo "$gcp_cloudrun_image" | cut -d: -f1)
 e2e_gcp_gar_repository=$(jq_val e2e_gcp_gar_repository)
 e2e_gcp_ar_pull_sa_email=$(jq_val e2e_gcp_ar_pull_sa_email)
 e2e_gcp_ar_push_sa_email=$(jq_val e2e_gcp_ar_push_sa_email)
-e2e_gke_cluster_name=$(jq_val e2e_gke_cluster_name)
-e2e_gke_cluster_location=$(jq_val e2e_gke_cluster_location)
-e2e_gke_kube_context=$(jq_val e2e_gke_kube_context)
-e2e_gke_public_host_suffix=$(jq_val e2e_gke_public_host_suffix)
-e2e_gke_ingress_ip_name=$(jq_val e2e_gke_target_3_ingress_ip_name)
-e2e_gke_ingress_annotations=$(
-  jq -nc --arg ip_name "$e2e_gke_ingress_ip_name" '{
-    "kubernetes.io/ingress.class": "gce",
-    "kubernetes.io/ingress.global-static-ip-name": $ip_name
-  }'
-)
 
 azure_management_subscription_id=$(jq_val management_azure_subscription_id)
 azure_management_tenant_id=$(jq_val management_azure_tenant_id)
@@ -172,23 +158,11 @@ e2e_k8s_ingress_class=$(jq_val e2e_k8s_ingress_class)
 kubeconfig_dir="$(pwd)/.alien-kubeconfigs"
 mkdir -p "$kubeconfig_dir"
 e2e_eks_kubeconfig_path="$kubeconfig_dir/eks.yaml"
-e2e_gke_kubeconfig_path="$kubeconfig_dir/gke.yaml"
-e2e_gke_target_1_kubeconfig_path="$kubeconfig_dir/gke-target-1.yaml"
-e2e_gke_target_2_kubeconfig_path="$kubeconfig_dir/gke-target-2.yaml"
-e2e_gke_target_3_kubeconfig_path="$kubeconfig_dir/gke-target-3.yaml"
 e2e_aks_kubeconfig_path="$kubeconfig_dir/aks.yaml"
 jq_val e2e_eks_kubeconfig > "$e2e_eks_kubeconfig_path"
-jq_val e2e_gke_kubeconfig > "$e2e_gke_kubeconfig_path"
-jq_val e2e_gke_target_1_kubeconfig > "$e2e_gke_target_1_kubeconfig_path"
-jq_val e2e_gke_target_2_kubeconfig > "$e2e_gke_target_2_kubeconfig_path"
-jq_val e2e_gke_target_3_kubeconfig > "$e2e_gke_target_3_kubeconfig_path"
 jq_val e2e_aks_kubeconfig > "$e2e_aks_kubeconfig_path"
 chmod 600 \
   "$e2e_eks_kubeconfig_path" \
-  "$e2e_gke_kubeconfig_path" \
-  "$e2e_gke_target_1_kubeconfig_path" \
-  "$e2e_gke_target_2_kubeconfig_path" \
-  "$e2e_gke_target_3_kubeconfig_path" \
   "$e2e_aks_kubeconfig_path"
 
 cat > .env.test <<EOF
@@ -243,11 +217,6 @@ GOOGLE_TARGET_SERVICE_ACCOUNT_KEY='${gcp_target_sa_key}'
 GOOGLE_TARGET_PROJECT_ID='${gcp_target_project_id}'
 GOOGLE_TARGET_REGION='${gcp_target_region}'
 
-# GCP - reusable E2E network
-ALIEN_E2E_GCP_NETWORK_NAME='${e2e_gcp_network_name}'
-ALIEN_E2E_GCP_SUBNET_NAME='${e2e_gcp_subnet_name}'
-ALIEN_E2E_GCP_REGION='${e2e_gcp_network_region}'
-
 # GCP - Management Identity
 GOOGLE_MANAGEMENT_IDENTITY_EMAIL='${gcp_management_identity_email}'
 GOOGLE_MANAGEMENT_IDENTITY_UNIQUE_ID='${gcp_management_identity_unique_id}'
@@ -261,15 +230,6 @@ ALIEN_TEST_GCP_GAR_REPOSITORY='${gcp_gar_repository}'
 E2E_GCP_GAR_REPOSITORY='${e2e_gcp_gar_repository}'
 E2E_GCP_AR_PULL_SA_EMAIL='${e2e_gcp_ar_pull_sa_email}'
 E2E_GCP_AR_PUSH_SA_EMAIL='${e2e_gcp_ar_push_sa_email}'
-
-# Kubernetes E2E kubeconfigs generated from infra/test outputs
-ALIEN_TEST_GKE_KUBECONFIG='${e2e_gke_kubeconfig_path}'
-ALIEN_TEST_GKE_CLUSTER_NAME='${e2e_gke_cluster_name}'
-ALIEN_TEST_GKE_CLUSTER_LOCATION='${e2e_gke_cluster_location}'
-ALIEN_TEST_GKE_KUBE_CONTEXT='${e2e_gke_kube_context}'
-ALIEN_TEST_GKE_INGRESS_CLASS='${e2e_k8s_ingress_class}'
-ALIEN_TEST_GKE_INGRESS_ANNOTATIONS='${e2e_gke_ingress_annotations}'
-ALIEN_TEST_GKE_PUBLIC_HOST_SUFFIX='${e2e_gke_public_host_suffix}'
 
 # Azure - Management
 AZURE_MANAGEMENT_SUBSCRIPTION_ID='${azure_management_subscription_id}'
@@ -361,10 +321,6 @@ EOF
   while IFS='=' read -r key value; do
     printf "%s=%s\n" "$key" "$(quote_env "$value")"
   done < <(jq_val_target_options_env gcp_target_options GCP)
-
-  echo "ALIEN_TARGET_GCP_GCP_TARGET_1_ALIEN_TEST_GKE_KUBECONFIG=$(quote_env "$e2e_gke_target_1_kubeconfig_path")"
-  echo "ALIEN_TARGET_GCP_GCP_TARGET_2_ALIEN_TEST_GKE_KUBECONFIG=$(quote_env "$e2e_gke_target_2_kubeconfig_path")"
-  echo "ALIEN_TARGET_GCP_GCP_TARGET_3_ALIEN_TEST_GKE_KUBECONFIG=$(quote_env "$e2e_gke_target_3_kubeconfig_path")"
 
   while IFS='=' read -r key value; do
     printf "%s=%s\n" "$key" "$(quote_env "$value")"

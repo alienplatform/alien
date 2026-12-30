@@ -62,6 +62,7 @@ alien-local = { workspace = true }
 alien-permissions = { workspace = true }
 alien-macros = { workspace = true }
 tokio-test = "0.4"
+tracing-test = { workspace = true, features = ["no-env-filter"] }
 tempfile = "3"
 indexmap = "2"
 chrono = "0.4"

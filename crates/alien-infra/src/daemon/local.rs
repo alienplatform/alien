@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::core::{
     applicable_secret_environment_variables, direct_monitoring_auth_headers,
@@ -27,6 +27,39 @@ pub struct LocalDaemonController {
     pub(crate) daemon_name: Option<String>,
     /// Public URL when the daemon declares or receives a public HTTP endpoint.
     pub(crate) public_url: Option<String>,
+    /// Whether the process is running as far as the last check saw.
+    #[serde(default)]
+    pub(crate) running: bool,
+    /// When the current process was started.
+    #[serde(default)]
+    pub(crate) started_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Exits in a row that came within `QUICK_EXIT_WINDOW` of starting.
+    #[serde(default)]
+    pub(crate) consecutive_quick_exits: u32,
+    /// How the last process ended and what it wrote to stderr.
+    #[serde(default)]
+    pub(crate) last_exit: Option<LastExit>,
+}
+
+/// A run shorter than this counts as a quick exit; a process that stays up
+/// longer than this is stable and resets the count.
+const QUICK_EXIT_WINDOW: Duration = Duration::from_secs(30);
+/// Quick exits in a row after which the resource fails instead of restarting again.
+const MAX_QUICK_EXITS: u32 = 5;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LastExit {
+    pub(crate) reason: String,
+    pub(crate) stderr: String,
+}
+
+/// The quick-exit count after a process ended having run `ran_for`.
+fn quick_exits_after(previous: u32, ran_for: Duration) -> u32 {
+    if ran_for < QUICK_EXIT_WINDOW {
+        previous.saturating_add(1)
+    } else {
+        0
+    }
 }
 
 #[controller]
@@ -90,7 +123,6 @@ impl LocalDaemonController {
             })?;
 
         self.extracted_image_path = Some(extracted_path);
-        self.daemon_name = Some(config.id.clone());
 
         Ok(HandlerAction::Continue {
             state: StartingProcess,
@@ -116,6 +148,12 @@ impl LocalDaemonController {
                     service_name: "LocalWorkerManager".to_string(),
                 })
             })?;
+
+        // A process that keeps dying right after it starts will not start by trying again:
+        // fail with how it ended instead of restarting it forever.
+        if let Some(error) = self.take_crash_loop(&config.id) {
+            return Err(error);
+        }
 
         info!(daemon_id = %config.id, "Starting daemon runtime");
 
@@ -183,7 +221,10 @@ impl LocalDaemonController {
                 message: "Failed to start daemon runtime".to_string(),
                 resource_id: Some(config.id.clone()),
             })?;
+        // The process survived its startup check: only now is it a running daemon.
         self.daemon_name = Some(config.id.clone());
+        self.running = true;
+        self.started_at = Some(Utc::now());
         self.public_url = local_daemon_public_url(ctx, &config);
 
         Ok(HandlerAction::Continue {
@@ -216,6 +257,24 @@ impl LocalDaemonController {
         // the full env (secrets freshly resolved) and starts the process;
         // erroring here would just cycle Ready→RefreshFailed→Ready forever.
         if !manager.is_daemon_running(&config.id).await {
+            self.running = false;
+            // How did it end? Only a process seen ending counts (a manager restart or a
+            // deliberate stop leaves no exit): count the quick ones, keep the cause.
+            if let Some(exit) = manager.take_daemon_exit(&config.id).await {
+                self.consecutive_quick_exits =
+                    quick_exits_after(self.consecutive_quick_exits, exit.ran_for);
+                warn!(
+                    daemon_id = %config.id,
+                    ran_for_secs = exit.ran_for.as_secs(),
+                    quick_exits = self.consecutive_quick_exits,
+                    reason = %exit.reason,
+                    "Daemon exited; re-entering start flow"
+                );
+                self.last_exit = Some(LastExit {
+                    reason: exit.reason,
+                    stderr: exit.stderr_tail.join(" | "),
+                });
+            }
             debug!(daemon_id=%config.id, "Daemon not running; re-entering start flow");
             return Ok(HandlerAction::Continue {
                 state: StartingProcess,
@@ -232,6 +291,16 @@ impl LocalDaemonController {
             })?;
 
         debug!(daemon_id=%config.id, "Daemon health check passed");
+
+        self.running = true;
+        // A process that has stayed up past the quick-exit window is stable.
+        if self.consecutive_quick_exits > 0
+            && self.started_at.is_some_and(|at| {
+                (Utc::now() - at).to_std().unwrap_or_default() >= QUICK_EXIT_WINDOW
+            })
+        {
+            self.consecutive_quick_exits = 0;
+        }
 
         emit_local_daemon_heartbeat(ctx, &config, self.extracted_image_path.as_ref());
 
@@ -302,6 +371,7 @@ impl LocalDaemonController {
         self.daemon_name = None;
         self.extracted_image_path = None;
         self.public_url = None;
+        self.running = false;
 
         Ok(HandlerAction::Continue {
             state: Deleted,
@@ -325,7 +395,7 @@ impl LocalDaemonController {
         self.daemon_name.as_ref().map(|daemon_name| {
             ResourceOutputs::new(DaemonOutputs {
                 daemon_name: daemon_name.clone(),
-                running: true,
+                running: self.running,
                 public_endpoints: self
                     .public_url
                     .as_ref()
@@ -422,6 +492,30 @@ fn emit_local_daemon_heartbeat(
     });
 }
 
+impl LocalDaemonController {
+    /// The crash-loop error when the process keeps dying right after it starts. The failed
+    /// state is saved with this controller, so the count is reset here: a manual retry starts
+    /// the process again instead of failing at once. `last_exit` stays for the message.
+    fn take_crash_loop(&mut self, resource_id: &str) -> Option<AlienError<ErrorData>> {
+        if self.consecutive_quick_exits < MAX_QUICK_EXITS {
+            return None;
+        }
+        let last = self.last_exit.clone().unwrap_or_default();
+        let exits = std::mem::take(&mut self.consecutive_quick_exits);
+        Some(AlienError::new(ErrorData::DaemonCrashLoop {
+            resource_id: resource_id.to_string(),
+            exits,
+            window_secs: QUICK_EXIT_WINDOW.as_secs(),
+            reason: last.reason,
+            stderr: if last.stderr.is_empty() {
+                "(none)".to_string()
+            } else {
+                last.stderr
+            },
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,6 +535,70 @@ mod tests {
                 wildcard_subdomains: false,
             })
             .build()
+    }
+
+    #[test]
+    fn only_quick_exits_in_a_row_count_towards_a_crash_loop() {
+        let quick = Duration::from_secs(2);
+        let mut count = 0;
+        for expected in 1..=MAX_QUICK_EXITS {
+            count = quick_exits_after(count, quick);
+            assert_eq!(count, expected);
+        }
+        assert!(count >= MAX_QUICK_EXITS);
+        // A process that stayed up past the window is a normal crash, not a loop.
+        assert_eq!(quick_exits_after(count, QUICK_EXIT_WINDOW), 0);
+        assert_eq!(quick_exits_after(3, Duration::from_secs(3600)), 0);
+    }
+
+    #[test]
+    fn a_retry_after_a_crash_loop_starts_the_process_again() {
+        let mut controller = LocalDaemonController::default();
+        controller.consecutive_quick_exits = MAX_QUICK_EXITS;
+        controller.last_exit = Some(Default::default());
+        let error = controller.take_crash_loop("agent").expect("crash loop");
+        assert!(error.to_string().contains("exited 5 times"), "{error}");
+        // The saved state no longer trips the check: a manual retry proceeds to start.
+        assert_eq!(controller.consecutive_quick_exits, 0);
+        assert!(controller.take_crash_loop("agent").is_none());
+        assert!(controller.last_exit.is_some());
+    }
+
+    #[test]
+    fn crash_loop_error_names_the_exit_and_the_stderr_and_is_not_retried() {
+        let error = AlienError::new(ErrorData::DaemonCrashLoop {
+            resource_id: "agent".to_string(),
+            exits: 5,
+            window_secs: 30,
+            reason: "Daemon process exited with code 3".to_string(),
+            stderr: "missing CONFIG_URL".to_string(),
+        });
+        let message = error.to_string();
+        assert!(
+            message.contains("exited 5 times within 30 seconds"),
+            "{message}"
+        );
+        assert!(message.contains("exited with code 3"), "{message}");
+        assert!(message.contains("missing CONFIG_URL"), "{message}");
+        assert!(!error.retryable);
+    }
+
+    #[test]
+    fn outputs_report_running_only_after_a_real_start() {
+        let mut controller = LocalDaemonController::default();
+        assert!(
+            controller.build_outputs().is_none(),
+            "nothing before a start"
+        );
+        controller.daemon_name = Some("agent".to_string());
+        controller.running = false;
+        let outputs = controller
+            .build_outputs()
+            .expect("named daemon has outputs");
+        let outputs = outputs
+            .downcast_ref::<DaemonOutputs>()
+            .expect("daemon outputs");
+        assert!(!outputs.running);
     }
 
     #[test]

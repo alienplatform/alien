@@ -19,10 +19,10 @@ use tracing::{debug, error, info, warn};
 
 use alien_bindings::BindingsProviderApi;
 use alien_core::{
-    CredentialRetry, DeploymentConfig, DeploymentModel, DeploymentState, DeploymentStatus,
-    EnvironmentVariable, EnvironmentVariableType, EnvironmentVariablesSnapshot, ManagementConfig,
-    Platform, ReceiverCommandCredential, ReleaseInfo, Stack, ENV_ALIEN_DEPLOYMENT_ID,
-    ENV_ALIEN_DEPLOYMENT_NAME,
+    environment_conflict, targets_cover, CredentialRetry, DeploymentConfig, DeploymentModel,
+    DeploymentState, DeploymentStatus, EnvironmentVariable, EnvironmentVariableType,
+    EnvironmentVariablesSnapshot, ManagementConfig, Platform, ReceiverCommandCredential,
+    ReleaseInfo, Stack, ENV_ALIEN_DEPLOYMENT_ID, ENV_ALIEN_DEPLOYMENT_NAME,
 };
 use alien_deployment::loop_contract::LoopOperation;
 use alien_deployment::runner::{failed_status_for_deployment_error, RunnerPolicy, RunnerResult};
@@ -35,6 +35,7 @@ use alien_preflights::mutations::remote_stack_management::{
 
 use crate::auth::Subject;
 use crate::config::ManagerConfig;
+use crate::error::ErrorData;
 use crate::traits::deployment_store::{DeploymentFilter, DeploymentRecord, ReconcileData};
 use crate::traits::{
     CredentialResolver, DeploymentStore, ReleaseStore, ServerBindings, SigningStore,
@@ -233,6 +234,10 @@ pub struct DeploymentLoop {
     /// so hold the last one instead of refetching and re-deserializing it.
     /// One entry per deployment, replaced when it moves to another release.
     settled_stack_cache: Mutex<HashMap<String, (String, Option<Stack>)>>,
+    /// The release whose images were all in the registry, per provisioning deployment, so an
+    /// install does not look them up again on every tick.
+    releases_in_registry: Mutex<HashMap<String, String>>,
+    http_client: reqwest::Client,
     /// Acquisition backoff shared by deployment and heartbeat ticks. The retry
     /// deadline itself comes from persisted retry state, never from this cache.
     deferred: Mutex<HashMap<String, DeferredDeployment>>,
@@ -323,6 +328,74 @@ impl DeploymentLoop {
         Ok(stack)
     }
 
+    /// Refuses to start rolling out a release whose images this manager's registry does not hold.
+    /// Only AWS releases are pushed to every manager of a project.
+    async fn check_release_images(
+        &self,
+        deployment: &DeploymentRecord,
+        status: DeploymentStatus,
+        release_id: Option<&str>,
+        stack: Option<&Stack>,
+    ) -> crate::error::Result<()> {
+        let provisioning = status == DeploymentStatus::Provisioning;
+        let found = || {
+            self.releases_in_registry
+                .lock()
+                .expect("releases_in_registry poisoned")
+        };
+        // Remembered while the deployment provisions; dropped at its next check or its deletion.
+        if !provisioning {
+            found().remove(&deployment.id);
+        }
+        let (Platform::Aws, Some(release_id), Some(stack)) =
+            (deployment.platform, release_id, stack)
+        else {
+            return Ok(());
+        };
+        // An install that setup registered starts at `Provisioning`, and may still be applying a
+        // release that is no longer the target. The target then starts with an update of its own.
+        // When a tick that began with the older release gets that far, the newer one is not
+        // checked: it fails where it pulls the image, and a retry is checked.
+        let applies_target = deployment
+            .runtime_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.pending_prepared_release_id.as_deref())
+            .is_none_or(|applied| applied == release_id);
+        let starts = match status {
+            DeploymentStatus::Pending | DeploymentStatus::UpdatePending => true,
+            DeploymentStatus::PreflightsFailed | DeploymentStatus::UpdateFailed => {
+                deployment.retry_requested
+            }
+            DeploymentStatus::ProvisioningFailed => deployment.retry_requested && applies_target,
+            _ => provisioning && applies_target,
+        };
+        let already_found = provisioning
+            && found()
+                .get(&deployment.id)
+                .is_some_and(|id| id == release_id);
+        if !starts || already_found {
+            return Ok(());
+        }
+        let base_url = self.config.base_url();
+        let host = alien_core::image_rewrite::strip_url_scheme(&base_url)
+            .split('/')
+            .next()
+            .unwrap_or_default();
+        let all_answered = crate::release_images::ensure_in_registry(
+            &self.server_bindings.registry_routing_table,
+            &self.http_client,
+            host,
+            deployment,
+            release_id,
+            stack,
+        )
+        .await?;
+        if provisioning && all_answered {
+            found().insert(deployment.id.clone(), release_id.to_string());
+        }
+        Ok(())
+    }
+
     pub fn new(
         config: Arc<ManagerConfig>,
         deployment_store: Arc<dyn DeploymentStore>,
@@ -342,6 +415,8 @@ impl DeploymentLoop {
             dev_status_tx,
             local_bindings_cache: Mutex::new(HashMap::new()),
             settled_stack_cache: Mutex::new(HashMap::new()),
+            releases_in_registry: Mutex::new(HashMap::new()),
+            http_client: reqwest::Client::new(),
             deferred: Mutex::new(HashMap::new()),
             membership_failing: Mutex::new(std::collections::HashSet::new()),
             extension_bundles: None,
@@ -1071,6 +1146,10 @@ impl DeploymentLoop {
                     .lock()
                     .expect("local_bindings_cache poisoned")
                     .remove(&deployment_id);
+                self.releases_in_registry
+                    .lock()
+                    .expect("releases_in_registry poisoned")
+                    .remove(&deployment_id);
                 self.deployment_store
                     .delete_deployment(&system, &deployment_id)
                     .await?;
@@ -1176,6 +1255,18 @@ impl DeploymentLoop {
                     error = %e,
                     "Credential resolution failed for manager-owned phase"
                 );
+                let error = if deleting {
+                    let mut current = state_from_record(
+                        &deployment,
+                        status,
+                        deployment_stack.as_ref(),
+                        target_release_id,
+                    );
+                    current.current_release = current_release.clone();
+                    explain_lost_management_role(&deployment, &current, e.into_generic())
+                } else {
+                    e.into_generic()
+                };
                 return self
                     .checkpoint_phase_failure(PhaseFailure {
                         deployment: &deployment,
@@ -1184,7 +1275,7 @@ impl DeploymentLoop {
                         target_release_id,
                         current_release,
                         had_credential_retry,
-                        error: e.into_generic(),
+                        error,
                         session,
                         execution_claim,
                     })
@@ -1248,8 +1339,33 @@ impl DeploymentLoop {
                 }));
             }
         }
+        if let Err(error) = self
+            .check_release_images(
+                &deployment,
+                status,
+                target_release_id,
+                deployment_stack.as_ref(),
+            )
+            .await
+        {
+            return self
+                .checkpoint_phase_failure(PhaseFailure {
+                    deployment: &deployment,
+                    status,
+                    deployment_stack: deployment_stack.as_ref(),
+                    target_release_id,
+                    current_release,
+                    had_credential_retry,
+                    error: error.into_generic(),
+                    session,
+                    execution_claim,
+                })
+                .await;
+        }
         let mut state = recorded_state.clone();
-        state.error = deployment_record_error(&deployment.error);
+        // Worked out again below from the release this step runs.
+        state.error = deployment_record_error(&deployment.error)
+            .filter(|error| !is_inputs_not_applied(error));
 
         // 4. Build the deployment config. External runners that acquire this
         //    deployment get the same config from the acquire route. Without
@@ -1362,6 +1478,10 @@ impl DeploymentLoop {
             !alien_infra::extension_bundle::release_extensions(&state).is_empty(),
         )
         .await?;
+        let inputs_not_applied = deployment_stack
+            .as_ref()
+            .filter(|_| !deleting && shows_inputs_not_applied(&deployment))
+            .and_then(|stack| inputs_not_applied(stack, &held));
         drop(held);
         self.add_signed_statements(&deployment, &mut state, &mut config)
             .await?;
@@ -1502,6 +1622,7 @@ impl DeploymentLoop {
         )
         .with_held_values(step_values)
         .with_generated_slots(generated_slots)
+        .with_inputs_not_applied(inputs_not_applied)
         .with_release_targeting(Some(crate::release_targeting::ReleaseTargeting {
             release_store: self.release_store.clone(),
             channels: self.release_channels.clone(),
@@ -1600,6 +1721,10 @@ impl DeploymentLoop {
             self.local_bindings_cache
                 .lock()
                 .expect("local_bindings_cache poisoned")
+                .remove(&deployment_id);
+            self.releases_in_registry
+                .lock()
+                .expect("releases_in_registry poisoned")
                 .remove(&deployment_id);
             info!(deployment_id = %deployment_id, "Deployment deleted, removing record");
             let caller = Subject::system();
@@ -2156,115 +2281,259 @@ pub(crate) fn installed_setup_marker(deployment: &DeploymentRecord) -> Option<St
 
 /// The deployment's own environment variables plus those its stack inputs map
 /// to, resolved against `stack` (the target release's stack). Pull targets
-/// deliver this set; a stack that maps two values to one variable is an error.
+/// deliver this set; inputs that give one workload two values of a variable
+/// are an error.
 pub(crate) fn resolve_input_environment(
     stack: &alien_core::Stack,
     deployment: &DeploymentRecord,
 ) -> alien_core::Result<Vec<EnvironmentVariable>> {
-    let (mut env_vars, unresolved_inputs) = input_environment_parts(stack, deployment);
-    let input_env = alien_core::resolve_stack_input_environment_variables(
-        &unresolved_inputs,
-        &deployment.input_values,
-        deployment.platform,
-    )?;
-    env_vars.extend(input_env);
-    Ok(env_vars)
+    let InputEnvironmentParts {
+        mut variables,
+        inputs,
+        ..
+    } = input_environment_parts(stack, deployment);
+    let resolved = resolve_each_input(&inputs, deployment)
+        .map(|(id, variables)| Ok((id, variables?)))
+        .collect::<alien_core::Result<Vec<_>>>()?;
+    if let Some(conflict) = input_conflicts(stack, deployment, &resolved).pop() {
+        return Err(conflict.error);
+    }
+    variables.extend(resolved.into_iter().flat_map(|(_, variables)| variables));
+    Ok(variables)
 }
 
-/// The same set for the push loop, which never fails on it. Before inputs
-/// resolved here, a push delivered the deployment's own variables and could
-/// not fail, so an input that doesn't resolve, or that maps a variable another
-/// input also maps, is skipped and logged rather than holding the deployment.
+/// The same set for the push loop, which never fails on it, with a sentence for
+/// each input it leaves out. An input that doesn't resolve, or that gives a
+/// workload a variable another input also gives it, must not hold a running
+/// deployment, so it is skipped.
 fn push_input_environment(
     stack: &alien_core::Stack,
     deployment: &DeploymentRecord,
-) -> Vec<EnvironmentVariable> {
-    let (mut env_vars, unresolved_inputs) = input_environment_parts(stack, deployment);
-    // Each input resolves on its own (the others keep their definitions, so
-    // `when` conditions still see them) and every input in a name conflict
-    // is skipped: neither value is more right than the other.
-    let mut resolved: Vec<(&str, Vec<EnvironmentVariable>)> = Vec::new();
-    for (index, input) in unresolved_inputs.iter().enumerate() {
-        if input.env.is_empty() {
-            continue;
-        }
-        let only_this: Vec<_> = unresolved_inputs
-            .iter()
-            .enumerate()
-            .map(|(other, definition)| {
-                let mut definition = definition.clone();
-                if other != index {
-                    definition.env.clear();
-                }
-                definition
-            })
-            .collect();
-        match alien_core::resolve_stack_input_environment_variables(
-            &only_this,
-            &deployment.input_values,
-            deployment.platform,
-        ) {
-            Ok(variables) => resolved.push((input.id.as_str(), variables)),
-            Err(error) => warn!(
-                deployment_id = %deployment.id,
-                input_id = %input.id,
-                %error,
-                "Skipping a stack input whose environment variables don't resolve"
-            ),
+) -> (Vec<EnvironmentVariable>, Vec<String>) {
+    let InputEnvironmentParts {
+        mut variables,
+        inputs,
+        mut not_applied,
+    } = input_environment_parts(stack, deployment);
+    let mut resolved = Vec::new();
+    for (id, variables) in resolve_each_input(&inputs, deployment) {
+        match variables {
+            Ok(variables) => resolved.push((id, variables)),
+            Err(error) => {
+                warn!(
+                    deployment_id = %deployment.id,
+                    input_id = %id,
+                    %error,
+                    "Skipping a stack input whose environment variables don't resolve"
+                );
+                not_applied.push(error.message);
+            }
         }
     }
-    for (position, (input_id, variables)) in resolved.iter().enumerate() {
-        let conflict = variables.iter().find(|variable| {
-            resolved.iter().enumerate().any(|(other, (_, others))| {
-                other != position && others.iter().any(|other| other.name == variable.name)
-            })
-        });
-        match conflict {
-            Some(variable) => warn!(
+    // Every input in a conflict is skipped: neither value is more right than
+    // the other.
+    let mut skipped = vec![false; resolved.len()];
+    for conflict in input_conflicts(stack, deployment, &resolved) {
+        for position in [conflict.first, conflict.second] {
+            skipped[position] = true;
+            warn!(
                 deployment_id = %deployment.id,
-                input_id = %input_id,
-                variable = %variable.name,
+                input_id = %resolved[position].0,
+                variable = %conflict.variable,
                 "Skipping a stack input that maps a variable another input also maps"
-            ),
-            None => env_vars.extend(variables.iter().cloned()),
+            );
+        }
+        not_applied.push(conflict.error.message);
+    }
+    for ((_, input_variables), skipped) in resolved.into_iter().zip(skipped) {
+        if !skipped {
+            variables.extend(input_variables);
         }
     }
-    env_vars
+    (variables, not_applied)
 }
 
-/// The deployment's own variables, and the stack's inputs without the
-/// mappings those variables already carry.
+/// Each input's variables, resolved on its own: the other inputs keep their
+/// definitions, so `when` conditions still see them.
+fn resolve_each_input<'a>(
+    inputs: &'a [alien_core::StackInputDefinition],
+    deployment: &'a DeploymentRecord,
+) -> impl Iterator<Item = (&'a str, alien_core::Result<Vec<EnvironmentVariable>>)> {
+    inputs
+        .iter()
+        .enumerate()
+        .filter(|(_, input)| !input.env.is_empty())
+        .map(move |(index, input)| {
+            let only_this: Vec<_> = inputs
+                .iter()
+                .enumerate()
+                .map(|(other, definition)| {
+                    let mut definition = definition.clone();
+                    if other != index {
+                        definition.env.clear();
+                    }
+                    definition
+                })
+                .collect();
+            let variables = alien_core::resolve_stack_input_environment_variables(
+                &only_this,
+                &deployment.input_values,
+                deployment.platform,
+            );
+            (input.id.as_str(), variables)
+        })
+}
+
+/// Two inputs that can't both be delivered, by their positions in the resolved list.
+struct InputConflict {
+    first: usize,
+    second: usize,
+    variable: String,
+    error: AlienError<alien_core::ErrorData>,
+}
+
+fn input_conflicts(
+    stack: &alien_core::Stack,
+    deployment: &DeploymentRecord,
+    resolved: &[(&str, Vec<EnvironmentVariable>)],
+) -> Vec<InputConflict> {
+    let vault_workers = alien_core::vault_backed_workers(stack, deployment.platform);
+    let mut conflicts = Vec::new();
+    for (first, (first_id, first_variables)) in resolved.iter().enumerate() {
+        for (second, (second_id, second_variables)) in resolved.iter().enumerate().skip(first + 1) {
+            let found = first_variables.iter().find_map(|one| {
+                second_variables.iter().find_map(|other| {
+                    environment_conflict(one.into(), other.into(), &vault_workers)
+                        .map(|shared| (one.name.clone(), shared))
+                })
+            });
+            if let Some((variable, shared)) = found {
+                conflicts.push(InputConflict {
+                    first,
+                    second,
+                    variable: variable.clone(),
+                    error: AlienError::new(alien_core::ErrorData::EnvironmentVariableConflict {
+                        variable,
+                        first: format!("stack input '{first_id}'"),
+                        second: format!("stack input '{second_id}'"),
+                        shared,
+                    }),
+                });
+            }
+        }
+    }
+    conflicts
+}
+
+/// What a push of `stack` leaves out of the deployment's environment, to show on the
+/// deployment.
+pub(crate) fn inputs_not_applied(
+    stack: &alien_core::Stack,
+    deployment: &DeploymentRecord,
+) -> Option<AlienError> {
+    let (_, reasons) = push_input_environment(stack, deployment);
+    (!reasons.is_empty()).then(|| {
+        AlienError::new(ErrorData::StackInputsNotApplied {
+            reason: reasons.join(". "),
+        })
+        .into_generic()
+    })
+}
+
+pub(crate) fn is_inputs_not_applied(error: &AlienError) -> bool {
+    error.code == "STACK_INPUTS_NOT_APPLIED"
+}
+
+/// Whether this step may start showing inputs it doesn't apply. A Running deployment that
+/// is only checked keeps the status it has: its owner learns of the inputs with the next
+/// update or retry, and the error then stays while it is true and no failure replaces it.
+pub(crate) fn shows_inputs_not_applied(deployment: &DeploymentRecord) -> bool {
+    deployment.retry_requested
+        || !matches!(
+            parse_status(&deployment.status),
+            DeploymentStatus::Running | DeploymentStatus::RefreshFailed
+        )
+        || deployment_record_error(&deployment.error)
+            .as_ref()
+            .is_some_and(is_inputs_not_applied)
+}
+
+struct InputEnvironmentParts {
+    /// The deployment's own variables.
+    variables: Vec<EnvironmentVariable>,
+    /// The stack's inputs, without the mappings those variables already carry.
+    inputs: Vec<alien_core::StackInputDefinition>,
+    /// A sentence for each mapping left out because the deployment's own
+    /// variable of that name conflicts with it.
+    not_applied: Vec<String>,
+}
+
 fn input_environment_parts(
     stack: &alien_core::Stack,
     deployment: &DeploymentRecord,
-) -> (
-    Vec<EnvironmentVariable>,
-    Vec<alien_core::StackInputDefinition>,
-) {
-    let env_vars: Vec<EnvironmentVariable> = deployment
+) -> InputEnvironmentParts {
+    let variables: Vec<EnvironmentVariable> = deployment
         .user_environment_variables
         .clone()
         .unwrap_or_default();
+    let vault_workers = alien_core::vault_backed_workers(stack, deployment.platform);
+    let mut not_applied = Vec::new();
     // Inputs mapped to environment variables resolve against the
     // target release, so a release that adds a mapped input takes
     // effect without re-onboarding. Variables the deployment already
     // carries win: embedders that resolve inputs themselves (into the
     // deployment's variables) keep their values, and those mappings aren't
-    // resolved a second time. An input's other mappings still apply.
-    let unresolved_inputs = stack
+    // resolved a second time. An input's other mappings still apply, and so
+    // does a mapping to workloads the deployment's variable doesn't reach.
+    let inputs = stack
         .inputs
         .iter()
         .map(|input| {
-            let mut input = input.clone();
-            input.env.retain(|mapping| {
-                !env_vars
-                    .iter()
-                    .any(|existing| existing.name == mapping.name)
+            let mut unresolved = input.clone();
+            unresolved.env.retain(|mapping| {
+                let same_name = || variables.iter().filter(|own| own.name == mapping.name);
+                // Together the same-named variables may reach every workload of the mapping.
+                let own_targets: Option<Vec<String>> = same_name()
+                    .map(|own| own.target_resources.clone())
+                    .collect::<Option<Vec<_>>>()
+                    .map(|targets| targets.concat());
+                if same_name().next().is_some()
+                    && targets_cover(&own_targets, &mapping.target_resources)
+                {
+                    return false;
+                }
+                let Some(shared) = same_name().find_map(|own| {
+                    environment_conflict(own.into(), mapping.delivery(&input.kind), &vault_workers)
+                }) else {
+                    return true;
+                };
+                if input.applies(&stack.inputs, &deployment.input_values, deployment.platform)
+                    && (input.default.is_some()
+                        || deployment
+                            .input_values
+                            .get(&input.id)
+                            .is_some_and(|value| !value.is_null()))
+                {
+                    not_applied.push(
+                        AlienError::new(alien_core::ErrorData::EnvironmentVariableConflict {
+                            variable: mapping.name.clone(),
+                            first: "the deployment's own variable".to_string(),
+                            second: format!("stack input '{}'", input.id),
+                            shared,
+                        })
+                        .message,
+                    );
+                }
+                false
             });
-            input
+            unresolved
         })
         .collect();
-    (env_vars, unresolved_inputs)
+    InputEnvironmentParts {
+        variables,
+        inputs,
+        not_applied,
+    }
 }
 
 /// The environment variables snapshot injected into the deployment's
@@ -2326,7 +2595,9 @@ pub(crate) fn deployment_environment_variables(
     }
 
     match deployment_stack {
-        Some(deployment_stack) => vars.extend(push_input_environment(deployment_stack, deployment)),
+        Some(deployment_stack) => {
+            vars.extend(push_input_environment(deployment_stack, deployment).0)
+        }
         None => vars.extend(
             deployment
                 .user_environment_variables
@@ -2510,6 +2781,68 @@ fn has_remote_stack_management_outputs(stack_state: &alien_core::StackState) -> 
     stack_state.resources.values().any(|resource_state| {
         resource_state.resource_type == "remote-stack-management"
             && resource_state.outputs.as_ref().is_some()
+    })
+}
+
+/// An AWS delete whose management role the cloud refuses to let Alien assume says so: no step
+/// can run, so every retry fails the same way until setup grants the role again or the record
+/// is force-deleted. Any other credential failure is returned unchanged. A refusal is never
+/// retryable: `classify_credential_error` makes it permanent.
+fn explain_lost_management_role(
+    deployment: &DeploymentRecord,
+    current: &DeploymentState,
+    error: AlienError,
+) -> AlienError {
+    let (Some(stack_state), Some(stack_settings)) = (
+        deployment.stack_state.as_ref(),
+        deployment.stack_settings.as_ref(),
+    ) else {
+        return error;
+    };
+    // Role assumption uses the access configuration these outputs record.
+    let Some(role) = stack_state.resources.values().find_map(|resource| {
+        resource
+            .outputs
+            .as_ref()?
+            .downcast_ref::<alien_core::RemoteStackManagementOutputs>()
+            .map(|outputs| outputs.access_configuration.clone())
+    }) else {
+        return error;
+    };
+    if !assuming_role_was_refused(&error, &role) {
+        return error;
+    }
+    let Some(lost) = alien_deployment::delete_access_lost(
+        format!("the cloud account refuses to let Alien assume the management role '{role}'"),
+        current,
+        stack_state,
+        stack_settings.setup_management,
+        &stack_settings.external_bindings.clone().unwrap_or_default(),
+        Some(&deployment.id),
+    ) else {
+        return error;
+    };
+    alien_error::ContextError::context(error, lost).into_generic()
+}
+
+/// Whether `error` is AssumeRole on `role` refused by AWS: an access denial naming the role,
+/// beneath the role assumption that failed.
+fn assuming_role_was_refused(error: &AlienError, role: &str) -> bool {
+    let field = |error: &AlienError, key: &str| {
+        error
+            .context
+            .as_ref()
+            .and_then(|context| context.get(key))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let mut assuming = false;
+    std::iter::successors(Some(error), |error| error.source.as_deref()).any(|error| {
+        assuming |= error.code == "AUTHENTICATION_FAILED"
+            && field(error, "method").as_deref() == Some("role_assumption");
+        assuming
+            && error.code == "REMOTE_ACCESS_DENIED"
+            && field(error, "resource_name").as_deref() == Some(role)
     })
 }
 
@@ -3048,6 +3381,365 @@ mod tests {
         );
         assert_eq!(loaded_status, "provisioning", "{loaded}");
         assert!(loaded.is_empty(), "{loaded}");
+    }
+
+    /// The status and error an AWS deployment of project `prj_a` saves after one tick of a manager
+    /// at `manager.test` whose registry is at `registry`, when it moves to `release`.
+    #[cfg(feature = "sqlite")]
+    async fn tick_with_release(
+        registry: &str,
+        status: &str,
+        release: Stack,
+        prepare: impl FnOnce(&mut DeploymentRecord),
+    ) -> (String, String) {
+        let (status, error, _) = ticks_with_release(registry, &[status], release, prepare).await;
+        (status, error)
+    }
+
+    /// One tick per status of [`tick_with_release`]'s deployment on one manager, and how many
+    /// deployments that manager then remembers as having their release's images.
+    #[cfg(feature = "sqlite")]
+    async fn ticks_with_release(
+        registry: &str,
+        statuses: &[&str],
+        release: Stack,
+        prepare: impl FnOnce(&mut DeploymentRecord),
+    ) -> (String, String, usize) {
+        use crate::routes::registry_proxy::{RegistryRoute, RegistryRoutingTable};
+
+        // A manager's builder sets the key; this loop runs without one.
+        alien_deployment::set_ephemeral_secrets_digest_key();
+        let temp = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            SqliteDatabase::new(temp.path().join("manager.db").to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        let store = Arc::new(SqliteDeploymentStore::new(db.clone()));
+        let caller = Subject::system();
+        let deployment = store
+            .create_deployment(
+                &caller,
+                CreateDeploymentParams {
+                    name: "pulls".to_string(),
+                    deployment_group_id: "dg_test".to_string(),
+                    platform: Platform::Aws,
+                    deployment_protocol_version: alien_core::DEPLOYMENT_PROTOCOL_VERSION,
+                    base_platform: None,
+                    stack_settings: StackSettings {
+                        deployment_model: alien_core::DeploymentModel::Push,
+                        ..Default::default()
+                    },
+                    stack_state: None,
+                    environment_variables: None,
+                    public_subdomain: None,
+                    input_values: Default::default(),
+                    setup_item: None,
+                    deployment_token: None,
+                },
+            )
+            .await
+            .unwrap();
+        let filter = DeploymentFilter {
+            deployment_ids: Some(vec![deployment.id.clone()]),
+            ..Default::default()
+        };
+        let mut item = store
+            .acquire(&caller, "manager-session", &filter, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        item.deployment.project_id = "prj_a".to_string();
+        item.deployment.desired_release_id = Some("rel_new".to_string());
+        item.deployment.supplied_stacks = Some(SuppliedStacks {
+            desired: Some(release),
+            current: None,
+        });
+        prepare(&mut item.deployment);
+        let provider: Arc<dyn alien_bindings::BindingsProviderApi> = Arc::new(
+            alien_bindings::BindingsProvider::new(
+                alien_core::ClientConfig::Test,
+                HashMap::from([(
+                    "registry".to_string(),
+                    serde_json::to_value(alien_core::bindings::ArtifactRegistryBinding::local(
+                        registry.to_string(),
+                        None,
+                    ))
+                    .unwrap(),
+                )]),
+            )
+            .unwrap(),
+        );
+        let bindings = Arc::new(ServerBindings {
+            local_queues: Arc::new(alien_local::LocalQueueService::default()),
+            kv: Arc::new(LocalKv::new(temp.path().join("kv")).await.unwrap()),
+            command_storage: Arc::new(
+                LocalStorage::new(temp.path().join("storage").to_string_lossy().to_string())
+                    .unwrap(),
+            ),
+            command_dispatcher: Arc::new(NullCommandDispatcher),
+            command_registry: Arc::new(InMemoryCommandRegistry::default()),
+            artifact_registry: None,
+            bindings_provider: None,
+            target_bindings_providers: Default::default(),
+            // `old` is a prefix the registry used before, still read from.
+            registry_routing_table: Arc::new(
+                RegistryRoutingTable::with_legacy_routes(
+                    ["artifacts", "old"]
+                        .map(|prefix| RegistryRoute {
+                            prefix: prefix.to_string(),
+                            platform: Platform::Aws,
+                            provider: provider.clone(),
+                            binding_name: "registry".to_string(),
+                        })
+                        .to_vec(),
+                    Vec::new(),
+                    vec!["old".to_string()],
+                )
+                .unwrap(),
+            ),
+        });
+        let manager = DeploymentLoop::new(
+            Arc::new(crate::config::ManagerConfig {
+                base_url: Some("https://manager.test".to_string()),
+                ..Default::default()
+            }),
+            store.clone(),
+            Arc::new(SqliteReleaseStore::new(db.clone())),
+            Arc::new(TestCredentials),
+            bindings,
+            None,
+        );
+        for status in statuses {
+            let mut deployment = item.deployment.clone();
+            deployment.status = status.to_string();
+            manager
+                .process_deployment(
+                    deployment,
+                    item.execution_claim.clone(),
+                    "manager-session",
+                    ProcessOptions::deployment_tick(),
+                )
+                .await;
+        }
+        let remembered = manager
+            .releases_in_registry
+            .lock()
+            .expect("releases_in_registry poisoned")
+            .len();
+        let stored = store
+            .get_deployment(&caller, &deployment.id)
+            .await
+            .unwrap()
+            .unwrap();
+        (
+            stored.status,
+            stored
+                .error
+                .map(|error| error.to_string())
+                .unwrap_or_default(),
+            remembered,
+        )
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn release_of_worker(image: &str) -> Stack {
+        let worker = Worker::new("api".to_string())
+            .code(WorkerCode::Image {
+                image: image.to_string(),
+            })
+            .permissions("execution".to_string())
+            .build();
+        Stack::new("pulls".to_string())
+            .add(worker, ResourceLifecycle::Live)
+            .build()
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn tick_with_image(registry: &str, status: &str, image: &str) -> (String, String) {
+        tick_with_release(registry, status, release_of_worker(image), |_| {}).await
+    }
+
+    /// A release whose image is not in this manager's registry is refused before anything is
+    /// rolled out, and the error names the CLI version that pushes to every manager. An image the
+    /// registry holds, one from elsewhere and one the registry can't answer for are not refused.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_release_is_refused_when_its_image_is_not_in_the_registry() {
+        let server = httpmock::MockServer::start_async().await;
+        for (repository, tag, status) in [
+            ("artifacts-prj_a", "held", 200),
+            ("artifacts-prj_a", "gone", 404),
+            ("artifacts-prj_a", "broken", 500),
+            ("old-prj_a", "held", 200),
+            ("old-prj_a", "gone", 404),
+        ] {
+            server
+                .mock_async(|when, then| {
+                    when.method("HEAD")
+                        .path(format!("/v2/{repository}/manifests/{tag}"));
+                    then.status(status);
+                })
+                .await;
+        }
+        let another_project = server
+            .mock_async(|when, then| {
+                when.method("HEAD")
+                    .path("/v2/artifacts-prj_b/manifests/gone");
+                then.status(404);
+            })
+            .await;
+        let registry = server.address().to_string();
+        let refusal = "Release 'rel_new' can't run on this manager because the image of 'api' is not in this manager's registry. Create a new release with `alien release` from alien CLI v3.3.81 or later (`alien upgrade`), which pushes the images to every manager of the project. If it warns that the images did not reach a manager, fix that and release again.";
+
+        // A provisioning deployment whose images were found is remembered, until it moves on.
+        let held = || release_of_worker("manager.test/artifacts-prj_a:held");
+        for (statuses, remembered) in [
+            (&["provisioning"][..], 1),
+            (&["provisioning", "update-pending"][..], 0),
+        ] {
+            let (_, _, count) = ticks_with_release(&registry, statuses, held(), |_| {}).await;
+            assert_eq!(count, remembered, "{statuses:?}");
+        }
+
+        // An image released under a prefix the registry used before is looked up there.
+        let (_, error) =
+            tick_with_image(&registry, "update-pending", "manager.test/old-prj_a:gone").await;
+        assert!(error.contains(refusal), "{error}");
+
+        for (from, to) in [
+            ("pending", "preflights-failed"),
+            ("provisioning", "provisioning-failed"),
+            ("update-pending", "update-failed"),
+        ] {
+            let image = "manager.test/artifacts-prj_a:gone";
+            let (status, error) = tick_with_image(&registry, from, image).await;
+            assert_eq!(status, to, "{from}: {error}");
+            assert!(error.contains(refusal), "{from}: {error}");
+        }
+
+        for image in [
+            "manager.test/artifacts-prj_a:held",
+            "manager.test/old-prj_a:held",
+            "manager.test/artifacts-prj_a:broken",
+            "manager.test/artifacts-prj_b:gone",
+            "manager.test/artifacts-prj_a/../artifacts-prj_b:gone",
+            "manager.test/artifacts-prj_a@../../artifacts-prj_b/manifests/gone",
+            "ghcr.io/acme/api:gone",
+            "other.test/artifacts-prj_a:gone",
+        ] {
+            let (_, error) = tick_with_image(&registry, "update-pending", image).await;
+            assert!(!error.contains(refusal), "{image}: {error}");
+        }
+        assert_eq!(another_project.hits_async().await, 0);
+
+        // A worker the deployment turned off pulls nothing.
+        for turned_on in [true, false] {
+            let mut release = release_of_worker("manager.test/artifacts-prj_a:gone");
+            release.inputs = vec![serde_json::from_value(serde_json::json!({
+                "id": "extra",
+                "kind": "boolean",
+                "providedBy": ["deployer"],
+                "required": false,
+                "label": "Extra",
+                "description": "Whether to run the worker.",
+                "default": { "type": "boolean", "value": turned_on },
+            }))
+            .unwrap()];
+            release.resources["api"].enabled_when = Some("extra".to_string());
+            let (_, error) = tick_with_release(&registry, "update-pending", release, |_| {}).await;
+            assert_eq!(error.contains(refusal), turned_on, "{error}");
+        }
+
+        // A release that becomes the target while an older one is being applied doesn't stop that
+        // one, and a retry doesn't get around the refusal.
+        for (from, applied, retry, refused) in [
+            ("updating", "rel_old", false, false),
+            ("provisioning", "rel_old", false, false),
+            ("provisioning", "rel_new", false, true),
+            ("provisioning-failed", "rel_old", true, false),
+            ("provisioning-failed", "rel_new", true, true),
+            ("preflights-failed", "rel_new", true, true),
+            ("update-failed", "rel_new", true, true),
+            ("update-failed", "rel_new", false, false),
+        ] {
+            let release = release_of_worker("manager.test/artifacts-prj_a:gone");
+            let (_, error) = tick_with_release(&registry, from, release, |deployment| {
+                deployment.retry_requested = retry;
+                deployment.runtime_metadata = Some(alien_core::RuntimeMetadata {
+                    pending_prepared_release_id: Some(applied.to_string()),
+                    ..Default::default()
+                });
+            })
+            .await;
+            assert_eq!(
+                error.contains(refusal),
+                refused,
+                "{from} {applied} retry={retry}: {error}"
+            );
+        }
+    }
+
+    /// A sandbox released with a published bundle is refused for the image that bundle was built
+    /// from only when its deployment renders the bundle from that image itself.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_published_sandbox_is_refused_only_for_an_image_it_pulls() {
+        use alien_core::sandbox_build_role::SANDBOX_BUNDLE_STORAGE_ID;
+        use alien_core::{Sandbox, SandboxCode, SandboxEgress, SandboxLifecyclePolicy};
+
+        let server = httpmock::MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.method("HEAD")
+                    .path("/v2/artifacts-prj_a/manifests/gone");
+                then.status(404);
+            })
+            .await;
+        let registry = server.address().to_string();
+        let mut with_bundle_storage = StackState::new(Platform::Aws);
+        with_bundle_storage.resources.insert(
+            SANDBOX_BUNDLE_STORAGE_ID.to_string(),
+            StackResourceState::new_pending(
+                alien_core::Storage::RESOURCE_TYPE.to_string(),
+                alien_core::Resource::new(
+                    alien_core::Storage::new(SANDBOX_BUNDLE_STORAGE_ID.to_string()).build(),
+                ),
+                Some(ResourceLifecycle::Frozen),
+                Vec::new(),
+            ),
+        );
+        for (stack_state, lifecycle, refused) in [
+            (
+                Some(with_bundle_storage.clone()),
+                ResourceLifecycle::Live,
+                true,
+            ),
+            (Some(with_bundle_storage), ResourceLifecycle::Frozen, false),
+            (None, ResourceLifecycle::Live, false),
+        ] {
+            let sandbox = Sandbox::new("box".to_string())
+                .code(SandboxCode::Image {
+                    image: "s3://bundles/box/bundle.zip".to_string(),
+                    bundled_from: Some("manager.test/artifacts-prj_a:gone".to_string()),
+                })
+                .egress(SandboxEgress::None)
+                .lifecycle(SandboxLifecyclePolicy::default())
+                .build();
+            let release = Stack::new("pulls".to_string())
+                .add(sandbox, lifecycle)
+                .build();
+            let (_, error) =
+                tick_with_release(&registry, "update-pending", release, |deployment| {
+                    deployment.stack_state = stack_state;
+                })
+                .await;
+            assert_eq!(
+                error.contains("the image of 'box' is not in this manager's registry"),
+                refused,
+                "{lifecycle:?}: {error}"
+            );
+        }
     }
 
     /// A protected deployment's step gets what its enforcers verify: the target release's
@@ -3898,6 +4590,7 @@ mod tests {
     mod credential_retry_tests {
         use super::*;
         use alien_core::Storage;
+        use alien_error::Context;
         use alien_infra::{state_utils::StackResourceStateExt, LocalStorageController};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -4948,6 +5641,274 @@ mod tests {
                 0,
                 "unsupported heartbeat stores retain direct acquisition"
             );
+        }
+
+        /// The management role of `stack_state_with_remote_management_outputs`, with a worker
+        /// whose delete failed and one already deleted.
+        fn stack_left_by_a_failed_delete() -> StackState {
+            let mut stack = stack_state_with_remote_management_outputs(true);
+            stack
+                .resources
+                .get_mut("remote-stack-management")
+                .expect("the management resource")
+                .lifecycle = Some(ResourceLifecycle::Frozen);
+            for (id, status) in [
+                ("api", ResourceStatus::DeleteFailed),
+                ("gone", ResourceStatus::Deleted),
+            ] {
+                let worker = Worker::new(id.to_string())
+                    .code(WorkerCode::Image {
+                        image: "api:1".to_string(),
+                    })
+                    .permissions("execution".to_string())
+                    .build();
+                stack.resources.insert(
+                    id.to_string(),
+                    StackResourceState::builder()
+                        .resource_type("worker".to_string())
+                        .status(status)
+                        .lifecycle(ResourceLifecycle::Live)
+                        .config(Resource::new(worker))
+                        .dependencies(Vec::new())
+                        .build(),
+                );
+            }
+            stack
+        }
+
+        /// STS text that names the manager's own principal.
+        const PRINCIPAL: &str =
+            "User: arn:aws:sts::111111111111:assumed-role/manager/session is not authorized";
+
+        /// `error` with `key` set to `value` in the context of each layer whose code is `code`.
+        fn rewritten(mut error: AlienError, code: &str, key: &str, value: &str) -> AlienError {
+            let mut layer = Some(&mut error);
+            while let Some(current) = layer {
+                if current.code == code {
+                    current
+                        .context
+                        .as_mut()
+                        .and_then(serde_json::Value::as_object_mut)
+                        .expect("the layer has a context")
+                        .insert(key.to_string(), value.into());
+                }
+                layer = current.source.as_deref_mut();
+            }
+            error
+        }
+
+        /// The error the manager's credential resolution returns when STS answers AssumeRole on
+        /// the deployment's management role with `status`, the AWS error `code` and `message`,
+        /// through the resolver the manager uses.
+        async fn management_role_assumption_failure(
+            stack: &StackState,
+            status: u16,
+            code: &str,
+            message: &str,
+        ) -> AlienError {
+            let server = httpmock::MockServer::start_async().await;
+            let sts = server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::POST);
+                    then.status(status).body(format!(
+                        "<ErrorResponse><Error><Type>Sender</Type><Code>{code}</Code>\
+                         <Message>{message}</Message></Error></ErrorResponse>"
+                    ));
+                })
+                .await;
+            let base = alien_core::ClientConfig::Aws(Box::new(alien_core::AwsClientConfig {
+                account_id: "111111111111".to_string(),
+                region: "us-east-1".to_string(),
+                credentials: alien_core::AwsCredentials::AccessKeys {
+                    access_key_id: "AKIDEXAMPLE".to_string(),
+                    secret_access_key: "secret".to_string(),
+                    session_token: None,
+                },
+                service_overrides: Some(alien_core::AwsServiceOverrides {
+                    endpoints: HashMap::from([("sts".to_string(), server.base_url())]),
+                }),
+            }));
+            let error = alien_infra::RemoteAccessResolver::new(HashMap::new())
+                .resolve(base, stack, None, None)
+                .await
+                .context(ErrorData::RemoteCredentialHandoffFailed {
+                    deployment_id: "dep_test".to_string(),
+                    platform: Platform::Aws,
+                })
+                .unwrap_err()
+                .into_generic();
+            // The AWS client retries a transient answer itself before giving up.
+            assert!(sts.hits_async().await > 0, "STS was asked");
+            crate::providers::credential_errors::classify_credential_error(error)
+        }
+
+        /// A delete that AWS no longer lets assume the management role, as when the setup was
+        /// removed before the delete finished, fails saying so: the role, what may be left and
+        /// the command that removes the record. Other phases, transient answers, and failures
+        /// that are not the account refusing this role keep the credential error.
+        #[tokio::test]
+        async fn a_delete_refused_the_management_role_says_what_is_left() {
+            let stack = stack_left_by_a_failed_delete();
+            let denied =
+                management_role_assumption_failure(&stack, 403, "AccessDenied", PRINCIPAL).await;
+            assert!(!denied.retryable, "a denied AssumeRole is permanent");
+            let unavailable = management_role_assumption_failure(
+                &stack,
+                503,
+                "ServiceUnavailable",
+                "Service unavailable",
+            )
+            .await;
+            let throttled =
+                management_role_assumption_failure(&stack, 400, "Throttling", "Rate exceeded")
+                    .await;
+            for transient in [&unavailable, &throttled] {
+                assert!(transient.retryable, "{transient:?}");
+            }
+            // Permanent, but not the account refusing the role: a malformed request, and STS
+            // rejecting the manager's own credentials.
+            let invalid =
+                management_role_assumption_failure(&stack, 400, "ValidationError", PRINCIPAL).await;
+            let own_credentials =
+                management_role_assumption_failure(&stack, 403, "InvalidClientTokenId", PRINCIPAL)
+                    .await;
+            for permanent in [&invalid, &own_credentials] {
+                assert!(!permanent.retryable, "{permanent:?}");
+            }
+            // A refusal of another role, and a refusal that is not the role assumption.
+            let other_role = rewritten(
+                denied.clone(),
+                "REMOTE_ACCESS_DENIED",
+                "resource_name",
+                "arn:aws:iam::123456789012:role/other",
+            );
+            let not_assuming =
+                rewritten(denied.clone(), "AUTHENTICATION_FAILED", "method", "other");
+            for (error, status, retry_requested, failed_status, code, keeps_raw_answer) in [
+                (
+                    &denied,
+                    DeploymentStatus::DeletePending,
+                    false,
+                    "delete-failed",
+                    "DELETE_ACCESS_LOST",
+                    false,
+                ),
+                (
+                    &denied,
+                    DeploymentStatus::DeleteFailed,
+                    true,
+                    "delete-failed",
+                    "DELETE_ACCESS_LOST",
+                    false,
+                ),
+                (
+                    &denied,
+                    DeploymentStatus::UpdatePending,
+                    false,
+                    "update-failed",
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    false,
+                ),
+                (
+                    &unavailable,
+                    DeploymentStatus::DeleteFailed,
+                    true,
+                    "delete-failed",
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    false,
+                ),
+                (
+                    &throttled,
+                    DeploymentStatus::DeleteFailed,
+                    true,
+                    "delete-failed",
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    false,
+                ),
+                // An unrecognized STS code keeps STS's message and body, for diagnosis.
+                (
+                    &invalid,
+                    DeploymentStatus::DeleteFailed,
+                    true,
+                    "delete-failed",
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    true,
+                ),
+                (
+                    &own_credentials,
+                    DeploymentStatus::DeletePending,
+                    false,
+                    "delete-failed",
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    false,
+                ),
+                (
+                    &other_role,
+                    DeploymentStatus::DeletePending,
+                    false,
+                    "delete-failed",
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    false,
+                ),
+                (
+                    &not_assuming,
+                    DeploymentStatus::DeletePending,
+                    false,
+                    "delete-failed",
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED",
+                    false,
+                ),
+            ] {
+                let fixture = Fixture::new_for_platform(status, error.clone(), Platform::Aws).await;
+                let encoded = serde_json::to_string(&stack).unwrap().replace('\'', "''");
+                fixture
+                    .db
+                    .execute(&format!(
+                        "UPDATE deployments SET stack_state = '{encoded}', retry_requested = {}",
+                        i32::from(retry_requested)
+                    ))
+                    .await
+                    .unwrap();
+
+                fixture.process(&fixture.runner()).await;
+
+                let record = fixture.record().await;
+                assert_eq!(record.status, failed_status, "{status:?}");
+                assert!(!record.retry_requested, "{status:?}");
+                let saved = record.error.expect("saved error");
+                // STS's raw answer names the manager's own principal.
+                assert_eq!(
+                    saved.to_string().contains("assumed-role"),
+                    keeps_raw_answer,
+                    "{status:?}: {saved}"
+                );
+                let saved: AlienError = serde_json::from_value(saved).expect("saved error decodes");
+                assert_eq!(saved.code, code, "{status:?}: {saved:?}");
+                if code != "DELETE_ACCESS_LOST" {
+                    continue;
+                }
+                assert!(!saved.retryable);
+                assert_eq!(
+                    saved.message,
+                    format!(
+                        "Cannot finish deleting the deployment: the cloud account refuses to let \
+                         Alien assume the management role \
+                         'arn:aws:iam::123456789012:role/test-management'. This usually means \
+                         the installation's setup was removed before the delete finished. If \
+                         the setup is still installed, rerun it and retry the delete. Otherwise \
+                         these resources may be left in the cloud account: 'api' (worker) (look \
+                         for cloud objects named with the prefix 'test'). Leave in place what \
+                         the deletion policy keeps: nothing. Delete the rest there, then run \
+                         `alien deployments delete {} --force <deployment-name>` to remove the \
+                         deployment's record",
+                        fixture.id
+                    )
+                );
+                assert_eq!(
+                    saved.source.expect("the credential error is kept").code,
+                    "REMOTE_CREDENTIAL_HANDOFF_FAILED"
+                );
+            }
         }
 
         #[tokio::test]
@@ -7561,45 +8522,187 @@ mod tests {
         assert_eq!(gated.value, "on");
     }
 
-    /// A target release that maps two inputs to one variable the deployment
-    /// doesn't carry fails a pull target, but never a push: both inputs are
-    /// skipped (neither value wins) and every other input still resolves.
-    #[test]
-    fn push_snapshot_skips_inputs_that_map_one_variable_twice() {
-        alien_deployment::set_ephemeral_secrets_digest_key();
-        let stack = Stack::new("inputs-stack".to_string())
-            .inputs(vec![
-                plain_input("primary", "SHARED"),
-                plain_input("secondary", "SHARED"),
-                plain_input("region", "APP_REGION"),
-            ])
-            .build();
+    fn mapped_input(
+        id: &str,
+        kind: &str,
+        mappings: &[(&str, Option<&[&str]>)],
+    ) -> alien_core::StackInputDefinition {
+        let env: Vec<_> = mappings
+            .iter()
+            .map(|(name, targets)| match targets {
+                Some(targets) => serde_json::json!({"name": name, "targetResources": targets}),
+                None => serde_json::json!({"name": name}),
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "id": id, "kind": kind, "providedBy": ["deployer"], "required": false,
+            "label": id, "description": id, "env": env
+        }))
+        .unwrap()
+    }
+
+    fn deployment_with_inputs(values: &[(&str, &str)]) -> DeploymentRecord {
         let mut deployment = deployment_record(DeploymentStatus::Running, None);
-        for (id, value) in [("primary", "a"), ("secondary", "b"), ("region", "eu")] {
+        for (id, value) in values {
             deployment
                 .input_values
                 .insert(id.to_string(), serde_json::json!(value));
         }
+        deployment
+    }
 
-        assert!(
-            super::resolve_input_environment(&stack, &deployment).is_err(),
-            "the strict resolver refuses this stack"
-        );
-        let snapshot = deployment_environment_variables(
+    fn push_variables(stack: &Stack, deployment: &DeploymentRecord) -> Vec<EnvironmentVariable> {
+        deployment_environment_variables(
             &crate::config::ManagerConfig::default(),
-            &deployment,
-            Some(&stack),
+            deployment,
+            Some(stack),
             None,
         )
-        .expect("a push snapshot never fails on inputs");
+        .expect("a push snapshot never fails on inputs")
+        .variables
+    }
 
-        assert!(!snapshot.variables.iter().any(|v| v.name == "SHARED"));
-        let region = snapshot
-            .variables
+    /// The values `workload` gets for `name`, as `inject_into_environment` filters them.
+    fn values_for(variables: &[EnvironmentVariable], workload: &str, name: &str) -> Vec<String> {
+        variables
             .iter()
-            .find(|v| v.name == "APP_REGION")
-            .expect("the other input still resolves");
-        assert_eq!(region.value, "eu");
+            .filter(|variable| variable.name == name)
+            .filter(|variable| {
+                alien_core::environment_variable_applies(&variable.target_resources, workload)
+            })
+            .map(|variable| variable.value.clone())
+            .collect()
+    }
+
+    /// Two inputs may give one variable name to different workloads: each
+    /// workload gets its own value, and the inputs' other mappings apply too.
+    #[test]
+    fn each_workload_gets_its_own_value_of_a_variable_two_inputs_map() {
+        alien_deployment::set_ephemeral_secrets_digest_key();
+        for kind in ["secret", "string"] {
+            let stack = Stack::new("inputs-stack".to_string())
+                .inputs(vec![
+                    mapped_input("collectorKey", kind, &[("API_KEY", Some(&["collector"]))]),
+                    mapped_input(
+                        "webKey",
+                        kind,
+                        &[
+                            ("API_KEY", Some(&["web"])),
+                            ("UPSTREAM_KEY", Some(&["collector"])),
+                        ],
+                    ),
+                ])
+                .build();
+            let deployment =
+                deployment_with_inputs(&[("collectorKey", "for-collector"), ("webKey", "for-web")]);
+
+            let push = push_variables(&stack, &deployment);
+            let pull = super::resolve_input_environment(&stack, &deployment)
+                .expect("the targets don't overlap");
+            for variables in [&push, &pull] {
+                assert_eq!(
+                    values_for(variables, "collector", "API_KEY"),
+                    ["for-collector"]
+                );
+                assert_eq!(values_for(variables, "web", "API_KEY"), ["for-web"]);
+                assert_eq!(
+                    values_for(variables, "collector", "UPSTREAM_KEY"),
+                    ["for-web"]
+                );
+                assert!(values_for(variables, "web", "UPSTREAM_KEY").is_empty());
+                assert!(values_for(variables, "other", "API_KEY").is_empty());
+            }
+        }
+    }
+
+    /// The deployment's own variable keeps its workloads; a mapping of the
+    /// same name on other workloads still applies.
+    #[test]
+    fn an_own_variable_replaces_only_the_mappings_on_its_workloads() {
+        alien_deployment::set_ephemeral_secrets_digest_key();
+        let stack = Stack::new("inputs-stack".to_string())
+            .inputs(vec![
+                mapped_input(
+                    "collectorKey",
+                    "string",
+                    &[("API_KEY", Some(&["collector"]))],
+                ),
+                mapped_input("webKey", "string", &[("API_KEY", Some(&["web"]))]),
+            ])
+            .build();
+        let mut deployment =
+            deployment_with_inputs(&[("collectorKey", "for-collector"), ("webKey", "for-web")]);
+        deployment.user_environment_variables = Some(vec![EnvironmentVariable {
+            target_resources: Some(vec!["web".to_string()]),
+            ..user_variable("API_KEY", "own")
+        }]);
+
+        let push = push_variables(&stack, &deployment);
+        let pull = super::resolve_input_environment(&stack, &deployment).unwrap();
+        for variables in [&push, &pull] {
+            assert_eq!(values_for(variables, "web", "API_KEY"), ["own"]);
+            assert_eq!(
+                values_for(variables, "collector", "API_KEY"),
+                ["for-collector"]
+            );
+        }
+
+        // Two own variables that together reach every workload of a mapping replace it.
+        let own = |target: &str| EnvironmentVariable {
+            target_resources: Some(vec![target.to_string()]),
+            ..user_variable("API_KEY", "own")
+        };
+        let both = Stack::new("inputs-stack".to_string())
+            .inputs(vec![mapped_input(
+                "webKey",
+                "string",
+                &[("API_KEY", Some(&["web", "collector"]))],
+            )])
+            .build();
+        deployment.user_environment_variables = Some(vec![own("web"), own("collector")]);
+        assert_eq!(super::inputs_not_applied(&both, &deployment), None);
+        deployment.user_environment_variables = Some(vec![own("web")]);
+        assert!(super::inputs_not_applied(&both, &deployment).is_some());
+    }
+
+    /// Inputs that give one workload two values of a variable fail a pull
+    /// target, but never a push: both inputs are skipped (neither value wins)
+    /// and every other input still resolves.
+    #[test]
+    fn push_snapshot_skips_inputs_that_map_one_variable_to_one_workload_twice() {
+        alien_deployment::set_ephemeral_secrets_digest_key();
+        for (primary, secondary) in [
+            (None, None),
+            (None, Some(&["api"][..])),
+            (Some(&["api"][..]), Some(&["web", "ap*"][..])),
+        ] {
+            let stack = Stack::new("inputs-stack".to_string())
+                .inputs(vec![
+                    mapped_input("primary", "string", &[("SHARED", primary)]),
+                    mapped_input(
+                        "secondary",
+                        "string",
+                        &[("SHARED", secondary), ("SECOND", None)],
+                    ),
+                    plain_input("region", "APP_REGION"),
+                ])
+                .build();
+            let deployment =
+                deployment_with_inputs(&[("primary", "a"), ("secondary", "b"), ("region", "eu")]);
+
+            assert!(
+                super::resolve_input_environment(&stack, &deployment).is_err(),
+                "the strict resolver refuses this stack"
+            );
+            let variables = push_variables(&stack, &deployment);
+
+            assert!(!variables.iter().any(|v| v.name == "SHARED"));
+            assert!(
+                !variables.iter().any(|v| v.name == "SECOND"),
+                "a running workload must not change because of a conflict"
+            );
+            assert_eq!(values_for(&variables, "api", "APP_REGION"), ["eu"]);
+        }
     }
 
     /// A control plane's config carries its own copy of the deployment's
@@ -8224,3 +9327,7 @@ mod extension_controller_tests;
 #[cfg(all(test, feature = "sqlite"))]
 #[path = "deployment_parity_tests.rs"]
 mod parity_tests;
+
+#[cfg(all(test, feature = "sqlite"))]
+#[path = "deployment_inputs_tests.rs"]
+mod inputs_tests;

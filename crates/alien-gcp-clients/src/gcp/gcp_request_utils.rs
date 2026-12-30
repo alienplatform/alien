@@ -65,7 +65,21 @@ pub struct GcpErrorDetails {
     /// Optional status field that GCP APIs sometimes include
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    /// Structured details; entries of type `google.rpc.ErrorInfo` carry the machine-readable `reason`.
+    #[serde(default)]
+    pub details: Vec<GcpErrorDetail>,
 }
+
+/// One entry of `error.details`. Only the `ErrorInfo` fields are read; other detail types
+/// (`Help`, `LocalizedMessage`, ...) deserialize with every field empty.
+#[derive(Debug, Deserialize)]
+pub struct GcpErrorDetail {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `google.rpc.ErrorInfo` reason of a 403 for an API that is disabled, or was enabled moments ago.
+const SERVICE_DISABLED_REASON: &str = "SERVICE_DISABLED";
 
 #[derive(Debug, Deserialize)]
 pub struct GcpErrorItem {
@@ -157,6 +171,13 @@ pub fn map_gcp_error(
     let gcp_error_status = parsed_error
         .as_ref()
         .and_then(|gcp_error| gcp_error.error.status.clone());
+    let service_disabled = parsed_error.as_ref().is_some_and(|gcp_error| {
+        gcp_error
+            .error
+            .details
+            .iter()
+            .any(|detail| detail.reason.as_deref() == Some(SERVICE_DISABLED_REASON))
+    });
     let gcp_error_message = parsed_error.map(|gcp_error| gcp_error.error.message);
 
     // A failed document/resource precondition (e.g. Firestore's
@@ -186,6 +207,14 @@ pub fn map_gcp_error(
             }),
             resource_type,
             resource_name,
+        },
+        // Right after setup enables an API, Google keeps answering 403 SERVICE_DISABLED for
+        // minutes while the change propagates, so this is transient and must be retried. The
+        // message names the API to enable, so keep it. Every other 403 reason, such as
+        // IAM_PERMISSION_DENIED, is a real denial.
+        403 if service_disabled => ErrorData::RemoteServiceUnavailable {
+            message: gcp_error_message
+                .unwrap_or_else(|| format!("API for {} is not enabled yet", resource_type)),
         },
         403 => ErrorData::RemoteAccessDenied {
             resource_type,
@@ -484,5 +513,68 @@ mod iam_policy_write_error_tests {
             "an invalid policy is not transient: {error:?}"
         );
         assert_eq!(error.code, "INVALID_INPUT");
+    }
+}
+
+#[cfg(test)]
+mod service_disabled_error_tests {
+    //! A 403 whose ErrorInfo reason is SERVICE_DISABLED is retryable; other 403s are not.
+
+    use super::map_gcp_error;
+    use alien_client_core::ErrorData;
+
+    const SERVICE_DISABLED_BODY: &str = r#"{
+  "error": {
+    "code": 403,
+    "message": "Compute Engine API has not been used in project 123456789 before or it is disabled. Enable it by visiting https://console.developers.google.com/apis/api/compute.googleapis.com/overview?project=123456789 then retry.",
+    "errors": [{"message": "Compute Engine API has not been used in project 123456789 before or it is disabled.", "domain": "usageLimits", "reason": "accessNotConfigured", "extendedHelp": "https://console.developers.google.com"}],
+    "status": "PERMISSION_DENIED",
+    "details": [
+      {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "SERVICE_DISABLED", "domain": "googleapis.com",
+       "metadata": {"service": "compute.googleapis.com", "consumer": "projects/123456789"}},
+      {"@type": "type.googleapis.com/google.rpc.Help", "links": [{"description": "Google developers console API activation", "url": "https://console.developers.google.com/apis/api/compute.googleapis.com/overview?project=123456789"}]}
+    ]
+  }
+}"#;
+
+    const IAM_DENIED_BODY: &str = r#"{
+  "error": {
+    "code": 403,
+    "message": "Required 'compute.instances.list' permission for 'projects/p'",
+    "errors": [{"message": "Required 'compute.instances.list' permission for 'projects/p'", "domain": "global", "reason": "forbidden"}],
+    "status": "PERMISSION_DENIED",
+    "details": [
+      {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "IAM_PERMISSION_DENIED", "domain": "compute.googleapis.com",
+       "metadata": {"permission": "compute.instances.list"}}
+    ]
+  }
+}"#;
+
+    fn map(body: &str) -> ErrorData {
+        map_gcp_error(403, body, "https://x", "list", "inst", "Instance", None)
+    }
+
+    #[test]
+    fn service_disabled_is_retryable_and_names_the_api() {
+        match map(SERVICE_DISABLED_BODY) {
+            ErrorData::RemoteServiceUnavailable { message } => {
+                assert!(message.contains("Compute Engine API"), "{message}");
+                assert!(message.contains("compute.googleapis.com"), "{message}");
+            }
+            other => panic!("expected RemoteServiceUnavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn iam_permission_denied_stays_access_denied() {
+        assert!(matches!(
+            map(IAM_DENIED_BODY),
+            ErrorData::RemoteAccessDenied { .. }
+        ));
+    }
+
+    #[test]
+    fn unparseable_403_stays_access_denied() {
+        assert!(matches!(map("nope"), ErrorData::RemoteAccessDenied { .. }));
     }
 }

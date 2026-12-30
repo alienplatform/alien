@@ -21,8 +21,6 @@ pub enum SetupItem {
     Storage,
     /// A container registry in the customer's cloud.
     Registry,
-    /// A remote sandbox.
-    Sandbox,
 }
 
 impl SetupItem {
@@ -34,7 +32,6 @@ impl SetupItem {
             Self::Keys => "keys",
             Self::Storage => "storage",
             Self::Registry => "registry",
-            Self::Sandbox => "sandbox",
         }
     }
 
@@ -46,7 +43,6 @@ impl SetupItem {
             Self::Keys => "keys",
             Self::Storage => "bucket",
             Self::Registry => "registry",
-            Self::Sandbox => "sandbox",
         }
     }
 

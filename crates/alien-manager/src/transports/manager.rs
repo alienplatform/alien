@@ -31,6 +31,7 @@ pub struct ManagerTransport {
     supported_aws_regions: Vec<String>,
     held_values: crate::values::HeldValues,
     generated_slots: Vec<crate::values::ValueMeta>,
+    inputs_not_applied: Option<AlienError>,
     /// Where a deployment that finishes Running goes next; `None` queues nothing.
     release_targeting: Option<crate::release_targeting::ReleaseTargeting>,
 }
@@ -55,6 +56,7 @@ impl ManagerTransport {
             supported_aws_regions,
             held_values: crate::values::HeldValues::default(),
             generated_slots: Vec::new(),
+            inputs_not_applied: None,
             release_targeting: None,
         }
     }
@@ -80,6 +82,12 @@ impl ManagerTransport {
     /// Report these generated secret inputs with every step.
     pub fn with_generated_slots(mut self, slots: Vec<crate::values::ValueMeta>) -> Self {
         self.generated_slots = slots;
+        self
+    }
+
+    /// Show on the deployment which stack inputs these steps run without.
+    pub fn with_inputs_not_applied(mut self, error: Option<AlienError>) -> Self {
+        self.inputs_not_applied = error;
         self
     }
 }
@@ -150,6 +158,10 @@ impl DeploymentLoopTransport for ManagerTransport {
         self.held_values
             .redact(saved_state.stack_state.as_mut())
             .map_err(|error| error.into_generic())?;
+        // A failed step's own error is the one to act on.
+        if saved_state.error.is_none() && !saved_state.status.is_failed() {
+            saved_state.error = self.inputs_not_applied.clone();
+        }
         let data = ReconcileData {
             deployment_id: deployment_id.to_string(),
             session: self.session.clone(),

@@ -6,9 +6,10 @@
 
 mod ai_access_check;
 mod deleting;
-pub use deleting::{destroy_without_runtime, installed_durable_resource_ids};
+pub use deleting::{delete_access_lost, destroy_without_runtime, installed_durable_resource_ids};
 mod error;
 mod helpers;
+mod idle_pools;
 mod initial_setup;
 mod membership;
 pub use initial_setup::{
@@ -35,6 +36,7 @@ pub mod setup_teardown;
 pub mod testing;
 pub mod transport;
 mod updating;
+pub use updating::adopt_applied_setup;
 
 pub use error::{ErrorData, ResourceError, Result};
 // Re-export types from alien-core
@@ -208,8 +210,22 @@ pub async fn step(
         })
     {
         info!("A newer target release is available; starting update reconciliation");
+        // An authorization recorded for an earlier release is stale. One issued for this
+        // target is what lets its setup change through, and the manager sends it only once.
+        let target_release_id = current
+            .target_release
+            .as_ref()
+            .and_then(|target| target.release_id.clone());
         if let Some(metadata) = current.runtime_metadata.as_mut() {
-            metadata.setup_update_authorization = None;
+            if metadata
+                .setup_update_authorization
+                .as_ref()
+                .is_some_and(|authorization| {
+                    target_release_id.as_deref() != Some(authorization.release_id.as_str())
+                })
+            {
+                metadata.setup_update_authorization = None;
+            }
         }
         current.status = DeploymentStatus::UpdatePending;
     }

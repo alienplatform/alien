@@ -505,6 +505,66 @@ mod controller_tests {
     use alien_infra::RuntimeRegistryCredentialProvider;
     use serde_json::json;
 
+    fn deployment() -> crate::traits::DeploymentRecord {
+        crate::traits::DeploymentRecord {
+            supplied_stacks: None,
+            deployment_protocol_version: alien_core::CURRENT_DEPLOYMENT_PROTOCOL_VERSION,
+            id: "dep-one".into(),
+            workspace_id: "workspace-one".into(),
+            project_id: "project-one".into(),
+            name: "deployment-one".into(),
+            deployment_group_id: "group-one".into(),
+            platform: alien_core::Platform::Gcp,
+            base_platform: None,
+            status: "running".into(),
+            stack_settings: None,
+            stack_state: None,
+            environment_info: None,
+            runtime_metadata: None,
+            current_release_id: None,
+            desired_release_id: None,
+            configuration_revision: None,
+            import_source: None,
+            setup_method: None,
+            setup_metadata: None,
+            setup_target: None,
+            setup_fingerprint: None,
+            setup_drift_digest: None,
+            setup_fingerprint_version: None,
+            user_environment_variables: None,
+            management_config: None,
+            deployment_token: None,
+            input_values: Default::default(),
+            deployment_config: None,
+            retry_requested: false,
+            locked_by: None,
+            locked_at: None,
+            created_at: Utc::now(),
+            updated_at: None,
+            error: None,
+        }
+    }
+
+    /// The pull credential a controller receives verifies as a registry pull scoped to its own
+    /// deployment, and none is issued for another deployment.
+    #[tokio::test]
+    async fn controller_pull_credential_is_a_registry_pull_for_its_deployment() {
+        let credentials = Arc::new(RuntimeCredentials::new("manager-one".into(), [7; 32]).unwrap());
+        let provider =
+            DeploymentRegistryCredentials::new(credentials.clone(), &deployment(), vec![]);
+        let issued = provider.registry_pull_credential("dep-one").await.unwrap();
+        let subject = credentials.verify(&issued.token).unwrap();
+        assert_eq!(subject.role, Role::RegistryPull);
+        assert_eq!(subject.workspace_id, "workspace-one");
+        assert!(matches!(
+            subject.scope,
+            Scope::Deployment { ref project_id, ref deployment_id }
+                if project_id == "project-one" && deployment_id == "dep-one"
+        ));
+        assert!(issued.expires_at <= Utc::now() + Duration::hours(1));
+        assert!(provider.registry_pull_credential("dep-two").await.is_err());
+    }
+
     #[tokio::test]
     async fn controller_issues_only_recorded_pull_targets() {
         let credentials = Arc::new(RuntimeCredentials::new("manager-one".into(), [7; 32]).unwrap());

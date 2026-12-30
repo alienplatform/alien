@@ -25,8 +25,8 @@ use tracing::{debug, error, info, warn};
 use crate::{
     core::{
         state_utils::StackResourceStateExt, DefaultPlatformServiceProvider, HeartbeatCollector,
-        PlatformServiceProvider, ResourceControllerContext, ResourceControllerStepResult,
-        ResourceRegistry,
+        PlatformServiceProvider, ResourceController, ResourceControllerContext,
+        ResourceControllerStepResult, ResourceRegistry,
     },
     error::{ErrorData, Result},
 };
@@ -215,6 +215,18 @@ fn status_allows_update_planning(status: ResourceStatus) -> bool {
         status,
         ResourceStatus::Running | ResourceStatus::RefreshFailed | ResourceStatus::UpdateFailed
     )
+}
+
+/// The controller an update of this resource starts from: the checkpoint a failed create
+/// stopped at, or the current state otherwise.
+fn controller_to_update(
+    current: &StackResourceState,
+) -> Result<Option<Box<dyn ResourceController>>> {
+    if current.status == ResourceStatus::ProvisionFailed {
+        current.get_last_failed_controller()
+    } else {
+        current.get_internal_controller()
+    }
 }
 
 fn controller_platform_for_entry(
@@ -683,6 +695,36 @@ impl StackExecutor {
         StackExecutorConfig::builder(stack, client_config)
     }
 
+    /// The controller a Pending resource starts with.
+    ///
+    /// On Google Cloud and Azure the managed egress gateway is two VMs that setup creates, and its
+    /// Container only declares them, so it always gets the declaration controller. A Container
+    /// controller registered for those clouds deploys Container workloads, which the declaration
+    /// is not.
+    fn new_controller(
+        &self,
+        resource: &Resource,
+        platform: Platform,
+    ) -> Result<Box<dyn ResourceController>> {
+        #[cfg(any(feature = "gcp", feature = "azure"))]
+        if matches!(platform, Platform::Gcp | Platform::Azure)
+            && resource
+                .downcast_ref::<alien_core::Container>()
+                .is_some_and(|container| {
+                    alien_core::sandbox_egress::is_managed_gateway(
+                        &self.desired_stack,
+                        &container.id,
+                    )
+                })
+        {
+            return Ok(Box::new(
+                crate::container::AzureSandboxGatewayDeclarationController::default(),
+            ));
+        }
+        self.resource_registry
+            .get_controller(resource.resource_type(), platform)
+    }
+
     /// The resources this executor reconciles, after the lifecycle filter.
     ///
     /// A caller deciding whether a stack has converged must ask about these and no others: a
@@ -977,9 +1019,21 @@ impl StackExecutor {
                 resource_id: None,
             }));
         }
+        self.preserved_resources
+            .extend(Self::preserved_closure(state, resource_ids)?);
+        Ok(self)
+    }
+
+    /// The resources a deletion keeps to preserve `resource_ids`: those resources and their
+    /// structural dependencies, as [`Self::preserving_resources`] describes.
+    pub fn preserved_closure(
+        state: &StackState,
+        resource_ids: impl IntoIterator<Item = String>,
+    ) -> Result<HashSet<String>> {
+        let mut preserved = HashSet::new();
         let mut pending: Vec<_> = resource_ids.into_iter().collect();
         while let Some(id) = pending.pop() {
-            if !self.preserved_resources.insert(id.clone()) {
+            if !preserved.insert(id.clone()) {
                 continue;
             }
             let resource = state.resources.get(&id).ok_or_else(|| {
@@ -1014,7 +1068,7 @@ impl StackExecutor {
                 );
             }
         }
-        Ok(self)
+        Ok(preserved)
     }
 
     /// Whether an edge from a resource of this type to that dependency carries permission
@@ -1662,7 +1716,23 @@ impl StackExecutor {
         Ok(pending)
     }
 
-    /// Failed updates superseded by the desired configuration but still waiting to start.
+    /// Whether a retry resumes the failed resource where it stopped, instead of updating it. The
+    /// configs may still differ in deployer-secret metadata, which an update applies once the
+    /// resource runs.
+    fn retry_resumes(
+        &self,
+        resource_id: &str,
+        current: &StackResourceState,
+        desired: &ResourceConfig,
+    ) -> Result<bool> {
+        Ok(
+            crate::core::retry_config_unchanged(&current.config, &desired.resource)
+                && current.dependencies == desired.dependencies
+                && !self.external_binding_drifted(resource_id, current)?,
+        )
+    }
+
+    /// Failed resources superseded by the desired configuration whose update has yet to start.
     ///
     /// These records retain the dependencies their current resources actually use. Treating
     /// them as fresh failures would interrupt their dependencies' recovery; transitioning
@@ -1673,15 +1743,21 @@ impl StackExecutor {
             let Some(desired) = self.resources.get(id) else {
                 continue;
             };
-            if matches!(
-                current.status,
-                ResourceStatus::UpdateFailed | ResourceStatus::RefreshFailed
-            ) && (desired.resource != current.config
-                || desired.dependencies != current.dependencies
-                || self.external_binding_drifted(id, current)?)
-                && current
-                    .get_internal_controller()?
-                    .is_some_and(|mut controller| controller.transition_to_update().is_ok())
+            let owes_update = match current.status {
+                // A retry resumes this create as it was recorded, so its failure stands until then.
+                ResourceStatus::ProvisionFailed => !self.retry_resumes(id, current, desired)?,
+                ResourceStatus::UpdateFailed | ResourceStatus::RefreshFailed => {
+                    desired.resource != current.config
+                        || desired.dependencies != current.dependencies
+                        || self.external_binding_drifted(id, current)?
+                }
+                _ => continue,
+            };
+            if !owes_update {
+                continue;
+            }
+            if controller_to_update(current)?
+                .is_some_and(|mut controller| controller.transition_to_update().is_ok())
             {
                 pending.insert(id.as_str());
             }
@@ -1894,18 +1970,15 @@ impl StackExecutor {
                                 // flow, reconcile that resource in place rather than issuing a
                                 // second create. Controllers opt in by listing the relevant create
                                 // checkpoint in their Update flow's `from` states.
-                                let can_reconcile_in_place = current_resource_state
-                                    .get_last_failed_controller()?
-                                    .is_some_and(|mut controller| {
-                                        controller.transition_to_update().is_ok()
-                                    });
-                                let mut dependencies_ready = true;
-                                for dependency in &desired_config.dependencies {
-                                    if !self.dependency_rolled(dependency.id(), state)? {
-                                        dependencies_ready = false;
-                                        break;
-                                    }
-                                }
+                                let can_reconcile_in_place =
+                                    controller_to_update(current_resource_state)?.is_some_and(
+                                        |mut controller| controller.transition_to_update().is_ok(),
+                                    );
+                                let dependencies_ready = self.dependencies_allow_update(
+                                    current_resource_state,
+                                    desired_config,
+                                    state,
+                                )?;
 
                                 if can_reconcile_in_place && dependencies_ready {
                                     current_resource_state
@@ -2599,10 +2672,7 @@ impl StackExecutor {
                 let Some(desired) = self.resources.get(resource_id) else {
                     continue;
                 };
-                if !crate::core::retry_config_unchanged(&resource_state.config, &desired.resource)
-                    || resource_state.dependencies != desired.dependencies
-                    || self.external_binding_drifted(resource_id, resource_state)?
-                {
+                if !self.retry_resumes(resource_id, resource_state, desired)? {
                     continue;
                 }
                 if resource_state.retry_failed()? {
@@ -3006,13 +3076,7 @@ impl StackExecutor {
                 };
 
                 // Try to get the controller and transition to update
-                let controller = if current_state.status == ResourceStatus::ProvisionFailed {
-                    update_state.get_last_failed_controller()
-                } else {
-                    update_state.get_internal_controller()
-                };
-
-                match controller {
+                match controller_to_update(&update_state) {
                     Ok(Some(mut controller)) => {
                         match controller.transition_to_update() {
                             Ok(()) => {
@@ -3365,13 +3429,10 @@ impl StackExecutor {
                     }
                 }
 
-                // Get the controller for this resource type
-                let resource_type = current_resource_state.config.resource_type();
                 let controller_platform =
                     controller_platform_for_state(step_state.platform, &current_resource_state);
-                let controller = self
-                    .resource_registry
-                    .get_controller(resource_type, controller_platform)?;
+                let controller =
+                    self.new_controller(&current_resource_state.config, controller_platform)?;
 
                 // Controllers now implement Default, so we get a fresh instance with the default state
                 let initial_status = controller.get_status();

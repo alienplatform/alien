@@ -4,7 +4,7 @@ use alien_client_core::{ErrorData, Result};
 use alien_error::{Context, IntoAlienError};
 use reqwest::Method;
 
-use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, StatefulSet};
+use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use k8s_openapi::List;
 
 use async_trait::async_trait;
@@ -72,6 +72,12 @@ pub trait DeploymentApi: Send + Sync + std::fmt::Debug {
 
     async fn create_daemonset(&self, namespace: &str, daemonset: &DaemonSet) -> Result<DaemonSet>;
     async fn get_daemonset(&self, namespace: &str, name: &str) -> Result<DaemonSet>;
+    /// Lists the ReplicaSets of a namespace; a Deployment's new revision is one of them.
+    async fn list_replicasets(
+        &self,
+        namespace: &str,
+        label_selector: Option<String>,
+    ) -> Result<List<ReplicaSet>>;
     async fn list_daemonsets(
         &self,
         namespace: &str,
@@ -362,6 +368,21 @@ impl KubernetesClient {
         sign_send_json(builder, &self.auth_config()).await
     }
 
+    /// List replicasets in the specified namespace with an optional label selector
+    pub async fn list_replicasets(
+        &self,
+        namespace: &str,
+        label_selector: Option<String>,
+    ) -> Result<List<ReplicaSet>> {
+        let mut url = apps_v1_collection_url(&self.get_base_url(), namespace, "replicasets");
+        if let Some(ls) = &label_selector {
+            url.push_str(&format!("?labelSelector={}", urlencoding::encode(ls)));
+        }
+        let builder = self.client().request(Method::GET, &url);
+
+        sign_send_json(builder, &self.auth_config()).await
+    }
+
     /// List daemonsets in the specified namespace with optional selectors
     pub async fn list_daemonsets(
         &self,
@@ -515,6 +536,14 @@ impl DeploymentApi for KubernetesClient {
 
     async fn get_daemonset(&self, namespace: &str, name: &str) -> Result<DaemonSet> {
         self.get_daemonset(namespace, name).await
+    }
+
+    async fn list_replicasets(
+        &self,
+        namespace: &str,
+        label_selector: Option<String>,
+    ) -> Result<List<ReplicaSet>> {
+        self.list_replicasets(namespace, label_selector).await
     }
 
     async fn list_daemonsets(

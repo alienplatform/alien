@@ -147,6 +147,29 @@ impl Daemon {
         self.permissions.as_deref()
     }
 
+    /// The runtime settings that give this daemon access to its machine, as the user wrote
+    /// them. Such a daemon can reach the machine's own credentials, so it holds no cloud
+    /// identity of its own.
+    pub fn host_access_settings(&self) -> Vec<&'static str> {
+        let Some(runtime) = &self.runtime else {
+            return Vec::new();
+        };
+        let mut settings = Vec::new();
+        if runtime.privileged == Some(true) {
+            settings.push("runtime.privileged");
+        }
+        if runtime.network_mode.as_deref() == Some("host") {
+            settings.push("runtime.networkMode 'host'");
+        }
+        if runtime.pid_namespace.as_deref() == Some("host") {
+            settings.push("runtime.pidNamespace 'host'");
+        }
+        if !runtime.mounts.is_empty() {
+            settings.push("runtime.mounts");
+        }
+        settings
+    }
+
     fn validate_public_endpoints(&self) -> Result<()> {
         let mut endpoint_names = std::collections::HashSet::new();
         let mut backend_ports = std::collections::HashSet::new();

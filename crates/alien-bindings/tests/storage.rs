@@ -2323,11 +2323,11 @@ async fn test_presigned_requests(#[case] ctx: impl StorageTestContext) {
 /// succeeds only against the current ETag, and a stale writer is rejected.
 /// Object-storage-native applications build locks and logs on this.
 #[rstest]
+#[case::local(LocalProviderTestContext::setup().await)]
 #[cfg_attr(feature = "aws", case::aws(AwsProviderTestContext::setup().await))]
 #[cfg_attr(feature = "gcp", case::gcp(GcpProviderTestContext::setup().await))]
 #[cfg_attr(feature = "azure", case::azure(AzureProviderTestContext::setup().await))]
 #[cfg_attr(all(feature = "kubernetes", feature = "aws"), case::kubernetes(KubernetesProviderTestContext::setup().await))]
-#[cfg(any(feature = "aws", feature = "gcp", feature = "azure"))]
 #[tokio::test]
 async fn test_conditional_update(#[case] ctx: impl StorageTestContext) {
     let storage = ctx.get_storage().await;
