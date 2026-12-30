@@ -258,12 +258,12 @@ async fn down_command_with(
     refuse_operator_removed_outside_kubernetes(platform, args.operator_removed)?;
     let site_bound = site_bound_resource_ids(&deployment_json)?;
     // Keys the direct setup created stay: read before teardown removes their state.
-    let kept_keys = alien_cli_common::kept_keys::kept_keys(
-        deployment_json
-            .get("stackState")
-            .and_then(|state| serde_json::from_value::<StackState>(state.clone()).ok())
-            .as_ref(),
-    );
+    let state_before_teardown = deployment_json
+        .get("stackState")
+        .and_then(|state| serde_json::from_value::<StackState>(state.clone()).ok());
+    let kept_keys = alien_cli_common::kept_keys::kept_keys(state_before_teardown.as_ref());
+    // Container disks don't stay: say what does.
+    let kept_disks = alien_cli_common::kept_disks::kept_disks(state_before_teardown.as_ref());
 
     if let Some(source) = &import_source {
         if !args.force_delete_record {
@@ -454,6 +454,9 @@ async fn down_command_with(
         output::success("Deployment and the durable data Alien created erased successfully.");
     } else {
         output::success("Deployment stopped. Durable data and recovery tracking retained; use --erase-data to erase later.");
+    }
+    if !args.erase_data {
+        alien_cli_common::kept_disks::print_kept_disks(&kept_disks);
     }
     alien_cli_common::kept_keys::print_kept_keys(&kept_keys);
     if !site_bound.is_empty() {
