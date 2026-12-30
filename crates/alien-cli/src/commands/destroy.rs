@@ -896,9 +896,16 @@ async fn destroy_tracked_deployment(
     }
     drop(steps);
 
+    let teardown = if matches!(loop_result.outcome, LoopOutcome::Success)
+        || loop_result.final_status == DeploymentStatus::Deleted
+    {
+        alien_cli_common::kept_disks::Teardown::Finished
+    } else {
+        alien_cli_common::kept_disks::Teardown::Requested
+    };
     print_kept_deployer_secrets(&kept_deployer_secrets);
     if !args.erase_data {
-        alien_cli_common::kept_disks::print_kept_disks(&kept_disks);
+        alien_cli_common::kept_disks::print_kept_disks(&kept_disks, teardown);
     }
     alien_cli_common::kept_keys::print_kept_keys(&kept_keys);
     println!(

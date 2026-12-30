@@ -456,7 +456,10 @@ async fn down_command_with(
         output::success("Deployment stopped. Durable data and recovery tracking retained; use --erase-data to erase later.");
     }
     if !args.erase_data {
-        alien_cli_common::kept_disks::print_kept_disks(&kept_disks);
+        alien_cli_common::kept_disks::print_kept_disks(
+            &kept_disks,
+            alien_cli_common::kept_disks::Teardown::Finished,
+        );
     }
     alien_cli_common::kept_keys::print_kept_keys(&kept_keys);
     if !site_bound.is_empty() {

@@ -55,12 +55,28 @@ pub fn kept_disk_lines(kept: &[KeptDisks]) -> Vec<String> {
         .collect()
 }
 
+/// How far the destroy is when the report is printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Teardown {
+    /// The command waited for the runtime cleanup: the snapshots are there.
+    Finished,
+    /// Only the request was accepted. The cleanup runs later, and can still fail.
+    Requested,
+}
+
+fn heading(teardown: Teardown) -> &'static str {
+    match teardown {
+        Teardown::Finished => "Container disks are deleted. A final snapshot of each is kept in your cloud account; delete any you no longer need:",
+        Teardown::Requested => "Container disks will be deleted, each after a final snapshot that stays in your cloud account. Check the snapshots once the deletion has finished:",
+    }
+}
+
 /// Prints the report, or nothing when no container had disks.
-pub fn print_kept_disks(kept: &[KeptDisks]) {
+pub fn print_kept_disks(kept: &[KeptDisks], teardown: Teardown) {
     if kept.is_empty() {
         return;
     }
-    println!("Container disks are deleted. A final snapshot of each is kept in your cloud account; delete any you no longer need:");
+    println!("{}", heading(teardown));
     for line in kept_disk_lines(kept) {
         println!("  {line}");
     }
@@ -130,5 +146,11 @@ mod tests {
         }
         assert!(kept_disks(Some(&state("db", 0, Some("active")))).is_empty());
         assert!(kept_disks(None).is_empty());
+    }
+    #[test]
+    fn a_requested_delete_promises_no_snapshot_that_exists_already() {
+        assert!(heading(Teardown::Requested).contains("will be deleted"));
+        assert!(!heading(Teardown::Requested).contains("is kept"));
+        assert!(heading(Teardown::Finished).contains("is kept"));
     }
 }

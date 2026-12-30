@@ -3031,7 +3031,10 @@ async fn delete_deployment_task(
         | DeleteDeploymentAction::Erase => {
             print_kept_deployer_secrets(&kept_secrets);
             if action != DeleteDeploymentAction::Erase {
-                alien_cli_common::kept_disks::print_kept_disks(&kept_disks);
+                alien_cli_common::kept_disks::print_kept_disks(
+                    &kept_disks,
+                    alien_cli_common::kept_disks::Teardown::Requested,
+                );
             }
             alien_cli_common::kept_keys::print_kept_keys(&kept_keys);
             println!(
