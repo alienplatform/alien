@@ -3273,6 +3273,45 @@ async fn protocol_upgrade_is_durable_idempotent_and_fences_old_store_writes() {
     assert!(old_actor.is_empty());
 }
 
+/// Keeping data and losing its disks exclude each other: the refused delete can't get further, so
+/// erasing must stay possible.
+#[tokio::test]
+async fn a_delete_refused_for_its_disks_can_become_an_erase() {
+    for (code, allowed) in [
+        ("DELETE_WOULD_LOSE_DISKS", true),
+        ("STACK_EXECUTION_FAILED", false),
+    ] {
+        let db = fresh_db().await;
+        let store = SqliteDeploymentStore::new(db.clone());
+        let group = create_test_group(&store).await;
+        let dep = create_test_deployment(&store, &group, "disks", Platform::Aws).await;
+        let error = serde_json::json!({
+            "code": code, "message": "refused", "retryable": false, "internal": false
+        });
+        db.conn().lock().await.execute(&format!("UPDATE deployments SET status = 'delete-failed', error = '{error}', runtime_metadata = '{{\"deletionPolicy\":\"retain\"}}' WHERE id = '{}'", dep.id), ()).await.unwrap();
+        let erased = store
+            .set_delete_pending_with_policy(
+                &test_subject(),
+                &dep.id,
+                alien_core::DeletionPolicy::Erase,
+            )
+            .await;
+        assert_eq!(erased.is_ok(), allowed, "{code}: {erased:?}");
+        let after = store
+            .get_deployment(&test_subject(), &dep.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let policy = after.runtime_metadata.unwrap().deletion_policy;
+        let expected = if allowed {
+            ("delete-pending", alien_core::DeletionPolicy::Erase)
+        } else {
+            ("delete-failed", alien_core::DeletionPolicy::Retain)
+        };
+        assert_eq!((after.status.as_str(), policy), expected);
+    }
+}
+
 #[tokio::test]
 async fn deletion_policy_is_fenced_and_preserves_recovery_metadata() {
     let db = fresh_db().await;

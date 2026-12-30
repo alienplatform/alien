@@ -6,6 +6,7 @@
 
 mod ai_access_check;
 mod deleting;
+mod disk_loss;
 pub use deleting::{delete_access_lost, destroy_without_runtime, installed_durable_resource_ids};
 mod error;
 mod helpers;

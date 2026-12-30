@@ -5,6 +5,36 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, AlienErrorData, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ErrorData {
+    /// The release drops a container whose disks would be deleted without a final snapshot.
+    #[error(
+        code = "UPDATE_WOULD_LOSE_DISKS",
+        message = "Nothing was changed. This release removes containers whose disks would be deleted without a final snapshot: {reasons}. Release them again with backups on, wait until their backups are active, then remove them",
+        retryable = "false",
+        internal = "false",
+        http_status_code = 409
+    )]
+    UpdateWouldLoseDisks {
+        /// The containers whose disks would be lost.
+        resource_ids: Vec<String>,
+        /// Why each has no final snapshot.
+        reasons: String,
+    },
+
+    /// A delete that keeps data would delete container disks without a final snapshot.
+    #[error(
+        code = "DELETE_WOULD_LOSE_DISKS",
+        message = "Nothing was deleted. Container disks would be deleted without a final snapshot: {reasons}. To delete them with their data, delete the deployment again and choose to erase its data",
+        retryable = "false",
+        internal = "false",
+        http_status_code = 409
+    )]
+    DeleteWouldLoseDisks {
+        /// The containers whose disks would be lost.
+        resource_ids: Vec<String>,
+        /// Why each has no final snapshot.
+        reasons: String,
+    },
+
     /// Deployment protocol version is outside this binary's supported range.
     #[error(
         code = "INCOMPATIBLE_DEPLOYMENT_PROTOCOL",

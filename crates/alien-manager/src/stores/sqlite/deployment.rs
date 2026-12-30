@@ -415,6 +415,12 @@ impl SqliteDeploymentStore {
     }
 
     /// Rust side of [`ERROR_WAITS_FOR_SETUP`].
+    /// The last delete was refused before it touched anything, because it would have lost disks.
+    fn error_refused_losing_disks(error: Option<&serde_json::Value>) -> bool {
+        std::iter::successors(error, |error| error.get("source"))
+            .any(|error| error["code"] == "DELETE_WOULD_LOSE_DISKS")
+    }
+
     fn error_waits_for_setup(error: Option<&serde_json::Value>) -> bool {
         std::iter::successors(error, |error| error.get("source"))
             .any(|error| error["code"] == "DEPLOYMENT_SETUP_REQUIRED")
@@ -1471,10 +1477,15 @@ impl DeploymentStore for SqliteDeploymentStore {
         {
             return Ok(());
         }
+        // Nothing but erasing the data gets such a delete further, so that choice stays open.
+        let erases_refused_delete = policy == alien_core::DeletionPolicy::Erase
+            && Self::error_refused_losing_disks(deployment.error.as_ref());
         if matches!(
             deployment.status.as_str(),
             "delete-pending" | "deleting" | "deleted"
-        ) || (deployment.status == "delete-failed" && installed_policy != policy)
+        ) || (deployment.status == "delete-failed"
+            && installed_policy != policy
+            && !erases_refused_delete)
             || (handoff && policy != alien_core::DeletionPolicy::Erase && !legacy_retained_handoff)
         {
             return Err(AlienError::new(ErrorData::DeploymentAlreadyDeleting {

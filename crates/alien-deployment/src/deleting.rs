@@ -37,6 +37,11 @@ pub async fn handle_delete_pending(
         })
     })?;
 
+    // First of all: the credentials revoked below are gone for good.
+    if deletion_policy(&next) == DeletionPolicy::Retain {
+        crate::disk_loss::refuse_deleting_disks(&stack_state)?;
+    }
+
     if stack_state.resources.contains_key("secrets")
         && !next
             .runtime_metadata

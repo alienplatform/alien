@@ -583,6 +583,8 @@ pub async fn handle_update_pending(
         )?;
     }
 
+    crate::disk_loss::refuse_dropping_disks(&stack_state, &mutated_stack)?;
+
     // Store the mutated stack in runtime_metadata for future compatibility checks
     let pending_prepared_release_id = target_release_id.map(str::to_string);
     let mut runtime_metadata = current.runtime_metadata.unwrap_or_default();
