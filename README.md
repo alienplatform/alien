@@ -23,7 +23,9 @@ operations:
 ```
 
 ```sh
+alien login
 alien prepare
+git add -A && git commit -m "Add Alien"
 alien check
 alien release
 alien links create --group northwind --expires 7d
