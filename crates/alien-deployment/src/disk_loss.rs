@@ -20,7 +20,9 @@ pub(crate) fn refuse_dropping_disks(state: &StackState, target: &Stack) -> Resul
         // corrects it.
         !matches!(
             resource.status,
-            ResourceStatus::Pending | ResourceStatus::Provisioning | ResourceStatus::ProvisionFailed
+            ResourceStatus::Pending
+                | ResourceStatus::Provisioning
+                | ResourceStatus::ProvisionFailed
         ) && target
             .resources
             .get(id)
@@ -182,7 +184,12 @@ mod tests {
         for (backups_on, schedule, status, reason) in [
             (false, Some("disabled"), Running, "backups are off for 'db'"),
             // Turned off by an update that hasn't reached the schedule yet.
-            (false, Some("active"), UpdateFailed, "backups are off for 'db'"),
+            (
+                false,
+                Some("active"),
+                UpdateFailed,
+                "backups are off for 'db'",
+            ),
             (true, None, Running, "backups of 'db' have not started yet"),
             (
                 true,
