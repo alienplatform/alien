@@ -317,13 +317,14 @@ spec:
       initContainers:
         - name: wait-bootstrap
           image: {{ include "acme.image" (dict "ctx" $ctx "name" .component) }}
+          # The previous revision can still have a key in the same Secret.
           # Kubelet can take a minute to refresh an optional Secret volume. Allow three minutes.
           command:
             - sh
             - -ec
             - |
-              if ! timeout 180 sh -c 'until test -s /bootstrap/key; do sleep 2; done'; then
-                echo "Secret {{ $ctx.Release.Name }}-bootstrap-{{ $ctx.Release.Revision }} has no readable, nonempty key" >&2
+              if ! timeout 180 sh -c 'until test -s /bootstrap/key && grep -qx "{{ $ctx.Release.Revision }}" /bootstrap/revision 2>/dev/null; do sleep 2; done'; then
+                echo "Secret {{ $ctx.Release.Name }}-bootstrap has no readable, nonempty key for revision {{ $ctx.Release.Revision }}" >&2
                 exit 1
               fi
           volumeMounts:
@@ -377,7 +378,7 @@ spec:
       volumes:
         - name: bootstrap
           secret:
-            secretName: {{ $ctx.Release.Name }}-bootstrap-{{ $ctx.Release.Revision }}
+            secretName: {{ $ctx.Release.Name }}-bootstrap
             optional: true
         {{- include "acme.caVolume" $ctx | nindent 8 }}
 {{- end }}

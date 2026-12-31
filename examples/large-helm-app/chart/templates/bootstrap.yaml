@@ -1,11 +1,11 @@
 {{/* Bootstrap Jobs often create Secrets. RBAC can limit patch to one name, but cannot limit create. */}}
 {{- $c := dict "ctx" . "component" "bootstrap" }}
 {{- $name := include "acme.name" $c }}
-{{- $secret := printf "%s-%d" $name .Release.Revision }}
+{{- $job := printf "%s-%d" $name .Release.Revision }}
 apiVersion: v1
 kind: Secret
 metadata:
-  name: {{ $secret }}
+  name: {{ $name }}
   labels:
     {{- include "acme.componentLabels" $c | nindent 4 }}
 type: Opaque
@@ -27,7 +27,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["secrets"]
-    resourceNames: [{{ $secret | quote }}]
+    resourceNames: [{{ $name | quote }}]
     verbs: ["patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -48,7 +48,7 @@ roleRef:
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ $secret }}
+  name: {{ $job }}
   labels:
     {{- include "acme.componentLabels" $c | nindent 4 }}
 spec:
@@ -64,7 +64,7 @@ spec:
       containers:
         - name: bootstrap
           image: {{ include "acme.image" (dict "ctx" . "name" "api") }}
-          command: ["node", "bootstrap.ts", {{ $secret | quote }}]
+          command: ["node", "bootstrap.ts", {{ $name | quote }}, {{ .Release.Revision | quote }}]
           securityContext:
             {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}
           resources:
