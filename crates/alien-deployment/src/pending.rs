@@ -145,6 +145,8 @@ async fn prepare_setup_update(
             }
         }),
     );
+    // Setup hands over to provisioning, which deletes what the prepared stack no longer has.
+    crate::disk_loss::refuse_dropping_disks(stack_state, &mutated_stack)?;
     let mut metadata = existing_metadata.clone();
     metadata.prepared_stack = Some(mutated_stack);
     metadata.persisted_gate_answers = persisted_gate_answers;

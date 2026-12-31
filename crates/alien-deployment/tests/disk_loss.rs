@@ -6,10 +6,9 @@ use alien_core::{
     CapacityGroup, CapacityGroupScalePolicy, ClientConfig, ComputeChoiceRange, ComputeCluster,
     ComputePoolSelection, ComputeSettings, Container, ContainerCode, ContainerOutputs,
     DeletionPolicy, DeploymentConfig, DeploymentState, DeploymentStatus,
-    EnvironmentVariablesSnapshot, MachineProfile, PermissionProfile, PersistentStorage,
-    VolumeBackups, Platform, ReleaseInfo, ResourceLifecycle, ResourceOutputs,
-    ResourceSpec, ResourceStatus, Stack, StackInputDefinition, StackResourceState, StackSettings,
-    StackState,
+    EnvironmentVariablesSnapshot, MachineProfile, PermissionProfile, PersistentStorage, Platform,
+    ReleaseInfo, ResourceLifecycle, ResourceOutputs, ResourceSpec, ResourceStatus, Stack,
+    StackInputDefinition, StackResourceState, StackSettings, StackState, VolumeBackups,
 };
 
 fn spec(value: &str) -> ResourceSpec {
@@ -228,6 +227,40 @@ async fn an_update_that_drops_a_container_with_active_backups_goes_through() {
         .expect("a final snapshot is taken")
         .state;
     assert_eq!(updating.status, DeploymentStatus::Updating);
+}
+
+/// A setup update prepares its own target and hands it to provisioning: it never takes the step
+/// that an ordinary update is checked in.
+#[tokio::test]
+async fn a_setup_update_that_drops_a_container_without_backups_is_refused_too() {
+    for backups_on in [false, true] {
+        let mut current = install(DeploymentStatus::UpdatePending, backups_on).await;
+        // What the command line calls before it runs setup again.
+        let prepared = alien_deployment::prepare_direct_setup_update(
+            declared(backups_on),
+            current.stack_state.as_ref().unwrap(),
+            &config(false),
+            &client(),
+            current.runtime_metadata.as_ref().unwrap(),
+        )
+        .await;
+        // The manager's own setup update.
+        current.runtime_metadata.as_mut().unwrap().automatic_setup = true;
+        let stepped = crate::support::step(current, config(false), client(), None).await;
+        if backups_on {
+            prepared.expect("a final snapshot is taken");
+            assert_eq!(
+                stepped.expect("a final snapshot is taken").state.status,
+                DeploymentStatus::InitialSetup
+            );
+        } else {
+            assert_eq!(prepared.unwrap_err().code, "UPDATE_WOULD_LOSE_DISKS");
+            assert_eq!(
+                stepped.err().expect("must be refused").code,
+                "UPDATE_WOULD_LOSE_DISKS"
+            );
+        }
+    }
 }
 
 #[tokio::test]
