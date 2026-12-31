@@ -59,6 +59,12 @@ jobs:
           read -r -a targets <<< "${RUST_TARGETS//$'\n'/ }"
           rustup target add "${targets[@]}"
 
+      - name: Install musl-tools
+        # The agent's musl build compiles C (aws-lc-sys), which needs musl-gcc.
+        run: |
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install -y musl-tools
+
       - name: Install sccache
         uses: ./.github/actions/setup-sccache
 
