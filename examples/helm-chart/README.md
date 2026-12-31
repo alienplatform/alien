@@ -109,29 +109,35 @@ kubectl delete namespace acme
 
 ## Add Alien
 
-Not released yet: the `alien` CLI that does this replaces today's `alien`, whose `alien init`
-starts a new project from a template instead. This section describes it ahead of that release.
-
 Start from the clean repository in [Get it](#get-it). You need Docker with Buildx, the Alien
-CLI, Bash, Helm 3, kubectl and a cluster with a default StorageClass. From outside the
-project directory, sign in and approve the code in your browser.
+CLI (`curl -fsSL https://app.alien.dev/cli | sh`), Bash, Helm 3, kubectl and a cluster with a
+default StorageClass. From outside the project directory, sign in and approve the code in your browser.
 
 <!-- verify -->
 ```sh
 alien login
 ```
 
-Return to the project directory. To add Alien, have your coding agent write `alien.yaml` with
-`name:` and templates, run `alien prepare`, then run `alien check` and do what each line says.
+Return to the project directory. Write `alien.yaml` at the repo root (or let your coding agent
+write it), then run `alien prepare` to add the operator dependency and pull Secret and `alien check`
+to verify the chart agrees with `alien.yaml`. Read the changes, then commit them before releasing:
+a release is named by its commit.
 
-Or by hand: `alien init --chart chart` writes `alien.yaml`, the operator dependency and the
-pull Secret, and leaves them uncommitted, and `alien check` says what to change.
+```yaml
+version: 1
+name: acme
 
-Either way, read the changes, then commit them before releasing: a release is named by its commit.
+templates:
+  helm: ./chart
+
+images:
+  api: ./api
+  postgres: { from: "postgres:16-alpine" }
+```
 
 <!-- verify -->
 ```sh
-alien init --chart chart --non-interactive
+alien prepare
 alien check
 git add -A
 git diff --cached --stat
