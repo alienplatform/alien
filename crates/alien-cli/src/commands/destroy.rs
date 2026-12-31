@@ -634,6 +634,8 @@ async fn destroy_tracked_deployment(
     let kept_deployer_secrets = kept_deployer_secrets(current.runtime_metadata.as_ref());
     // Keys Alien created in the setup stay too: read before teardown removes their state.
     let kept_keys = alien_cli_common::kept_keys::kept_keys(current.stack_state.as_ref());
+    // Container disks don't stay: say what does, also read before teardown.
+    let kept_disks = alien_cli_common::kept_disks::kept_disks(current.stack_state.as_ref());
 
     let stack_settings: alien_core::StackSettings = deployment
         .stack_settings
@@ -894,7 +896,17 @@ async fn destroy_tracked_deployment(
     }
     drop(steps);
 
+    let teardown = if matches!(loop_result.outcome, LoopOutcome::Success)
+        || loop_result.final_status == DeploymentStatus::Deleted
+    {
+        alien_cli_common::kept_disks::Teardown::Finished
+    } else {
+        alien_cli_common::kept_disks::Teardown::Requested
+    };
     print_kept_deployer_secrets(&kept_deployer_secrets);
+    if !args.erase_data {
+        alien_cli_common::kept_disks::print_kept_disks(&kept_disks, teardown);
+    }
     alien_cli_common::kept_keys::print_kept_keys(&kept_keys);
     println!(
         "{} {} ({})",
