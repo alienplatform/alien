@@ -414,13 +414,13 @@ impl SqliteDeploymentStore {
             .add(Self::unreserved_acquire_status_condition(statuses, mode))
     }
 
-    /// Rust side of [`ERROR_WAITS_FOR_SETUP`].
     /// The last delete was refused before it touched anything, because it would have lost disks.
     fn error_refused_losing_disks(error: Option<&serde_json::Value>) -> bool {
         std::iter::successors(error, |error| error.get("source"))
             .any(|error| error["code"] == "DELETE_WOULD_LOSE_DISKS")
     }
 
+    /// Rust side of [`ERROR_WAITS_FOR_SETUP`].
     fn error_waits_for_setup(error: Option<&serde_json::Value>) -> bool {
         std::iter::successors(error, |error| error.get("source"))
             .any(|error| error["code"] == "DEPLOYMENT_SETUP_REQUIRED")

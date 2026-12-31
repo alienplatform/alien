@@ -4,9 +4,9 @@ mod support;
 
 use alien_core::{
     CapacityGroup, CapacityGroupScalePolicy, ClientConfig, ComputeChoiceRange, ComputeCluster,
-    ComputePoolSelection, ComputeSettings, Container, ContainerCode, DeploymentConfig,
+    ComputePoolSelection, ComputeSettings, Container, ContainerCode, ContainerOutputs, DeploymentConfig,
     DeploymentState, DeploymentStatus, EnvironmentVariablesSnapshot, InitialSetupAuthority,
-    MachineProfile, PermissionProfile, PersistentStorage, Platform, ReleaseInfo, ResourceLifecycle,
+    MachineProfile, PermissionProfile, PersistentStorage, Platform, ReleaseInfo, ResourceLifecycle, ResourceOutputs,
     ResourceSpec, ResourceStatus, RuntimeMetadata, SetupUpdateAuthorization, Stack,
     StackInputDefinition, StackResourceState, StackSettings, StackState,
 };
@@ -147,6 +147,21 @@ fn pool(stack: &Stack) -> (u32, u32, Option<u8>) {
     (group.min_size, group.max_size, zones)
 }
 
+/// What a running container with one disk and its backups in place reports.
+fn container_with_a_backed_up_disk(id: &str) -> ContainerOutputs {
+    serde_json::from_value(serde_json::json!({
+        "name": id,
+        "status": "running",
+        "currentReplicas": 1,
+        "desiredReplicas": 1,
+        "internalDns": format!("{id}.svc"),
+        "replicas": [],
+        "volumes": [{ "ordinal": 0, "volumeId": "disk-0", "zone": "zone-a" }],
+        "volumeBackups": { "state": "active" },
+    }))
+    .expect("container outputs")
+}
+
 /// The state of an install that finished with `stack`.
 fn running(stack: &Stack) -> StackState {
     let mut state = StackState::new(Platform::Aws);
@@ -159,6 +174,9 @@ fn running(stack: &Stack) -> StackState {
         );
         resource.status = ResourceStatus::Running;
         resource.internal_state = Some(serde_json::json!({}));
+        if entry.config.downcast_ref::<Container>().is_some() {
+            resource.outputs = Some(ResourceOutputs::new(container_with_a_backed_up_disk(id)));
+        }
         state.resources.insert(id.clone(), resource);
     }
     state

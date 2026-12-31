@@ -8,7 +8,7 @@
 
 use crate::error::{ErrorData, Result};
 use alien_core::{
-    Container, ContainerOutputs, ResourceStatus, Stack, StackResourceState, StackState,
+    Container, ContainerOutputs, Platform, ResourceStatus, Stack, StackResourceState, StackState,
     VolumeBackupsState,
 };
 use alien_error::AlienError;
@@ -51,7 +51,17 @@ pub(crate) fn refuse_deleting_disks(state: &StackState) -> Result<()> {
 
 struct LostDisks {
     resource_id: String,
-    backups_off: bool,
+    reason: Reason,
+}
+
+enum Reason {
+    BackupsOff,
+    BackupsNotStarted,
+    /// A release took the storage out of the container's configuration. No cloud's controller
+    /// applies that, so the disks are still there.
+    StorageRemoved,
+    /// A container that ran has no outputs to read its disks from.
+    DisksUnknown,
 }
 
 fn lost_disks(
@@ -67,30 +77,14 @@ fn lost_disks(
             // there would leave a deployment that can never finish.
             !matches!(
                 resource.status,
-                ResourceStatus::Deleting
-                    | ResourceStatus::DeleteFailed
-                    | ResourceStatus::TeardownRequired
-                    | ResourceStatus::Deleted
+                ResourceStatus::Deleting | ResourceStatus::DeleteFailed | ResourceStatus::Deleted
             ) && concerns(id, resource)
         })
         .filter_map(|(id, resource)| {
-            let storage = resource
-                .config
-                .downcast_ref::<Container>()?
-                .persistent_storage
-                .as_ref()?;
-            let outputs = resource
-                .outputs
-                .as_ref()?
-                .downcast_ref::<ContainerOutputs>()?;
-            let active = outputs
-                .volume_backups
-                .as_ref()
-                .is_some_and(|backups| backups.state == VolumeBackupsState::Active);
-            let snapshots = storage.backups.enabled && active;
-            (!outputs.volumes.is_empty() && !snapshots).then(|| LostDisks {
+            let reason = lost_because(state.platform, resource)?;
+            Some(LostDisks {
                 resource_id: id.clone(),
-                backups_off: !storage.backups.enabled,
+                reason,
             })
         })
         .collect();
@@ -98,14 +92,56 @@ fn lost_disks(
     lost
 }
 
+/// Why this container's disks would go without a final snapshot, or nothing when none would.
+fn lost_because(platform: Platform, resource: &StackResourceState) -> Option<Reason> {
+    let storage = resource
+        .config
+        .downcast_ref::<Container>()?
+        .persistent_storage
+        .as_ref();
+    let outputs = resource
+        .outputs
+        .as_ref()
+        .and_then(|outputs| outputs.downcast_ref::<ContainerOutputs>());
+    let Some(outputs) = outputs else {
+        let ran = matches!(
+            resource.status,
+            ResourceStatus::Running
+                | ResourceStatus::Updating
+                | ResourceStatus::UpdateFailed
+                | ResourceStatus::RefreshFailed
+        );
+        let cloud = matches!(platform, Platform::Aws | Platform::Gcp | Platform::Azure);
+        return (storage.is_some() && ran && cloud).then_some(Reason::DisksUnknown);
+    };
+    // The disks themselves count, not what the configuration says about them.
+    if outputs.volumes.is_empty() {
+        return None;
+    }
+    let Some(storage) = storage else {
+        return Some(Reason::StorageRemoved);
+    };
+    if !storage.backups.enabled {
+        return Some(Reason::BackupsOff);
+    }
+    let active = outputs
+        .volume_backups
+        .as_ref()
+        .is_some_and(|backups| backups.state == VolumeBackupsState::Active);
+    (!active).then_some(Reason::BackupsNotStarted)
+}
+
 fn reasons(lost: &[LostDisks]) -> String {
     lost.iter()
         .map(|container| {
             let id = &container.resource_id;
-            if container.backups_off {
-                format!("backups are off for '{id}'")
-            } else {
-                format!("backups of '{id}' have not started yet")
+            match container.reason {
+                Reason::BackupsOff => format!("backups are off for '{id}'"),
+                Reason::BackupsNotStarted => format!("backups of '{id}' have not started yet"),
+                Reason::StorageRemoved => {
+                    format!("the last release took the storage of '{id}' out, and its disks are still there")
+                }
+                Reason::DisksUnknown => format!("the disks of '{id}' can't be read yet"),
             }
         })
         .collect::<Vec<_>>()
@@ -121,7 +157,7 @@ fn ids(lost: Vec<LostDisks>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alien_core::{Platform, Resource, ResourceLifecycle, ResourceOutputs};
+    use alien_core::{Resource, ResourceLifecycle, ResourceOutputs};
 
     fn container(id: &str, backups_on: bool) -> Container {
         serde_json::from_value(serde_json::json!({
@@ -242,5 +278,35 @@ mod tests {
         let state = state(true, 1, None, ResourceStatus::ProvisionFailed);
         refuse_dropping_disks(&state, &without_db()).expect("update");
         refuse_deleting_disks(&state).unwrap_err();
+    }
+
+    /// No controller applies a release that takes the storage out, but the state then says so.
+    #[test]
+    fn disks_count_also_when_the_configuration_no_longer_names_their_storage() {
+        let mut state = state(true, 1, Some("active"), ResourceStatus::UpdateFailed);
+        let mut without_storage = container("db", true);
+        without_storage.persistent_storage = None;
+        state.resources.get_mut("db").unwrap().config = Resource::new(without_storage);
+        for error in [
+            refuse_dropping_disks(&state, &without_db()).unwrap_err(),
+            refuse_deleting_disks(&state).unwrap_err(),
+        ] {
+            assert!(
+                error.message.contains("took the storage of 'db' out"),
+                "{}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn a_container_that_ran_without_readable_outputs_is_not_taken_for_one_without_disks() {
+        let mut state = state(true, 1, Some("active"), ResourceStatus::Running);
+        state.resources.get_mut("db").unwrap().outputs = None;
+        let error = refuse_deleting_disks(&state).unwrap_err();
+        assert!(error.message.contains("can't be read"), "{}", error.message);
+        // Its first create stopped before it had anything to list.
+        state.resources.get_mut("db").unwrap().status = ResourceStatus::ProvisionFailed;
+        refuse_deleting_disks(&state).expect("nothing was made");
     }
 }

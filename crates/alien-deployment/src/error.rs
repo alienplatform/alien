@@ -8,7 +8,7 @@ pub enum ErrorData {
     /// The release drops a container whose disks would be deleted without a final snapshot.
     #[error(
         code = "UPDATE_WOULD_LOSE_DISKS",
-        message = "Nothing was changed. This release removes containers whose disks would be deleted without a final snapshot: {reasons}. Release them again with backups on, wait until their backups are active, then remove them",
+        message = "Nothing was changed. This release removes containers whose disks would be deleted without a final snapshot: {reasons}. Release them again with their storage and with backups on, wait until their backups are active, then remove them",
         retryable = "false",
         internal = "false",
         http_status_code = 409
