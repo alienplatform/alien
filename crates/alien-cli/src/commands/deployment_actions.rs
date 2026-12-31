@@ -116,13 +116,7 @@ fn select_pool(compute: &ComputeSettings, requested: Option<&str>) -> Result<Str
         })
     };
     if let Some(pool) = requested {
-        if compute.pools.contains_key(pool) {
-            return Ok(pool.to_string());
-        }
-        return Err(invalid(format!(
-            "Pool '{pool}' is not in this deployment's compute. Pools: {}",
-            pool_list(compute)
-        )));
+        return Ok(pool.to_string());
     }
     match compute.pools.len() {
         0 => Err(invalid(
@@ -138,6 +132,38 @@ fn select_pool(compute: &ComputeSettings, requested: Option<&str>) -> Result<Str
     }
 }
 
+/// What `change` starts from for a pool the deployment has no saved choice for. The pool can
+/// still be installed, so a change that says its full size is sent and the API decides.
+fn unsaved_pool_selection(
+    compute: &ComputeSettings,
+    pool: &str,
+    change: &PoolChange,
+) -> Result<ComputePoolSelection> {
+    match (change.machines, change.min, change.max) {
+        (Some(machines), _, _) => Ok(ComputePoolSelection::Fixed {
+            machines,
+            machine: None,
+            failure_domains: None,
+            data_disk_gib: None,
+        }),
+        (None, Some(min), Some(max)) => Ok(ComputePoolSelection::Autoscale {
+            min,
+            max,
+            machine: None,
+            failure_domains: None,
+            data_disk_gib: None,
+        }),
+        _ => Err(AlienError::new(ErrorData::ValidationError {
+            field: "pool".to_string(),
+            message: format!(
+                "Pool '{pool}' has no saved compute choice. Saved pools: {}. To set it, pass \
+                 --machines, or both --min and --max.",
+                pool_list(compute)
+            ),
+        })),
+    }
+}
+
 /// Applies `change` to one pool of `current` and returns the selected pool and
 /// the full compute settings to send.
 ///
@@ -150,7 +176,10 @@ pub(crate) fn apply_pool_change(
 ) -> Result<(String, ComputeSettings)> {
     let mut compute = current.cloned().unwrap_or_default();
     let pool_id = select_pool(&compute, change.pool.as_deref())?;
-    let selection = compute.pools[&pool_id].clone();
+    let selection = match compute.pools.get(&pool_id) {
+        Some(selection) => selection.clone(),
+        None => unsaved_pool_selection(&compute, &pool_id, change)?,
+    };
     let (current_machine, failure_domains) = match &selection {
         ComputePoolSelection::Fixed {
             machine,
@@ -1942,6 +1971,52 @@ mod tests {
     }
 
     #[test]
+    fn a_pool_with_no_saved_choice_is_sent_with_the_size_given() {
+        let current = compute(vec![("general", fixed(2, Some("t3.medium")))]);
+        let set = |change: PoolChange| {
+            let (pool, next) = apply_pool_change(
+                Some(&current),
+                &PoolChange {
+                    pool: Some("telemetry".into()),
+                    ..change
+                },
+            )
+            .expect("a full size is enough");
+            assert_eq!(pool, "telemetry");
+            assert_eq!(next.pools["general"], current.pools["general"]);
+            assert_eq!(next.pools.len(), 2);
+            next.pools["telemetry"].clone()
+        };
+        assert_eq!(
+            set(PoolChange {
+                machines: Some(2),
+                machine: Some("m7i.large".into()),
+                ..PoolChange::default()
+            }),
+            ComputePoolSelection::Fixed {
+                machines: 2,
+                machine: Some("m7i.large".into()),
+                failure_domains: None,
+                data_disk_gib: None,
+            }
+        );
+        assert_eq!(
+            set(PoolChange {
+                min: Some(1),
+                max: Some(3),
+                ..PoolChange::default()
+            }),
+            ComputePoolSelection::Autoscale {
+                min: 1,
+                max: 3,
+                machine: None,
+                failure_domains: None,
+                data_disk_gib: None,
+            }
+        );
+    }
+
+    #[test]
     fn refuses_ambiguous_or_incomplete_pool_changes() {
         let two = compute(vec![("a", fixed(1, None)), ("b", fixed(1, None))]);
         let error = apply_pool_change(
@@ -1958,12 +2033,13 @@ mod tests {
             Some(&two),
             &PoolChange {
                 pool: Some("c".into()),
-                machines: Some(3),
+                machine: Some("m7i.large".into()),
                 ..PoolChange::default()
             },
         )
-        .expect_err("unknown pool");
+        .expect_err("a pool with no saved choice needs a size");
         assert!(error.to_string().contains("'c'"), "{error}");
+        assert!(error.to_string().contains("--machines"), "{error}");
 
         let one = compute(vec![("a", fixed(1, None))]);
         apply_pool_change(

@@ -551,8 +551,10 @@ pub enum DeploymentsCmd {
     /// pool; switching between them changes the pool's mode. The update
     /// replaces the deployment's whole pool map with the saved pools plus this
     /// change, so other pools are sent back as they were read. Container CPU
-    /// and memory settings are not sent and stay as they are. Adding or
-    /// removing pools, or changing their placement, needs a new setup.
+    /// and memory settings are not sent and stay as they are. A pool that is
+    /// installed but has no saved choice needs its full size: --machines, or
+    /// --min and --max. Adding or removing pools, or changing their placement,
+    /// needs a new setup.
     SetCompute {
         /// Deployment ID, or <deployment-group-name>/<deployment-name>
         id: String,
