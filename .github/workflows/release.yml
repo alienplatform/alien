@@ -1021,6 +1021,11 @@ jobs:
             manylinux: "2_28"
             artifact: linux-aarch64
             smoke: true
+          - runner: ubuntu-24.04
+            target: riscv64
+            manylinux: "2_31"
+            artifact: linux-riscv64
+            smoke: false
           - runner: macos-15
             target: aarch64
             manylinux: "off"
