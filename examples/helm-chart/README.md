@@ -150,10 +150,10 @@ git commit --quiet -m "Add Alien"
 <!-- verify -->
 ```sh
 alien release --json
-alien links create --group Acme
+alien links create --group Northwind --environment production
 ```
 
-Run the printed Helm install command on your cluster. Keep the enrollment code private.
+Open the printed setup link and run the Helm command it shows on your cluster. Keep the enrollment code private.
 Set `NAMESPACE` to the namespace from that command. For a private CA, add
 `--set-file global.caBundle="$CA_FILE"` to the install command.
 
