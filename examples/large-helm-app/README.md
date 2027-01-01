@@ -84,10 +84,10 @@ git add -A
 git diff --cached --stat
 git commit --quiet -m "Add Alien"
 alien release --json
-alien links create --group Acme
+alien links create --group Northwind --environment production
 ```
 
-Run the printed Helm install command on the target cluster and wait for the scheduler to start.
+Open the printed setup link and run the Helm command it shows on the target cluster. Wait for the scheduler to start.
 Keep the enrollment code private.
 Set `NAMESPACE` to the namespace from that command. For a private CA, add
 `--set-file global.caBundle="$CA_FILE"` to the install command.
