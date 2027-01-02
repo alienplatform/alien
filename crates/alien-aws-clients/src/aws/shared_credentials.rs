@@ -50,18 +50,28 @@ impl<T: Clone> Shared<T> {
         self.last.lock().unwrap().clone()?.ok()
     }
 
-    /// The kept value while it is `usable`, else the result of one load. Callers that waited for
+    /// The kept value while it is `fresh`, else the result of one load. While another caller
+    /// loads, a kept value that still `works` is returned at once. Callers that had to wait for
     /// that load get its result too, a failure included: they don't each ask again.
     async fn get(
         &self,
-        usable: impl Fn(&T) -> bool,
+        fresh: impl Fn(&T) -> bool,
+        works: impl Fn(&T) -> bool,
         load: impl Future<Output = Result<T>>,
     ) -> Result<T> {
         let finished = self.finished.load(Ordering::Acquire);
-        if let Some(value) = self.value().filter(&usable) {
+        if let Some(value) = self.value().filter(&fresh) {
             return Ok(value);
         }
-        let _guard = self.loading.lock().await;
+        let _guard = match self.loading.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                if let Some(value) = self.value().filter(&works) {
+                    return Ok(value);
+                }
+                self.loading.lock().await
+            }
+        };
         if self.finished.load(Ordering::Acquire) != finished {
             if let Some(result) = self.last.lock().unwrap().clone() {
                 return result;
@@ -106,21 +116,26 @@ pub(crate) async fn shared_credentials_from(
         match (loaded, shared.value()) {
             (Ok(loaded), _) => Ok(loaded.not_again_before(retry_at)),
             // A failed renewal must not fail requests that the kept credentials can still sign.
-            (Err(error), Some(kept)) if now_secs() < kept.expires_at => {
+            (Err(error), Some(kept)) if works(&kept) => {
                 tracing::warn!(%error, "AWS credentials weren't renewed; using the current ones");
                 Ok(kept.not_again_before(retry_at))
             }
             (Err(error), _) => Err(error),
         }
     };
-    shared.get(usable, load).await
+    shared.get(fresh, works, load).await
 }
 
-/// Fresh, or still valid and asked for a moment ago.
-fn usable(credentials: &CachedCredentials) -> bool {
+/// Not yet due for renewal, or still valid and asked for a moment ago.
+fn fresh(credentials: &CachedCredentials) -> bool {
     let now = now_secs();
     now + REFRESH_BUFFER_SECS < credentials.expires_at
-        || (now < credentials.retry_at && now < credentials.expires_at)
+        || (now < credentials.retry_at && works(credentials))
+}
+
+/// Requests can still be signed with them.
+fn works(credentials: &CachedCredentials) -> bool {
+    now_secs() < credentials.expires_at
 }
 
 /// A fact about the process's surroundings that never changes, such as its region.
@@ -129,7 +144,7 @@ pub(crate) async fn shared_fact(
     load: impl Future<Output = Result<String>>,
 ) -> Result<String> {
     let shared = FACTS.lock().unwrap().entry(key).or_default().clone();
-    shared.get(|_| true, load).await
+    shared.get(|_| true, |_| true, load).await
 }
 
 /// What tells one credential source from another.
@@ -249,6 +264,40 @@ mod tests {
         // Within the pause the source isn't asked again.
         let kept = load(Ok(session("new", 3600))).await.expect("still valid");
         assert_eq!(access_key_id(kept), "old");
+    }
+
+    #[tokio::test]
+    async fn one_caller_renews_while_the_others_use_credentials_that_still_work() {
+        const RENEWAL: Duration = Duration::from_millis(500);
+        let source = source("one-renews");
+        shared_credentials_from(&source, async { Ok(session("old", 60)) })
+            .await
+            .expect("first");
+        end_pause(&source);
+
+        let loads = AtomicUsize::new(0);
+        let ask = || async {
+            let started = std::time::Instant::now();
+            let kept = shared_credentials_from(&source, async {
+                loads.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(RENEWAL).await;
+                Err(unavailable())
+            })
+            .await
+            .expect("still valid");
+            assert_eq!(access_key_id(kept), "old");
+            started.elapsed()
+        };
+        let (renewing, a, b, c) = tokio::join!(ask(), ask(), ask(), ask());
+
+        assert!(renewing >= RENEWAL, "{renewing:?}");
+        for other in [a, b, c] {
+            assert!(
+                other < RENEWAL / 2,
+                "waited {other:?} for another's renewal"
+            );
+        }
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
