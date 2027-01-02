@@ -30,6 +30,8 @@ const PARALLEL: usize = 32;
 
 #[derive(Default)]
 struct Seen {
+    /// Connections to the metadata service up to this count are closed without an answer.
+    lost_connections: AtomicUsize,
     metadata_connections: AtomicUsize,
     credential_requests: AtomicUsize,
     identity_requests: AtomicUsize,
@@ -110,8 +112,14 @@ async fn serve(router: Router) -> String {
 /// Starts the stand-in and returns the environment of a container that finds its credentials at
 /// the metadata service. The first `lost_connections` connections to that service are closed
 /// without an answer.
-async fn start(metadata_delay: Duration, lost_connections: usize) -> (HashMap<String, String>, Arc<Seen>) {
-    let seen = Arc::new(Seen::default());
+async fn start(
+    metadata_delay: Duration,
+    lost_connections: usize,
+) -> (HashMap<String, String>, Arc<Seen>) {
+    let seen = Arc::new(Seen {
+        lost_connections: lost_connections.into(),
+        ..Seen::default()
+    });
     let aws = Aws {
         seen: seen.clone(),
         metadata_delay,
@@ -124,7 +132,11 @@ async fn start(metadata_delay: Duration, lost_connections: usize) -> (HashMap<St
     let connections = seen.clone();
     tokio::spawn(async move {
         while let Ok((mut client, _)) = front.accept().await {
-            if connections.metadata_connections.fetch_add(1, Ordering::SeqCst) < lost_connections {
+            if connections
+                .metadata_connections
+                .fetch_add(1, Ordering::SeqCst)
+                < connections.lost_connections.load(Ordering::SeqCst)
+            {
                 continue;
             }
             let metadata = metadata.clone();
@@ -178,7 +190,12 @@ fn open(env: &HashMap<String, String>) -> Bindings {
 
 /// Saves an object, then sends the message about it.
 async fn save_and_send(env: HashMap<String, String>, id: usize) -> crate::Result<()> {
-    open(&env)
+    save(&env, id).await?;
+    send(&env, id).await
+}
+
+async fn save(env: &HashMap<String, String>, id: usize) -> crate::Result<()> {
+    open(env)
         .storage("files")
         .await?
         .put(
@@ -187,7 +204,11 @@ async fn save_and_send(env: HashMap<String, String>, id: usize) -> crate::Result
         )
         .await
         .expect("put");
-    open(&env)
+    Ok(())
+}
+
+async fn send(env: &HashMap<String, String>, id: usize) -> crate::Result<()> {
+    open(env)
         .queue("jobs")
         .await?
         .send(MessagePayload::Text(format!("object-{id}")))
@@ -211,7 +232,11 @@ async fn read_everything(env: HashMap<String, String>, id: usize) -> crate::Resu
         .get(&format!("key-{id}"))
         .await?
         .is_none());
-    let secret = open(&env).vault("secrets").await?.get_secret("token").await?;
+    let secret = open(&env)
+        .vault("secrets")
+        .await?
+        .get_secret("token")
+        .await?;
     assert_eq!(secret, "s3cret");
     Ok(())
 }
@@ -288,4 +313,16 @@ async fn a_metadata_service_that_stays_away_is_an_error_the_application_may_retr
         connections < PARALLEL,
         "waiting callers share one failure instead of asking one after the other: {connections}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_follows_its_saved_object_when_the_metadata_service_goes_away_in_between() {
+    let (env, seen) = start(Duration::ZERO, 0).await;
+
+    save(&env, 1).await.expect("save");
+    seen.lost_connections.store(usize::MAX, Ordering::SeqCst);
+    send(&env, 1).await.expect("send");
+
+    assert_eq!(seen.objects.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.messages.load(Ordering::SeqCst), 1);
 }

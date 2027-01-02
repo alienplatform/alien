@@ -1,8 +1,12 @@
-use alien_client_core::{ErrorData, Result};
+use crate::aws::shared_credentials::{
+    shared_credentials, shared_credentials_from, shared_fact, source_key,
+};
+use alien_client_core::{in_context, ErrorData, Result};
 use alien_error::{AlienError, Context, IntoAlienError};
 use aws_credential_types::Credentials;
+use backon::{ExponentialBuilder, Retryable};
 use serde::Deserialize;
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, future::Future, time::Duration};
 
 // Re-export types from alien-core
 pub use alien_core::{
@@ -80,6 +84,7 @@ pub mod sandbox_image_build;
 pub mod secrets_manager;
 pub mod service_quotas;
 pub mod ses;
+mod shared_credentials;
 pub mod sqs;
 pub mod ssm;
 pub mod sts;
@@ -87,8 +92,12 @@ pub mod sts;
 const AWS_IMDS_ENDPOINT: &str = "http://169.254.169.254";
 /// Host that serves `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` on ECS.
 const AWS_ECS_CREDENTIALS_HOST: &str = "http://169.254.170.2";
-const AWS_IMDS_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(500);
-const AWS_IMDS_CREDENTIALS_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long to wait for a connection to a metadata endpoint. A lost packet is noticed only by
+/// this, so it is short and the next attempt opens a new connection.
+#[cfg(not(target_arch = "wasm32"))]
+const METADATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+const METADATA_TIMEOUT: Duration = Duration::from_secs(2);
+const METADATA_CREDENTIALS_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -212,105 +221,22 @@ impl AwsClientConfigExt for AwsClientConfig {
 
     /// Get credentials for refreshable credential sources.
     async fn get_web_identity_credentials(&self) -> Result<AwsClientConfig> {
-        match &self.credentials {
-            AwsCredentials::WebIdentity { config } => {
-                use crate::aws::sts::{AssumeRoleWithWebIdentityRequest, StsApi, StsClient};
-                use reqwest::Client;
-                use uuid::Uuid;
-
-                let token = std::fs::read_to_string(&config.web_identity_token_file)
-                    .into_alien_error()
-                    .context(ErrorData::InvalidClientConfig {
-                        message: format!(
-                            "Failed to read web identity token file: {}",
-                            config.web_identity_token_file
-                        ),
-                        errors: None,
-                    })?
-                    .trim()
-                    .to_string();
-
-                let temp_config = AwsClientConfig {
-                    account_id: self.account_id.clone(),
-                    region: self.region.clone(),
-                    credentials: AwsCredentials::AccessKeys {
-                        access_key_id: "TEMP".to_string(),
-                        secret_access_key: "TEMP".to_string(),
-                        session_token: None,
-                    },
-                    service_overrides: self.service_overrides.clone(),
-                };
-
-                let sts_client = StsClient::new(Client::new(), temp_config);
-
-                let session_name = config.session_name.clone().unwrap_or_else(|| {
-                    format!("deployment-web-identity-{}", Uuid::new_v4().simple())
-                });
-
-                let assume_role_request = AssumeRoleWithWebIdentityRequest::builder()
-                    .role_arn(config.role_arn.clone())
-                    .role_session_name(session_name)
-                    .web_identity_token(token)
-                    .maybe_duration_seconds(config.duration_seconds)
-                    .build();
-
-                let response = sts_client
-                    .assume_role_with_web_identity(assume_role_request)
-                    .await?;
-                let credentials = response.assume_role_with_web_identity_result.credentials;
-
-                Ok(AwsClientConfig {
-                    account_id: self.account_id.clone(),
-                    region: self.region.clone(),
-                    credentials: AwsCredentials::SessionCredentials {
-                        access_key_id: credentials.access_key_id,
-                        secret_access_key: credentials.secret_access_key,
-                        session_token: credentials.session_token,
-                        expires_at: credentials.expiration,
-                    },
-                    service_overrides: self.service_overrides.clone(),
-                })
+        let credentials = match &self.credentials {
+            // Callers that hand a minted identity on need its whole lifetime.
+            AwsCredentials::WebIdentity { .. } | AwsCredentials::Profile { .. } => {
+                load_refreshable_credentials(self).await?
             }
-            AwsCredentials::Imds { endpoint } => {
-                let credentials = load_imds_session_credentials(endpoint.as_deref()).await?;
-                Ok(AwsClientConfig {
-                    account_id: self.account_id.clone(),
-                    region: self.region.clone(),
-                    credentials,
-                    service_overrides: self.service_overrides.clone(),
-                })
-            }
-            AwsCredentials::Container {
-                endpoint,
-                authorization_token,
-                authorization_token_file,
-            } => {
-                let credentials = load_container_credentials(
-                    endpoint,
-                    authorization_token.as_deref(),
-                    authorization_token_file.as_deref(),
-                )
-                .await?;
-                Ok(AwsClientConfig {
-                    account_id: self.account_id.clone(),
-                    region: self.region.clone(),
-                    credentials,
-                    service_overrides: self.service_overrides.clone(),
-                })
-            }
-            AwsCredentials::Profile { name } => {
-                let credentials = load_profile_session_credentials(name)?;
-                Ok(AwsClientConfig {
-                    account_id: self.account_id.clone(),
-                    region: self.region.clone(),
-                    credentials,
-                    service_overrides: self.service_overrides.clone(),
-                })
+            AwsCredentials::Imds { .. } | AwsCredentials::Container { .. } => {
+                shared_credentials(self).await?.into_session()?
             }
             AwsCredentials::AccessKeys { .. } | AwsCredentials::SessionCredentials { .. } => {
-                Ok(self.clone())
+                return Ok(self.clone())
             }
-        }
+        };
+        Ok(AwsClientConfig {
+            credentials,
+            ..self.clone()
+        })
     }
 
     /// Get service endpoint, checking for overrides first
@@ -353,6 +279,120 @@ impl AwsClientConfigExt for AwsClientConfig {
     }
 }
 
+/// Ask the source of refreshable credentials for them.
+async fn load_refreshable_credentials(source: &AwsClientConfig) -> Result<AwsCredentials> {
+    match &source.credentials {
+        AwsCredentials::WebIdentity { config } => exchange_web_identity(source, config).await,
+        AwsCredentials::Imds { endpoint } => {
+            retry_metadata(|| load_imds_session_credentials(endpoint.as_deref())).await
+        }
+        AwsCredentials::Container {
+            endpoint,
+            authorization_token,
+            authorization_token_file,
+        } => {
+            retry_metadata(|| {
+                load_container_credentials(
+                    endpoint,
+                    authorization_token.as_deref(),
+                    authorization_token_file.as_deref(),
+                )
+            })
+            .await
+        }
+        AwsCredentials::Profile { name } => load_profile_session_credentials(name),
+        AwsCredentials::AccessKeys { .. } | AwsCredentials::SessionCredentials { .. } => {
+            Ok(source.credentials.clone())
+        }
+    }
+}
+
+/// Exchange a web identity token for the role's credentials.
+async fn exchange_web_identity(
+    source: &AwsClientConfig,
+    config: &AwsWebIdentityConfig,
+) -> Result<AwsCredentials> {
+    use crate::aws::sts::{AssumeRoleWithWebIdentityRequest, StsApi, StsClient};
+    use reqwest::Client;
+    use uuid::Uuid;
+
+    let token = std::fs::read_to_string(&config.web_identity_token_file)
+        .into_alien_error()
+        .context(ErrorData::InvalidClientConfig {
+            message: format!(
+                "Failed to read web identity token file: {}",
+                config.web_identity_token_file
+            ),
+            errors: None,
+        })?
+        .trim()
+        .to_string();
+
+    let temp_config = AwsClientConfig {
+        account_id: source.account_id.clone(),
+        region: source.region.clone(),
+        credentials: AwsCredentials::AccessKeys {
+            access_key_id: "TEMP".to_string(),
+            secret_access_key: "TEMP".to_string(),
+            session_token: None,
+        },
+        service_overrides: source.service_overrides.clone(),
+    };
+
+    let sts_client = StsClient::new(Client::new(), temp_config);
+
+    let session_name = config
+        .session_name
+        .clone()
+        .unwrap_or_else(|| format!("deployment-web-identity-{}", Uuid::new_v4().simple()));
+
+    let assume_role_request = AssumeRoleWithWebIdentityRequest::builder()
+        .role_arn(config.role_arn.clone())
+        .role_session_name(session_name)
+        .web_identity_token(token)
+        .maybe_duration_seconds(config.duration_seconds)
+        .build();
+
+    let response = sts_client
+        .assume_role_with_web_identity(assume_role_request)
+        .await?;
+    let credentials = response.assume_role_with_web_identity_result.credentials;
+
+    Ok(AwsCredentials::SessionCredentials {
+        access_key_id: credentials.access_key_id,
+        secret_access_key: credentials.secret_access_key,
+        session_token: credentials.session_token,
+        expires_at: credentials.expiration,
+    })
+}
+
+/// Ask a metadata endpoint again, each time on a new connection, while the failure can clear up:
+/// it runs beside the workload, where a restart or a lost packet passes within seconds.
+async fn retry_metadata<T, F: Future<Output = Result<T>>>(load: impl FnMut() -> F) -> Result<T> {
+    load.retry(
+        ExponentialBuilder::default()
+            .with_min_delay(Duration::from_millis(100))
+            .with_max_delay(Duration::from_secs(1))
+            .with_max_times(4)
+            .with_jitter(),
+    )
+    .when(|error| error.retryable)
+    .await
+}
+
+fn metadata_client() -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder();
+    #[cfg(not(target_arch = "wasm32"))]
+    let builder = builder.connect_timeout(METADATA_CONNECT_TIMEOUT);
+    builder
+        .build()
+        .into_alien_error()
+        .context(ErrorData::InvalidClientConfig {
+            message: "Failed to create AWS metadata HTTP client".to_string(),
+            errors: None,
+        })
+}
+
 async fn resolve_region(environment_variables: &HashMap<String, String>) -> Result<String> {
     if let Some(region) = environment_variables.get("AWS_REGION") {
         return Ok(region.clone());
@@ -377,13 +417,17 @@ async fn resolve_region(environment_variables: &HashMap<String, String>) -> Resu
         Ok(None) => {}
         Err(profile_error) => {
             if let Some(imds_error) = imds_error {
-                return Err(AlienError::new(ErrorData::InvalidClientConfig {
-                    message: format!(
-                        "Failed to resolve AWS region from IMDS and fallback profile '{}': {}; IMDS error: {}",
-                        profile, profile_error, imds_error
-                    ),
-                    errors: None,
-                }));
+                let message = format!(
+                    "Failed to resolve AWS region from IMDS and fallback profile '{}': {}; IMDS error: {}",
+                    profile, profile_error, imds_error
+                );
+                return Err(in_context(
+                    imds_error,
+                    ErrorData::InvalidClientConfig {
+                        message,
+                        errors: None,
+                    },
+                ));
             }
             return Err(profile_error);
         }
@@ -439,13 +483,7 @@ async fn resolve_credentials(
 
     let imds_error = if !metadata_disabled(environment_variables) {
         match discover_imds_credentials(environment_variables).await {
-            Ok(()) => {
-                return Ok(AwsCredentials::Imds {
-                    endpoint: environment_variables
-                        .get("AWS_EC2_METADATA_SERVICE_ENDPOINT")
-                        .cloned(),
-                })
-            }
+            Ok(credentials) => return Ok(credentials),
             Err(error) => Some(error),
         }
     } else {
@@ -459,19 +497,17 @@ async fn resolve_credentials(
             if let Some(imds_error) = imds_error {
                 // Keep the combined message for the user, with the metadata error as its
                 // source and its retryability, so a manager that retries sees it is transient.
-                let retryable = imds_error.retryable;
                 let message = format!(
                     "Failed to resolve AWS credentials from IMDS and fallback profile '{}': {}; IMDS error: {}",
                     profile, profile_error, imds_error
                 );
-                let mut error = Err::<(), _>(imds_error)
-                    .context(ErrorData::InvalidClientConfig {
+                return Err(in_context(
+                    imds_error,
+                    ErrorData::InvalidClientConfig {
                         message,
                         errors: None,
-                    })
-                    .unwrap_err();
-                error.retryable = retryable;
-                return Err(error);
+                    },
+                ));
             }
             Err(profile_error)
         }
@@ -525,23 +561,36 @@ struct AwsImdsCredentials {
     expiration: String,
 }
 
-async fn discover_imds_credentials(environment_variables: &HashMap<String, String>) -> Result<()> {
+/// Whether the environment names a metadata endpoint. Then one is there, and a failure to reach
+/// it passes. Without it the process may run anywhere, and a profile is tried after one attempt.
+fn metadata_is_announced(environment_variables: &HashMap<String, String>) -> bool {
+    environment_variables.contains_key("AWS_EC2_METADATA_SERVICE_ENDPOINT")
+}
+
+async fn discover_imds_credentials(
+    environment_variables: &HashMap<String, String>,
+) -> Result<AwsCredentials> {
     let endpoint = environment_variables
         .get("AWS_EC2_METADATA_SERVICE_ENDPOINT")
-        .map(String::as_str);
-    load_imds_session_credentials(endpoint).await.map(|_| ())
+        .cloned();
+    let source = AwsClientConfig {
+        account_id: String::new(),
+        region: String::new(),
+        credentials: AwsCredentials::Imds { endpoint },
+        service_overrides: None,
+    };
+    if metadata_is_announced(environment_variables) {
+        shared_credentials(&source).await?;
+    } else {
+        shared_credentials_from(&source, load_imds_session_credentials(None)).await?;
+    }
+    Ok(source.credentials)
 }
 
 async fn load_imds_session_credentials(endpoint: Option<&str>) -> Result<AwsCredentials> {
     let endpoint = endpoint.unwrap_or(AWS_IMDS_ENDPOINT).trim_end_matches('/');
 
-    let client = reqwest::Client::builder()
-        .build()
-        .into_alien_error()
-        .context(ErrorData::InvalidClientConfig {
-            message: "Failed to create AWS IMDS HTTP client".to_string(),
-            errors: None,
-        })?;
+    let client = metadata_client()?;
 
     let token = imds_token(&client, endpoint).await?;
     match imds_role_credentials(&client, endpoint, &token).await {
@@ -562,7 +611,7 @@ async fn imds_token(client: &reqwest::Client, endpoint: &str) -> Result<String> 
     imds_response(
         client
             .put(&token_url)
-            .timeout(AWS_IMDS_DISCOVERY_TIMEOUT)
+            .timeout(METADATA_TIMEOUT)
             .header("X-aws-ec2-metadata-token-ttl-seconds", "21600"),
         "AWS IMDSv2 token",
         true,
@@ -572,9 +621,8 @@ async fn imds_token(client: &reqwest::Client, endpoint: &str) -> Result<String> 
     .text()
     .await
     .into_alien_error()
-    .context(ErrorData::InvalidClientConfig {
+    .context(ErrorData::HttpRequestFailed {
         message: "Failed to read AWS IMDSv2 token".to_string(),
-        errors: None,
     })
 }
 
@@ -591,7 +639,7 @@ async fn imds_role_credentials(
     let role_name = imds_response(
         client
             .get(&role_url)
-            .timeout(AWS_IMDS_DISCOVERY_TIMEOUT)
+            .timeout(METADATA_TIMEOUT)
             .header("X-aws-ec2-metadata-token", token),
         "AWS IMDS role name",
         false,
@@ -600,9 +648,8 @@ async fn imds_role_credentials(
     .text()
     .await
     .into_alien_error()
-    .context(ErrorData::InvalidClientConfig {
+    .context(ErrorData::HttpRequestFailed {
         message: "Failed to read AWS IMDS role name".to_string(),
-        errors: None,
     })
     .map_err(not_unauthorized)?;
 
@@ -618,24 +665,36 @@ async fn imds_role_credentials(
         })?;
 
     let credentials_url = format!("{role_url}{role_name}");
-    let credentials: AwsImdsCredentials = imds_response(
+    let response = imds_response(
         client
             .get(&credentials_url)
-            .timeout(AWS_IMDS_CREDENTIALS_TIMEOUT)
+            .timeout(METADATA_CREDENTIALS_TIMEOUT)
             .header("X-aws-ec2-metadata-token", token),
         "AWS IMDS credentials",
         true,
     )
-    .await?
-    .json()
-    .await
-    .into_alien_error()
-    .context(ErrorData::InvalidClientConfig {
-        message: "Failed to parse AWS IMDS credentials".to_string(),
-        errors: None,
-    })
-    .map_err(not_unauthorized)?;
+    .await?;
+    read_credentials(response, "AWS IMDS credentials")
+        .await
+        .map_err(not_unauthorized)
+}
 
+/// Read a credentials document. A connection lost on the way can clear up; a wrong document can't.
+async fn read_credentials(response: reqwest::Response, what: &str) -> Result<AwsCredentials> {
+    let document =
+        response
+            .text()
+            .await
+            .into_alien_error()
+            .context(ErrorData::HttpRequestFailed {
+                message: format!("Failed to read {what}"),
+            })?;
+    let credentials: AwsImdsCredentials = serde_json::from_str(&document)
+        .into_alien_error()
+        .context(ErrorData::InvalidClientConfig {
+            message: format!("Failed to parse {what}"),
+            errors: None,
+        })?;
     Ok(AwsCredentials::SessionCredentials {
         access_key_id: credentials.access_key_id,
         secret_access_key: credentials.secret_access_key,
@@ -706,113 +765,53 @@ async fn load_container_credentials(
         (None, token) => token.map(str::to_string),
     };
 
-    let client = reqwest::Client::builder()
-        .build()
-        .into_alien_error()
-        .context(ErrorData::InvalidClientConfig {
-            message: "Failed to create AWS container credentials HTTP client".to_string(),
-            errors: None,
-        })?;
-    let mut request = client.get(endpoint).timeout(AWS_IMDS_CREDENTIALS_TIMEOUT);
+    let client = metadata_client()?;
+    let mut request = client.get(endpoint).timeout(METADATA_CREDENTIALS_TIMEOUT);
     if let Some(authorization) = authorization {
         request = request.header(reqwest::header::AUTHORIZATION, authorization);
     }
-    let credentials: AwsImdsCredentials = request
-        .send()
+    let response = imds_response(request, "AWS container credentials", false)
         .await
-        .into_alien_error()
-        .context(ErrorData::InvalidClientConfig {
-            message: format!("Failed to request AWS container credentials from {endpoint}"),
-            errors: None,
-        })?
-        .error_for_status()
-        .into_alien_error()
-        .context(ErrorData::InvalidClientConfig {
-            message: format!("AWS container credentials request to {endpoint} failed"),
-            errors: None,
-        })?
-        .json()
-        .await
-        .into_alien_error()
-        .context(ErrorData::InvalidClientConfig {
-            message: "Failed to parse AWS container credentials".to_string(),
-            errors: None,
-        })?;
-
-    Ok(AwsCredentials::SessionCredentials {
-        access_key_id: credentials.access_key_id,
-        secret_access_key: credentials.secret_access_key,
-        session_token: credentials.token,
-        expires_at: credentials.expiration,
-    })
+        .map_err(|(error, _)| error)?;
+    read_credentials(response, "AWS container credentials").await
 }
 
+/// The region this machine runs in, asked once in this process.
 async fn load_imds_region(environment_variables: &HashMap<String, String>) -> Result<String> {
     let endpoint = environment_variables
         .get("AWS_EC2_METADATA_SERVICE_ENDPOINT")
         .map(String::as_str)
         .unwrap_or(AWS_IMDS_ENDPOINT)
         .trim_end_matches('/');
+    let load = async {
+        if metadata_is_announced(environment_variables) {
+            retry_metadata(|| request_imds_region(endpoint)).await
+        } else {
+            request_imds_region(endpoint).await
+        }
+    };
+    shared_fact(format!("region of {endpoint}"), load).await
+}
 
-    let client = reqwest::Client::builder()
-        .build()
-        .into_alien_error()
-        .context(ErrorData::InvalidClientConfig {
-            message: "Failed to create AWS IMDS HTTP client".to_string(),
-            errors: None,
-        })?;
-
-    let token_url = format!("{endpoint}/latest/api/token");
-    let token = client
-        .put(&token_url)
-        .timeout(AWS_IMDS_DISCOVERY_TIMEOUT)
-        .header("X-aws-ec2-metadata-token-ttl-seconds", "21600")
-        .send()
-        .await
-        .into_alien_error()
-        .context(ErrorData::InvalidClientConfig {
-            message: "Failed to request AWS IMDSv2 token".to_string(),
-            errors: None,
-        })?
-        .error_for_status()
-        .into_alien_error()
-        .context(ErrorData::InvalidClientConfig {
-            message: "AWS IMDSv2 token request failed".to_string(),
-            errors: None,
-        })?
-        .text()
-        .await
-        .into_alien_error()
-        .context(ErrorData::InvalidClientConfig {
-            message: "Failed to read AWS IMDSv2 token".to_string(),
-            errors: None,
-        })?;
-
-    let region_url = format!("{endpoint}/latest/meta-data/placement/region");
-    let region = client
-        .get(&region_url)
-        .timeout(AWS_IMDS_DISCOVERY_TIMEOUT)
-        .header("X-aws-ec2-metadata-token", token.trim())
-        .send()
-        .await
-        .into_alien_error()
-        .context(ErrorData::InvalidClientConfig {
-            message: "Failed to request AWS IMDS region".to_string(),
-            errors: None,
-        })?
-        .error_for_status()
-        .into_alien_error()
-        .context(ErrorData::InvalidClientConfig {
-            message: "AWS IMDS region request failed".to_string(),
-            errors: None,
-        })?
-        .text()
-        .await
-        .into_alien_error()
-        .context(ErrorData::InvalidClientConfig {
-            message: "Failed to read AWS IMDS region".to_string(),
-            errors: None,
-        })?;
+async fn request_imds_region(endpoint: &str) -> Result<String> {
+    let client = metadata_client()?;
+    let token = imds_token(&client, endpoint).await?;
+    let region = imds_response(
+        client
+            .get(format!("{endpoint}/latest/meta-data/placement/region"))
+            .timeout(METADATA_TIMEOUT)
+            .header("X-aws-ec2-metadata-token", token.trim()),
+        "AWS IMDS region",
+        false,
+    )
+    .await
+    .map_err(|(error, _)| error)?
+    .text()
+    .await
+    .into_alien_error()
+    .context(ErrorData::HttpRequestFailed {
+        message: "Failed to read AWS IMDS region".to_string(),
+    })?;
 
     let region = region.trim();
     if region.is_empty() {
@@ -861,30 +860,35 @@ async fn infer_account_id(
         }
     }
 
-    use crate::aws::sts::{StsApi, StsClient};
-    let mut probe_config = AwsClientConfig {
+    let source = AwsClientConfig {
         account_id: String::new(),
         region: region.to_string(),
         credentials: credentials.clone(),
         service_overrides: service_overrides.cloned(),
     };
-
-    if matches!(
-        probe_config.credentials,
-        AwsCredentials::WebIdentity { .. }
-            | AwsCredentials::Imds { .. }
-            | AwsCredentials::Container { .. }
-            | AwsCredentials::Profile { .. }
-    ) {
-        probe_config = probe_config.get_web_identity_credentials().await?;
+    match credentials {
+        // The metadata endpoint speaks for this machine, which never changes its account.
+        AwsCredentials::Imds { .. } | AwsCredentials::Container { .. } => {
+            let key = format!("account of {}", source_key(&source)?);
+            shared_fact(key, request_account_id(&source)).await
+        }
+        _ => request_account_id(&source).await,
     }
+}
 
-    let caller_identity = StsClient::new(reqwest::Client::new(), probe_config)
+async fn request_account_id(source: &AwsClientConfig) -> Result<String> {
+    use crate::aws::sts::{StsApi, StsClient};
+    let caller_identity = StsClient::new(reqwest::Client::new(), source.clone())
         .get_caller_identity()
         .await
-        .context(ErrorData::InvalidClientConfig {
-            message: "Failed to infer AWS account ID from credentials".to_string(),
-            errors: None,
+        .map_err(|error| {
+            in_context(
+                error,
+                ErrorData::InvalidClientConfig {
+                    message: "Failed to infer AWS account ID from credentials".to_string(),
+                    errors: None,
+                },
+            )
         })?;
 
     caller_identity
