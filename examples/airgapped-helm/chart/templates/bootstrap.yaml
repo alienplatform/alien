@@ -64,7 +64,22 @@ spec:
       containers:
         - name: bootstrap
           image: {{ include "acme.image" (dict "ctx" . "name" "api") }}
-          command: ["node", "bootstrap.ts", {{ $name | quote }}, {{ .Release.Revision | quote }}]
+          # --reuse-values can retain an API image whose bootstrap.ts writes only the key.
+          # Keep the atomic write in the chart alongside the revision check in wait-bootstrap.
+          command:
+            - node
+            - --input-type=module
+            - -e
+            - |
+              import { randomBytes } from "node:crypto"
+              import { writeResource } from "./lib/kubernetes.ts"
+              const data = {
+                key: randomBytes(32).toString("base64"),
+                revision: Buffer.from(process.argv[2]).toString("base64"),
+              }
+              await writeResource("PATCH", "api/v1", "secrets/" + process.argv[1], JSON.stringify({ data }))
+            - {{ $name | quote }}
+            - {{ .Release.Revision | quote }}
           securityContext:
             {{- include "acme.containerSecurityContext" (dict "readOnly" true) | nindent 12 }}
           resources:

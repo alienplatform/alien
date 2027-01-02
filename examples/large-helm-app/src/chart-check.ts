@@ -2,7 +2,7 @@
 // promise for every workload. Run by ../test-chart.sh; needs helm.
 import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
@@ -660,7 +660,25 @@ test("only the bootstrap Job can populate the mounted key", () => {
   assert.equal(find("RoleBinding").roleRef.name, "acme-bootstrap")
   assert.equal(find("Secret").data, undefined)
   const job = objects.find(o => o.kind === "Job" && o.metadata.name === "acme-bootstrap-1")
-  assert.deepEqual(containers(job)[0].command, ["node", "bootstrap.ts", "acme-bootstrap", "1"])
+  // An upgrade can reuse an older image. Only the existing Kubernetes helper is needed.
+  const cwd = mkdtempSync(join(tmpdir(), "bootstrap-job-"))
+  try {
+    mkdirSync(join(cwd, "lib"))
+    writeFileSync(join(cwd, "lib/kubernetes.ts"), `
+      import assert from "node:assert/strict"
+      export function writeResource(method, api, path, body) {
+        assert.deepEqual([method, api, path], ["PATCH", "api/v1", "secrets/acme-bootstrap"])
+        const { data } = JSON.parse(body)
+        assert.equal(Buffer.from(data.key, "base64").length, 32)
+        assert.equal(Buffer.from(data.revision, "base64").toString(), "1")
+        console.log("patched")
+      }
+    `)
+    const [command, ...args] = containers(job)[0].command
+    assert.equal(execFileSync(command, args, { cwd, encoding: "utf8" }), "patched\n")
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
   for (const w of workloads(objects)) {
     const pod = template(w).spec
     const bootstrap = w.metadata.name === "acme-bootstrap-1"
