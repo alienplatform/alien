@@ -1,5 +1,19 @@
-use alien_error::AlienErrorData;
+use alien_error::{AlienError, AlienErrorData, ContextError};
 use serde::{Deserialize, Serialize};
+
+/// Put an error in context and keep whether asking again can help.
+///
+/// For a context that says "the configuration is invalid" around work that also asks a service,
+/// such as a metadata endpoint: a caller that retries must still see that the failure passes.
+pub fn in_context<M>(error: AlienError<ErrorData>, context: M) -> AlienError<M>
+where
+    M: AlienErrorData + Clone + std::fmt::Debug + Serialize,
+{
+    let retryable = error.retryable;
+    let mut error = error.context(context);
+    error.retryable = retryable;
+    error
+}
 
 /// Represents common infrastructure errors across multiple cloud platforms.
 #[derive(Debug, Clone, AlienErrorData, Serialize, Deserialize)]

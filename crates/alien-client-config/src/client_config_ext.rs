@@ -1,5 +1,7 @@
 //! Extension trait for ClientConfig to provide environment-based configuration and impersonation
 
+#[cfg(feature = "aws")]
+use alien_client_core::in_context;
 use alien_client_core::{ErrorData, Result};
 use alien_core::{ClientConfig, ImpersonationConfig, Platform};
 use alien_error::AlienError;
@@ -99,11 +101,14 @@ impl ClientConfigExt for ClientConfig {
                 use alien_aws_clients::AwsClientConfigExt;
                 let config = alien_aws_clients::AwsClientConfig::from_env(environment_variables)
                     .await
-                    .context(ErrorData::InvalidClientConfig {
-                        message:
-                            "Failed to create AWS client configuration from environment variables"
-                                .to_string(),
-                        errors: None,
+                    .map_err(|error| {
+                        in_context(
+                            error,
+                            ErrorData::InvalidClientConfig {
+                                message: "Failed to create AWS client configuration from environment variables".to_string(),
+                                errors: None,
+                            },
+                        )
                     })?;
                 Ok(ClientConfig::Aws(Box::new(config)))
             }

@@ -13,6 +13,7 @@ use crate::{
 use crate::providers::queue::aws_sqs::{create_http_client as create_sqs_http_client, AwsSqsQueue};
 use crate::providers::redis::ResolvedRedis;
 use alien_client_config::ClientConfigExt;
+use alien_client_core::in_context;
 use alien_core::bindings::{PostgresBinding, RedisBinding};
 use alien_core::{ClientConfig, Platform, StackState, ENV_OPERATOR_BASE_PLATFORM};
 use alien_error::{AlienError, Context, IntoAlienError};
@@ -285,10 +286,10 @@ impl BindingsProvider {
         env: &HashMap<String, String>,
     ) -> Result<ClientConfig> {
         ClientConfig::from_env(platform, env).await.map_err(|e| {
-            AlienError::new(ErrorData::ClientConfigInvalid {
-                platform,
-                message: format!("Failed to load client config: {}", e),
-            })
+            // A metadata service that didn't answer in time is worth another try; a wrong
+            // setting isn't. The application decides by `retryable`, so it has to arrive.
+            let message = format!("Failed to load client config: {e}");
+            in_context(e, ErrorData::ClientConfigInvalid { platform, message })
         })
     }
 
