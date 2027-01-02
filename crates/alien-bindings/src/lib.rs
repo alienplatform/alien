@@ -31,6 +31,8 @@ pub mod provider;
 mod refreshing;
 #[cfg(feature = "platform-sdk")]
 mod remote;
+#[cfg(all(test, feature = "aws", not(target_arch = "wasm32")))]
+mod shared_credentials_tests;
 
 /// Gets the current platform from the ALIEN_DEPLOYMENT_TYPE environment variable.
 /// This is used by the runtime to determine which platform-specific implementations to use.
