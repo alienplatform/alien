@@ -2,7 +2,7 @@
 // promise for every workload. Run by ../test-chart.sh; needs helm.
 import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
@@ -385,7 +385,7 @@ test("generated Secrets are kept on uninstall; existingSecret replaces each", ()
   )
   assert.deepEqual(
     own.filter(o => o.kind === "Secret").map(s => s.metadata.name),
-    ["acme-bootstrap-1", "acme-identity-config"],
+    ["acme-bootstrap", "acme-identity-config"],
   )
   const refs = new Set<string>()
   for (const w of workloads(own))
@@ -650,7 +650,7 @@ test("only the bootstrap Job can populate the mounted key", () => {
     {
       apiGroups: [""],
       resources: ["secrets"],
-      resourceNames: ["acme-bootstrap-1"],
+      resourceNames: ["acme-bootstrap"],
       verbs: ["patch"],
     },
   ])
@@ -658,10 +658,27 @@ test("only the bootstrap Job can populate the mounted key", () => {
     { kind: "ServiceAccount", name: "acme-bootstrap", namespace: "team-a" },
   ])
   assert.equal(find("RoleBinding").roleRef.name, "acme-bootstrap")
-  assert.equal(
-    objects.find(o => o.kind === "Secret" && o.metadata.name === "acme-bootstrap-1").data,
-    undefined,
-  )
+  assert.equal(find("Secret").data, undefined)
+  const job = objects.find(o => o.kind === "Job" && o.metadata.name === "acme-bootstrap-1")
+  // An upgrade can reuse an older image. Only the existing Kubernetes helper is needed.
+  const cwd = mkdtempSync(join(tmpdir(), "bootstrap-job-"))
+  try {
+    mkdirSync(join(cwd, "lib"))
+    writeFileSync(join(cwd, "lib/kubernetes.ts"), `
+      import assert from "node:assert/strict"
+      export function writeResource(method, api, path, body) {
+        assert.deepEqual([method, api, path], ["PATCH", "api/v1", "secrets/acme-bootstrap"])
+        const { data } = JSON.parse(body)
+        assert.equal(Buffer.from(data.key, "base64").length, 32)
+        assert.equal(Buffer.from(data.revision, "base64").toString(), "1")
+        console.log("patched")
+      }
+    `)
+    const [command, ...args] = containers(job)[0].command
+    assert.equal(execFileSync(command, args, { cwd, encoding: "utf8" }), "patched\n")
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
   for (const w of workloads(objects)) {
     const pod = template(w).spec
     const bootstrap = w.metadata.name === "acme-bootstrap-1"
@@ -674,7 +691,26 @@ test("only the bootstrap Job can populate the mounted key", () => {
     const init = pod.initContainers[0]
     assert.equal(init.name, "wait-bootstrap")
     const volume = pod.volumes.find((v: K8s) => v.name === init.volumeMounts[0].name)
-    assert.deepEqual(volume.secret, { secretName: "acme-bootstrap-1", optional: true })
+    assert.deepEqual(volume.secret, { secretName: "acme-bootstrap", optional: true })
+  }
+})
+
+test("the bootstrap reader waits for this revision even if the previous key remains", () => {
+  const api = render().find(o => o.kind === "Deployment" && o.metadata.name === "acme-api")
+  const [shell, flags, script] = template(api).spec.initContainers[0].command
+  const dir = mkdtempSync(join(tmpdir(), "acme-reader-"))
+  try {
+    writeFileSync(join(dir, "key"), "present")
+    const read = (revision: string) => {
+      writeFileSync(join(dir, "revision"), revision)
+      // Use the rendered reader with a shorter deadline and a temporary volume.
+      const probe = script.replaceAll("/bootstrap/", "./").replace("timeout 180", "timeout 1")
+      return spawnSync(shell, [flags, probe], { cwd: dir, timeout: 5000 }).status
+    }
+    assert.equal(read("11"), 1)
+    assert.equal(read("1"), 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 
@@ -685,7 +721,7 @@ test("a bootstrap timeout names the missing Secret and key", () => {
     encoding: "utf8",
   })
   assert.notEqual(result.status, 0)
-  assert.match(result.stderr, /Secret acme-bootstrap-1.*key/)
+  assert.match(result.stderr, /Secret acme-bootstrap .*key for revision 1/)
 })
 
 test("the scheduler submits a tokenless batch Job with the rewritten scheduler image and pull secret", () => {
